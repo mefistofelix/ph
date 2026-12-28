@@ -6,7 +6,7 @@ static const char ir_text[] = {
 };
 // Values are 64 bits: integers extended with zeros, doubles as they are in memory.
 #define IR_PURE(X) X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR) X(SHL) X(SHR) X(SAR) X(SDIV) X(SREM) X(UDIV) X(UREM) X(EQ) X(LT) X(ULT) X(OVA) X(OVS) X(OVM) \
-    X(D2I) X(INT) X(FEQ) X(FLT) X(FLE) X(FADD) X(FSUB) X(FMUL) X(FDIV) X(FNEG) X(FABS) X(I2D) X(U2D) X(DBL)
+    X(D2I) X(INT) X(FEQ) X(FLT) X(FLE) X(FADD) X(FSUB) X(FMUL) X(FDIV) X(FNEG) X(FABS) X(FSGL) X(I2D) X(U2D) X(DBL)
 #define X(n) IR_##n,
 enum { IR_K, IR_VM, IR_R, IR_PHI, IR_OUT, IR_PURE(X) I_COPY, I_GEP, I_SELECT, I_PHI, I_LOAD, I_STORE, I_BR, I_JMP, I_CALL, I_TAIL, I_RET };
 #undef X
@@ -349,6 +349,7 @@ static u64 ir_fold(int op, u64 a, u64 b) { // what each operation does
     case IR_FDIV: z = x / y; break;
     case IR_FNEG: return a ^ 1ull << 63;
     case IR_FABS: return a & ~(1ull << 63);
+    case IR_FSGL: { float f = (float)x; u32 w; memcpy(&w, &f, 4); return w; }
     case IR_I2D: z = (double)i; break;
     case IR_U2D: z = (double)a; break;
     default: jit_broken("operation", "");
@@ -632,7 +633,7 @@ static int ir_root(int v) { // where an address comes from: the machine, the fra
 static u64 ir_mk(int op, u64 x, u64 y) {
     if (op == IR_K) return (u64)ir_num((i64)x);
     int a = (int)x, b = (int)y;
-    bool real = op >= IR_FADD && op <= IR_DBL, two = op != IR_D2I && op != IR_INT && op != IR_DBL && op != IR_FNEG && op != IR_FABS && op != IR_I2D && op != IR_U2D;
+    bool real = op >= IR_FADD && op <= IR_DBL, two = op != IR_D2I && op != IR_INT && op != IR_DBL && op != IR_FNEG && op != IR_FABS && op != IR_FSGL && op != IR_I2D && op != IR_U2D;
     if (!two) b = 0;
     if (ir_isk(a) && (!two || ir_isk(b))) {
         i64 k = (i64)ir_fold(op, (u64)N(a).k, (u64)N(b).k);
@@ -1236,6 +1237,27 @@ static bool ir_spared(At *a) { // can this instruction do without calling C, kno
     }
     return false;
 }
+// A call to C whose arguments are known goes there directly: they are given as ph_jump has them, integers, function, doubles, which are the
+// registers from the third on. What was to be written for it in vm->regs is of no use any more. NULL: ph_jump does it.
+enum { DIRECT = 15 };
+static const Inst ir_direct[] = {{.fn = "c_int", .n = DIRECT, .bits = 64}, {.fn = "c_f64", .n = DIRECT, .bits = 64, .flag = REAL}, {.fn = "c_f32", .n = DIRECT, .bits = 64, .flag = REAL},
+    {.fn = "c_int_more", .n = DIRECT, .bits = 64}, {.fn = "c_f64_more", .n = DIRECT, .bits = 64, .flag = REAL}, {.fn = "c_f32_more", .n = DIRECT, .bits = 64, .flag = REAL}};
+static const Inst *ir_straight(const int *x, int *to) {
+    State *s = &g.now;
+    const int regs = offsetof(Vm, regs);
+    if (!ir_isk(x[2]) || !ir_isk(x[3])) return NULL;
+    u32 used = (u32)N(x[3]).k;
+    if (used >> (C_STACK + C_FEW)) return NULL;
+    memset(to, 0, DIRECT * sizeof *to);
+    to[6] = ir_as(x[0], false);
+    for (int j = 0; j < C_STACK; j++) if (used >> j & 1) {
+        int all = ir_fact(s, ir_vm(), regs + j * 8, 8), half = ir_fact(s, ir_vm(), regs + j * 8, 4);
+        if (all < 0 && (half < 0 || !N(s->m[half].val).real)) return NULL;
+        to[j < C_FLT ? j : j - 1] = all >= 0 ? ir_as(ir_look(s->m[all].val), j >= C_FLT) : MK(IR_FSGL, s->m[half].val, 0);
+    }
+    for (int j = 0; j < s->nm; j++) if (N(s->m[j].base).op == IR_VM && s->m[j].off >= regs && s->m[j].off < regs + C_STACK * 8) ir_unfact(s, j--);
+    return ir_direct + (N(x[2]).k == C_F64 ? 1 : N(x[2]).k == C_F32 ? 2 : 0) + (used >> C_STACK ? 3 : 0);
+}
 static void ir_call(const Inst *i, const int *x, u32 n) {
     State *s = &g.now;
     bool c = !strcmp(i->fn, "ph_jump"), frees = !strcmp(i->fn, "ph_free"), named = !strcmp(i->fn, "ph_named"), mild = frees || named;
@@ -1244,16 +1266,20 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     ir_late(false);
     if (!frees || ir_ours(x[1])) ir_public();
     if (frees) for (int j = 0; j < s->nm; j++) if (s->m[j].cls == C_ROOM || (N(s->m[j].base).op == IR_VM && s->m[j].off >= (int)offsetof(Vm, live))) { if (s->m[j].dirty) ir_put(s->m + j); ir_unfact(s, j--); } // the free blocks are its business too
+    int args[DIRECT];
+    const Inst *by = c ? ir_straight(x, args) : NULL;
     if (c) { // of what is ours it looks only at the arguments
         for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op == IR_VM && f->off >= (int)offsetof(Vm, regs) && f->off < (int)(offsetof(Vm, regs) + sizeof(Regs))) ir_put(f); }
     } else ir_flush(frees); // what is freed releases what it holds
-    int out = i->out >= 0 ? ir_node(IR_OUT, false, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
-    ir_eff((Eff){.op = E_CALL, .out = out, .in = i, .args = memcpy(ir_room(i->n * sizeof(int)), x, i->n * sizeof(int))});
+    if (!by) by = i; else x = args;
+    int out = i->out >= 0 ? ir_node(IR_OUT, by->flag & REAL, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
+    ir_eff((Eff){.op = E_CALL, .out = out, .in = by, .args = memcpy(ir_room(by->n * sizeof(int)), x, by->n * sizeof(int))});
     s->spent = true;
     if (!mild && !c && !s->cold) s->cold = ir_inner(g.at) && ir_spared(g.at);
     for (int j = 0; j < s->nm; j++) {
         Fact *f = s->m + j;
-        bool keep = c ? f->cls != C_ELEM && f->cls != C_STR : mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
+        bool keep = c ? (f->cls != C_ELEM && f->cls != C_STR) || (N(ir_root(f->base)).op == IR_OUT && N(ir_root(f->base)).cls == C_ARRV) : // the elements of arrays are not given to it
+                     mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
         if (ir_own(f->base) && !frees && !named && !c) {
             keep = mild && N(f->base).op == IR_R;
             for (u32 q = 0; q < i->n && keep; q++) { // the registers it is given
@@ -1266,7 +1292,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
         if (!keep) ir_unfact(s, j--);
     }
     if (!strcmp(i->fn, "ph_clear") && ir_isk(x[2]) && N(x[2]).k <= 32) for (int k = 0, b, o; k < (int)N(x[2]).k; k++) { ir_split(x[1], &b, &o); if (N(b).op == IR_R) ir_learn(s, b, o + k * 16 + 8, 4, C_TAG, ir_num(T_NULL), false); }
-    if (i->out >= 0) ir_gives(g.at, i->out, out);
+    if (i->out >= 0) ir_gives(g.at, i->out, ir_as(out, false));
 }
 typedef struct { Fn *f; Ins *pc; } Return;
 static Return ir_back[64]; // where calls return that are left out, or left halfway
@@ -1548,7 +1574,7 @@ static void ir_list(Blk *b) {
             case E_GUARD: ir_ask(b, e); break;
             case E_BR: last = e; break;
             case E_CALL:
-                if (e->in->n > 6) ir_fail("arguments");
+                if (e->in->n > 6 && e->in->n != DIRECT) ir_fail("arguments");
                 for (u32 j = 0; j < e->in->n; j++) ir_compute(b, e->args[j]);
                 for (u32 j = 0; j < e->in->n; j++) if (!ir_isk(e->args[j])) ir_hot(e->args[j]);
                 ir_add(b, (Mop){.op = M_CALL, .def = e->out, .in = e->in, .args = e->args});
@@ -1640,7 +1666,7 @@ static const char *const ir_text_of[] = { // A and B are the operands
     [IR_SAR] = "(u64)((i64)A >> (B & 63))", [IR_SDIV] = "(u64)((i64)A / (i64)B)", [IR_SREM] = "(u64)((i64)A % (i64)B)", [IR_UDIV] = "(A / B)", [IR_UREM] = "(A % B)",
     [IR_EQ] = "(u64)(A == B)", [IR_LT] = "(u64)((i64)A < (i64)B)", [IR_ULT] = "(u64)(A < B)", [IR_OVA] = "over(add, A, B)", [IR_OVS] = "over(sub, A, B)", [IR_OVM] = "over(mul, A, B)",
     [IR_D2I] = "(u64)(i64)A", [IR_INT] = "bits(A)", [IR_FEQ] = "(u64)(A == B)", [IR_FLT] = "(u64)(A < B)", [IR_FLE] = "(u64)(A <= B)", [IR_FADD] = "(A + B)", [IR_FSUB] = "(A - B)", [IR_FMUL] = "(A * B)",
-    [IR_FDIV] = "(A / B)", [IR_FNEG] = "(-A)", [IR_FABS] = "__builtin_fabs(A)", [IR_I2D] = "(double)(i64)A", [IR_U2D] = "(double)A", [IR_DBL] = "real(A)"};
+    [IR_FDIV] = "(A / B)", [IR_FNEG] = "(-A)", [IR_FABS] = "__builtin_fabs(A)", [IR_FSGL] = "single(A)", [IR_I2D] = "(double)(i64)A", [IR_U2D] = "(double)A", [IR_DBL] = "real(A)"};
 static struct { FILE *o; bool **enter; const u32 *num; } w; // enter: for each function, the instructions where execution comes in. num: its number among those written
 static void ir_say_c(int v, const Mop *from, bool whole) { // from: on a way out only what is listed there is in a variable. whole: how it is computed
     const Nod *x = g.n + v;
@@ -1693,8 +1719,8 @@ static bool ir_write_c(Version *v, const char *name) { // a function that begins
             else if (q->op == M_STORE) { ir_store_c(q->a, q->off, q->size, q->b, NULL); putc('\n', w.o); }
             else if (q->op == M_CALL) {
                 if (q->def) DEF(q->def); else putc(' ', w.o);
-                fprintf(w.o, "(%s)%s(", !q->def ? "void" : q->in->bits == 64 ? "u64" : q->in->bits == 32 ? "u32" : "u8", q->in->fn);
-                for (u32 k = 0; k < q->in->n; k++) { if (k) fputs(", ", w.o); ir_say_c(q->args[k], NULL, false); }
+                fprintf(w.o, "(%s)%s(", !q->def ? "void" : N(q->def).real ? "double" : q->in->bits == 64 ? "u64" : q->in->bits == 32 ? "u32" : "u8", q->in->fn);
+                for (u32 k = 0; k < q->in->n; k++) { if (k) fputs(", ", w.o); if (q->args[k]) ir_say_c(q->args[k], NULL, false); else fputs(k <= 6 ? "ANY(u64, \"r\")" : "ANY(double, \"x\")", w.o); }
                 fputs(");\n", w.o);
             } else if (q->op == M_GO) { fputs(" TAIL ((Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(")->fn(vm, (Value *)", w.o); ir_say_c(q->a, NULL, false); fputs(", (Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(");\n", w.o); }
             else if (q->op == M_EXIT) ir_exit_c(q->at, q);
@@ -1800,7 +1826,7 @@ static int ir_take(int v, int p) { // a register with the value of v that can be
 static int ir_do(int v) { // computes it
     static const u8 plain[] = {[IR_ADD] = U_ADD, [IR_SUB] = U_SUB, [IR_MUL] = U_MUL, [IR_AND] = U_AND, [IR_OR] = U_OR, [IR_XOR] = U_XOR, [IR_SHL] = U_SHL, [IR_SHR] = U_SHR, [IR_SAR] = U_SAR,
         [IR_SDIV] = U_SDIV, [IR_SREM] = U_SREM, [IR_UDIV] = U_UDIV, [IR_UREM] = U_UREM, [IR_EQ] = U_EQ, [IR_LT] = U_LT, [IR_ULT] = U_ULT,
-        [IR_FEQ] = U_FEQ, [IR_FLT] = U_FLT, [IR_FLE] = U_FLE, [IR_FADD] = U_FADD, [IR_FSUB] = U_FSUB, [IR_FMUL] = U_FMUL, [IR_FDIV] = U_FDIV, [IR_FNEG] = U_FNEG, [IR_FABS] = U_FABS,
+        [IR_FEQ] = U_FEQ, [IR_FLT] = U_FLT, [IR_FLE] = U_FLE, [IR_FADD] = U_FADD, [IR_FSUB] = U_FSUB, [IR_FMUL] = U_FMUL, [IR_FDIV] = U_FDIV, [IR_FNEG] = U_FNEG, [IR_FABS] = U_FABS, [IR_FSGL] = U_FSGL,
         [IR_I2D] = U_I2D, [IR_U2D] = U_U2D, [IR_DBL] = U_DBL, [IR_D2I] = U_D2I, [IR_INT] = U_INT};
     static const u8 imm[] = {[IR_ADD] = U_ADDK, [IR_MUL] = U_MULK, [IR_AND] = U_ANDK, [IR_OR] = U_ORK, [IR_XOR] = U_XORK, [IR_SHL] = U_SHLK, [IR_SHR] = U_SHRK, [IR_SAR] = U_SARK};
     int op = N(v).op, a = N(v).a, b = N(v).b, d, x, y = -1;
@@ -1817,7 +1843,7 @@ static int ir_do(int v) { // computes it
     int real = N(a).real ? INTS : 0;
     if (op == IR_I2D || op == IR_U2D || op == IR_DBL) { d = ir_grab(true); ir_out(plain[op], d - INTS, x, 0); }
     else if (op == IR_D2I || op == IR_INT) { d = ir_grab(false); ir_out(plain[op], x - INTS, d, 0); }
-    else if (op == IR_FNEG || op == IR_FABS) { d = ir_over(a, x) ? x : ir_grab(true); ir_out(plain[op], d - INTS, x - INTS, 0); }
+    else if (op == IR_FNEG || op == IR_FABS || op == IR_FSGL) { d = ir_over(a, x) ? x : ir_grab(true); ir_out(plain[op], d - INTS, x - INTS, 0); }
     else if (low) { d = ir_over(a, x) ? x : ir_grab(false); ir_out(U_LOW, d, x, 0); }
     else if (k && op == IR_ADD && (ir_fixed(a) || !ir_over(a, x))) { d = ir_grab(false); ir_out(U_LEA, d, x, N(b).k); }
     else {
@@ -2025,8 +2051,13 @@ static void ir_emit(Blk *b) {
             for (int p = 0; p < REGS; p++) { // only the first two stay
                 int v = m.s.at[p];
                 if (p < 2 || !v || ir_isk(v) || ir_dist(v) == NEVER || ir_slot(v) >= 0) continue;
-                int q = p >= INTS ? 2 : !m.s.at[0] || ir_dist(m.s.at[0]) == NEVER ? 0 : !m.s.at[1] || ir_dist(m.s.at[1]) == NEVER ? 1 : 2;
-                if (q < 2) for (u32 u = 0; u < o->nu; u++) if (o->u[u].v == m.s.at[q]) q = 2;
+                int q = p >= INTS ? 2 : 0;
+                for (; q < 2; q++) { // what is there may be dead, a number, or in memory too
+                    int w = m.s.at[q];
+                    bool free = !w || ir_isk(w) || ir_slot(w) >= 0 || ir_dist(w) == NEVER;
+                    for (u32 u = 0; u < o->nu; u++) free &= o->u[u].v != w || !w || ir_slot(w) >= 0;
+                    if (free) break;
+                }
                 if (q == 2) for (u32 u = 0; u < o->nu; u++) m.pin[m.npin++ % 32] = o->u[u].v;
                 if (q == 2) { q = ir_room_slot(); m.npin = 0; }
                 ir_move(q, p);
@@ -2035,9 +2066,10 @@ static void ir_emit(Blk *b) {
             for (u32 j = 0; j < o->in->n; j++) if (ir_fixed(o->args[j])) t.at[2 + j] = 0;
             ir_shuffle(&t, NULL);
             for (u32 j = 0; j < o->in->n; j++) if (ir_fixed(o->args[j])) ir_out(U_MOV, 2 + (int)j, N(o->args[j]).op == IR_R ? 9 : 10, 0);
-            ir_out(o->in->bits == 64 ? U_CALL8 : o->in->bits == 32 ? U_CALL4 : U_CALL1, 0, 0, 0)->fn = o->in->fn;
+            if (o->in->n == DIRECT) ir_out(U_C_INT + (int)(o->in - ir_direct), 0, 0, 0);
+            else ir_out(o->in->bits == 64 ? U_CALL8 : o->in->bits == 32 ? U_CALL4 : U_CALL1, 0, 0, 0)->fn = o->in->fn;
             for (int p = 2; p < REGS; p++) m.s.at[p] = 0;
-            m.s.at[2] = o->def;
+            m.s.at[N(o->def).real ? INTS : 2] = o->def;
         } else if (o->op == M_GO) {
             m.pin[m.npin++] = o->a;
             m.pin[m.npin++] = o->b;

@@ -13,6 +13,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
+typedef __attribute__((may_alias)) double f8;
 
 #define INL static inline __attribute__((always_inline))
 #define CC __attribute__((preserve_none))
@@ -108,30 +109,44 @@ typedef struct { Fn *fn; Ins *ret; Value *k; u32 delta, nargs; } Frame;
 _Static_assert(sizeof(Frame) == 2 * sizeof(Value) && sizeof(Ins) == 16, "layout");
 #define FRAME(r) ((Frame *)(r) - 1)
 
-// The registers and the stack of a call to C. Every register is passed, the stack only if some argument is there: more than `few`.
-enum { C_SLOTS = 16 };
-typedef struct { u64 i[8], s[C_SLOTS]; double f[8]; u32 ni, nf, ns; } Regs;
-#define Q(from, n) q->from[n]
-#define STACK(n) ((volatile double *)q->s)[n] // one at a time, as they were written: in pairs each would wait for memory
+// The registers and the stack of a call to C: eight for integers, eight for doubles, then the arguments that have none. On x86-64 they are
+// those of Linux on every system: Windows wants the first four arguments in some of the same registers, and room for four before the others.
+enum { C_FLT = 8, C_STACK = 16, C_SLOTS = 16, C_FEW = 12 };
+typedef struct { u64 at[C_STACK + C_SLOTS]; u32 n[3]; } Regs;
+#define C_REG(j) ((volatile u64 *)q->at)[j] // one at a time, as they were written: in pairs each would wait for memory
+#define C_REAL(j) ((volatile f8 *)q->at)[C_FLT + j]
+#define C_REALS C_REAL(0), C_REAL(1), C_REAL(2), C_REAL(3), C_REAL(4), C_REAL(5), C_REAL(6), C_REAL(7)
+#define C_SOME C_REAL(8), C_REAL(9), C_REAL(10), C_REAL(11), C_REAL(12), C_REAL(13), C_REAL(14), C_REAL(15), C_REG(24), C_REG(25), C_REG(26), C_REG(27) // through the registers that are left
+#define C_REST C_SOME, C_REG(28), C_REG(29), C_REG(30), C_REG(31)
 #if defined _WIN32 || defined PH_WIN
-#define D(n) ((double *)q->s)[n]
-#define C_FN(R) ((__attribute__((ms_abi)) R (*)(double, ...))at)
-#define C_CALL(R, few) (few) ? C_FN(R)(D(0), D(1), D(2), D(3)) : C_FN(R)(D(0), D(1), D(2), D(3), STACK(4), STACK(5), STACK(6), STACK(7), STACK(8), STACK(9), STACK(10), STACK(11), STACK(12), STACK(13), STACK(14), STACK(15))
-enum { C_INTS = 0, C_FLTS = 0, C_FEW = 4 };
+#define C_SHADE , unset, unset, unset, unset
+#pragma clang diagnostic ignored "-Wuninitialized"
 #else
-#define C_REGS Q(i, 0), Q(i, 1), Q(i, 2), Q(i, 3), Q(i, 4), Q(i, 5) C_MORE, Q(f, 0), Q(f, 1), Q(f, 2), Q(f, 3), Q(f, 4), Q(f, 5), Q(f, 6), Q(f, 7)
+#define C_SHADE
+#endif
 #ifdef __x86_64__
-#define C_MORE
-#define C_FN(R) ((R (*)(u64, ...))at)
-enum { C_INTS = 6, C_FLTS = 8, C_FEW = 0 };
-#else // ARM64: eight of each
-#define C_MORE , Q(i, 6), Q(i, 7)
+#define C_FN(R) ((API R (*)(u64, ...))at)
+#define C_REGS C_REG(0), C_REG(1), C_REG(2), C_REG(3), C_REG(4), C_REG(5), C_REALS
+enum { C_INTS = 6 };
+#else // ARM64
 #define C_FN(R) ((R (*)(u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double, ...))at)
-enum { C_INTS = 8, C_FLTS = 8, C_FEW = 0 };
+#define C_REGS C_REG(0), C_REG(1), C_REG(2), C_REG(3), C_REG(4), C_REG(5), C_REG(6), C_REG(7), C_REALS
+enum { C_INTS = 8 };
 #endif
-#define C_CALL(R, few) (few) ? C_FN(R)(C_REGS) : C_FN(R)(C_REGS, STACK(0), STACK(1), STACK(2), STACK(3), STACK(4), STACK(5), STACK(6), STACK(7), \
-    STACK(8), STACK(9), STACK(10), STACK(11), STACK(12), STACK(13), STACK(14), STACK(15))
+// The last ones are those in registers. stack: the others, a bit each.
+#define C_CALL(R, stack, ...) ({ u64 unset; \
+    !(stack) ? C_FN(R)(__VA_ARGS__ C_SHADE) : !((stack) >> C_FEW) ? C_FN(R)(__VA_ARGS__ C_SHADE, C_SOME) : C_FN(R)(__VA_ARGS__ C_SHADE, C_REST); })
+INL double single(double x) { float f = (float)x; double d; __builtin_memcpy(&d, &f, 4); return d; } // as C takes it, in the same register
+INL u32 c_next(u32 *n, bool real) { // the place in Regs of the next argument. n: how many are already among the integers, the doubles and on the stack
+#if defined _WIN32 || defined PH_WIN
+    u32 p = n[0] + n[1];
+    if (p < 4) { if (real) n[1]++; else n[0]++; return real ? C_FLT + p : p < 2 ? 3 - p : p + 2; }
+#else
+    if (real && n[1] < 8) return C_FLT + n[1]++;
+    if (!real && n[0] < C_INTS) return n[0]++;
 #endif
+    return C_STACK + n[2]++;
+}
 
 typedef struct { Type *type; Str *name; Value *f; u32 kind; } Found; // type: of the value, or the one of all the values with its tag
 struct Vm {
@@ -186,7 +201,7 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_closure, (Vm *, Value *, Value *)) \
     H(int, ph_grow, (Vm *, Ins *, u32)) \
     H(int, ph_call, (Vm *, Ins *, Value *, Value *)) \
-    H(u64, ph_jump, (void *, Regs *, u32, bool)) \
+    H(u64, ph_jump, (void *, Regs *, u32, u32)) \
     H(void, ph_clear, (Vm *, Value *, u32)) \
     H(Value *, ph_named, (Value *, Value *)) \
     H(int, ph_isa, (Vm *, Value *, Value *, Value *)) \
@@ -408,7 +423,7 @@ INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
     bool field = n && v->t == T_UNDEF; // called as a field: see METHOD
     if (field) { v++; n--; refs >>= 1; }
     if (!s->easy || n != s->n || !c->at) return false;
-    u32 ni = 0, nf = 0, ns = 0;
+    u32 have[3] = {0, 0, 0}, used = 0;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < n; i++) {
         Value *x = v + i;
@@ -416,7 +431,9 @@ INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
         u32 tag = x->t, kind = t->kind;
         bool ref = refs >> i & 1;
         bool real = kind == C_F32 || kind == C_F64;
-        u64 bits, *to = real && nf < C_FLTS ? (u64 *)(q->f + nf++) : !real && ni < C_INTS ? q->i + ni++ : q->s + ns++;
+        u32 to = c_next(have, real);
+        u64 bits;
+        used |= 1u << to;
         if (t->of) {
             if (tag == T_MEM) {
                 Ctype *m = x->m->type->ct;
@@ -426,14 +443,14 @@ INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
             else if (tag == T_STR && !ref && t->fixed && t->of->size == 1) bits = (u64)(uintptr_t)x->s->s;
             else return false;
         } else {
-            if (ref || tag < T_BOOL || tag > T_FLT || !c_put(real ? (u8 *)to : (u8 *)&bits, (int)kind, x)) return false;
+            if (ref || tag < T_BOOL || tag > T_FLT || !c_put(real ? (u8 *)(q->at + to) : (u8 *)&bits, (int)kind, x)) return false;
             if (real) continue;
             bits = kind == C_BOOL ? x->i != 0 : (u64)x->i;
         }
-        *to = bits;
+        q->at[to] = bits;
     }
     u32 kind = s->ret->kind;
-    u64 out = ph_jump(c->at, q, kind, ns > C_FEW);
+    u64 out = ph_jump(c->at, q, kind, used);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) leave(vm, v + i);
     if (field) a->t = T_NULL;
@@ -740,11 +757,20 @@ CC int JUMP(Vm *, Value *, Ins *);
 #pragma clang diagnostic ignored "-Wint-conversion"
 #pragma clang diagnostic ignored "-Wparentheses-equality"
 typedef __attribute__((may_alias)) u8 u1; typedef __attribute__((may_alias)) uint16_t u2; typedef __attribute__((may_alias)) u32 u4; typedef __attribute__((may_alias)) u64 u8_;
-typedef __attribute__((may_alias)) float f4; typedef __attribute__((may_alias)) double f8;
+typedef __attribute__((may_alias)) float f4;
 INL double real(u64 x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
 INL u64 bits(double d) { u64 x; __builtin_memcpy(&x, &d, 8); return x; }
+#define C_DIRECT(name, R, more) INL R name(Regs *q, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 at, double s, double t, double u, double v, double w, double x, double y, double z) { return C_CALL(R, more, a, b, c, d, e, f, s, t, u, v, w, x, y, z); }
+C_DIRECT(c_int, u64, 0) C_DIRECT(c_f64, double, 0) C_DIRECT(c_f32, float, 0) C_DIRECT(c_int_more, u64, 1) C_DIRECT(c_f64_more, double, 1) C_DIRECT(c_f32_more, float, 1)
+#define ANY(type, reg) ({ type x_; __asm__("" : "=" reg(x_)); x_; }) // whatever is there
 #define over(op, x, y) ({ i64 t_; (u64)__builtin_##op##_overflow((i64)(x), (i64)(y), &t_); })
 #define TWO(a, b) (Value){.i = (i64)(a), .t = (u32)(b), .x = (u32)((b) >> 32)} // a value goes in two registers
+#define c_int(...) c_int(&vm->regs, __VA_ARGS__)
+#define c_f64(...) c_f64(&vm->regs, __VA_ARGS__)
+#define c_f32(...) c_f32(&vm->regs, __VA_ARGS__)
+#define c_int_more(...) c_int_more(&vm->regs, __VA_ARGS__)
+#define c_f64_more(...) c_f64_more(&vm->regs, __VA_ARGS__)
+#define c_f32_more(...) c_f32_more(&vm->regs, __VA_ARGS__)
 #define ph_free(vm, a, b) ph_free(vm, TWO(a, b))
 #define ph_throw(vm, pc, a, b) ph_throw(vm, pc, TWO(a, b))
 CC int loop_head(Vm *, Value *, Ins *);

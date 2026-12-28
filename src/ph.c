@@ -1148,34 +1148,32 @@ NATIVE(ob_get_clean) {
 // ------------------------------------------------------------------------------ calls to C
 
 // No generated code: one call with room for every argument fits all signatures, because the caller cleans up and a
-// function reads only the arguments it knows. Windows: a variadic call passes the first four both as integers and as
-// doubles, the others in order. Elsewhere integers and doubles have their own registers, the others follow in order.
+// function reads only the arguments it knows.
 typedef struct { u64 a, b; } Rii; typedef struct { double a, b; } Rff; typedef struct { u64 a; double b; } Rif; typedef struct { double a; u64 b; } Rfi;
 static void c_jump(void *at, Regs *q, int kind, u8 *out) { // kind: two bits, set where a double comes back
+    u32 stack = (1u << q->n[2]) - 1;
 #ifdef _WIN32
-    if (kind & 1) { double x = C_CALL(double, q->ns <= C_FEW); memcpy(out, &x, 8); } else { u64 x = C_CALL(u64, q->ns <= C_FEW); memcpy(out, &x, 8); }
+    if (kind & 1) { double x = C_CALL(double, stack, C_REGS); memcpy(out, &x, 8); } else { u64 x = C_CALL(u64, stack, C_REGS); memcpy(out, &x, 8); }
 #else
-    if (kind == 0) { Rii x = C_CALL(Rii, q->ns <= C_FEW); memcpy(out, &x, 16); }
-    if (kind == 1) { Rfi x = C_CALL(Rfi, q->ns <= C_FEW); memcpy(out, &x, 16); }
-    if (kind == 2) { Rif x = C_CALL(Rif, q->ns <= C_FEW); memcpy(out, &x, 16); }
-    if (kind == 3) { Rff x = C_CALL(Rff, q->ns <= C_FEW); memcpy(out, &x, 16); }
+    if (kind == 0) { Rii x = C_CALL(Rii, stack, C_REGS); memcpy(out, &x, 16); }
+    if (kind == 1) { Rfi x = C_CALL(Rfi, stack, C_REGS); memcpy(out, &x, 16); }
+    if (kind == 2) { Rif x = C_CALL(Rif, stack, C_REGS); memcpy(out, &x, 16); }
+    if (kind == 3) { Rff x = C_CALL(Rff, stack, C_REGS); memcpy(out, &x, 16); }
 #endif
 }
-API u64 ph_jump(void *at, Regs *q, u32 ret, bool more) { // ret: the kind of the result. A float comes back as a double. more: there are arguments on the stack
-    if (ret != C_F32 && ret != C_F64) return C_CALL(u64, !more);
-    double x = ret == C_F64 ? C_CALL(double, !more) : (double)(C_CALL(float, !more));
+API u64 ph_jump(void *at, Regs *q, u32 ret, u32 used) { // ret: the kind of the result. A float comes back as a double. used: where there is an argument, a bit each
+    if (ret != C_F32 && ret != C_F64) return C_CALL(u64, used >> C_STACK, C_REGS);
+    double x = ret == C_F64 ? C_CALL(double, used >> C_STACK, C_REGS) : (double)(C_CALL(float, used >> C_STACK, C_REGS));
     u64 bits;
     memcpy(&bits, &x, 8);
     return bits;
 }
-static void *c_place(Regs *q, bool f) { // where the next argument goes; null: too many
-    if (f && q->nf < C_FLTS) return q->f + q->nf++;
-    if (!f && q->ni < C_INTS) return q->i + q->ni++;
-    return q->ns++ < C_SLOTS ? q->s + q->ns - 1 : NULL;
-}
 static void c_push(Regs *q, u64 bits, bool f) {
-    void *to = c_place(q, f);
-    if (to) memcpy(to, &bits, 8);
+    u32 to = c_next(q->n, f);
+    if (q->n[2] <= C_SLOTS) q->at[to] = bits;
+#ifdef _WIN32
+    if (to >= C_FLT && to < C_STACK) q->at[to < C_FLT + 2 ? C_FLT + 3 - to : to - C_FLT + 2] = bits; // a function with ... looks for it among the integers
+#endif
 }
 static int c_floats(Ctype *t, u32 off) { // the halves of a struct of 16 bytes that hold only floats, as bits
     if (t->kind == C_F32 || t->kind == C_F64) return 3;
@@ -1234,7 +1232,7 @@ static bool c_pass(Vm *vm, Fn *f, Regs *q, Loan *l, Ctype *t, Value *v, u32 i, b
         if (!c_whole(t)) {
 #ifdef __x86_64__
 #ifndef _WIN32
-            for (u32 j = 0; j < words; j++) { u64 x = 0; memcpy(&x, p + 8 * j, j + 1 == words ? t->size - 8 * j : 8); if (q->ns < C_SLOTS) q->s[q->ns] = x; q->ns++; }
+            for (u32 j = 0; j < words; j++) { u64 x = 0; memcpy(&x, p + 8 * j, j + 1 == words ? t->size - 8 * j : 8); if (q->n[2] < C_SLOTS) q->at[C_STACK + q->n[2]] = x; q->n[2]++; }
             return true;
 #endif
 #endif
@@ -1246,8 +1244,8 @@ static bool c_pass(Vm *vm, Fn *f, Regs *q, Loan *l, Ctype *t, Value *v, u32 i, b
         c_push(q, w[0], false);
 #else
         u32 nf = (flt & 1) + (words > 1 && flt & 2), ni = words - nf;
-        bool fits = q->nf + nf <= C_FLTS && q->ni + ni <= C_INTS;
-        for (u32 j = 0; j < words; j++) if (fits) c_push(q, w[j], flt >> j & 1); else { if (q->ns < C_SLOTS) q->s[q->ns] = w[j]; q->ns++; }
+        bool fits = q->n[1] + nf <= 8 && q->n[0] + ni <= C_INTS;
+        for (u32 j = 0; j < words; j++) if (fits) c_push(q, w[j], flt >> j & 1); else { if (q->n[2] < C_SLOTS) q->at[C_STACK + q->n[2]] = w[j]; q->n[2]++; }
 #endif
         (void)flt; (void)words;
         return true;
@@ -1290,7 +1288,7 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     Csig *c = f->c->sig;
     if (n && v->t == T_UNDEF) { v++; n--; refs >>= 1; a->t = T_NULL; } // called as a field: see METHOD
     Regs q; // the registers that no argument uses may hold anything
-    q.ni = q.nf = q.ns = 0;
+    memset(q.n, 0, sizeof q.n);
     Loan loan[32];
     u64 out[2] = {0};
     Mem *back = NULL;
@@ -1304,7 +1302,7 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     }
     u32 done = 0;
     for (; ok && done < n; done++) { loan[done].p = NULL; loan[done].text = false; ok = c_pass(vm, f, &q, loan + done, done < c->n ? c->arg[done] : NULL, v + done, done + 1, refs >> done & 1); }
-    if (ok && q.ns > C_SLOTS) FAILS("Error", "%s(): too many arguments for a C call", f->name);
+    if (ok && q.n[2] > C_SLOTS) FAILS("Error", "%s(): too many arguments for a C call", f->name);
 #if !defined(__x86_64__)
     for (u32 i = 0; ok && i <= c->n; i++) if ((i < c->n ? c->arg[i] : c->ret)->kind == C_STRUCT) FAILS("Error", "%s(): structs by value are not supported here yet", f->name);
 #endif
