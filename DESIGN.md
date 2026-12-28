@@ -258,7 +258,7 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 | Who waits, and in what order things run | **Ours**: a list of sources | It has to live with loops of others: GUI, libraries, what comes later |
 | Our own I/O: sockets, timers, processes, pipes, console, DNS, files, directories | **libuv** [proposed], as one of the sources | Solved on all five systems; about 200 KB |
 | Sockets of other libraries (curl, libpq) | `uv_poll` | Readiness; on Windows it uses AFD |
-| C calls that block | A pool of ours | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
+| C calls that block | A pool of ours, that starts when it is first used | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
@@ -273,32 +273,46 @@ its state can be saved.
 typedef struct { void *x; Handle (*handle)(void *); int (*timeout)(void *); void (*run)(void *); } Source;
 ```
 
-what it waits on (a descriptor, or a HANDLE), until when, and: go on without waiting. We wait for all of them with `poll`, or `WaitForMultipleObjects`, and
-one more handle that other threads use to wake us. These two calls and the type `Handle` are all that changes from one system to another.
+what it waits on (a descriptor, or a HANDLE), until when, and: go on without waiting.
 
-| What | How it comes in |
+**Everything is on the main thread [decided].** There is one wait, for all of them: who gets ready does its work, then we wait for any of them again. No
+thread waits for us, because on macOS, iOS and Android the main one is all a GUI gives. On Unix the sources and the next deadline go in one descriptor of
+ours (an epoll or kqueue inside another, `timerfd` or `EVFILT_TIMER`); on Windows they are a list of handles, one of them a high resolution timer.
+
+| Who owns the main thread | Who waits |
 |---|---|
-| libuv, curl through `uv_poll`, a loop that shows its descriptor | A source |
-| A library that works on its own thread, or only blocks (tokio, Turso, audio) | It completes a ticket with `ph_done`, from its thread or from the pool |
-| A GUI, or any program that owns the main thread | The same wait goes on a thread, that calls `wake()` of the host and stops until the host has called `ph_run` |
+| Nobody else | We do |
+| Win32 | We do, with `MsgWaitForMultipleObjectsEx`: messages and handles together |
+| macOS, iOS | Its run loop: our kqueue in a `CFFileDescriptor`, in the common modes |
+| Android | Its looper: our epoll with `ALooper_addFd` |
+| GLib, Qt, any loop that takes a descriptor | That loop |
 
-A GUI is not asked for anything but a way to wake it (`PostMessage`, `CFRunLoopSourceSignal`, `g_idle_add`, `ALooper_wake`), so there is no code for each. It also
-works when the GUI does not come back to its loop, as Windows does while a window is dragged or a menu is open.
+One adapter for each row, a few lines. Any other host calls `ph_run` when our descriptor is ready.
 
-- When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
-- At most 63 sources on Windows. They are loops, not sockets.
+1. **What a source calls never runs ph code**: it only marks a coroutine as ready, and it runs when all sources are done. `uv_run` cannot be inside itself,
+   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on.
+2. The next deadline is set *before* running coroutines, for the same reason.
+3. After a few turns it goes back to the GUI even if there is more to do.
+4. While Windows is in a loop of its own (a window that is dragged, a menu, a dialog) nobody waits for our handles: a window timer of 10 ms calls `ph_run`, and it is there only
+   as long as that lasts.
+5. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
+
+**Threads only for what blocks**: a C function called with `blocking`, and the ones of libuv for files and DNS. They start when they are first used, never run ph
+code, and complete a ticket with `ph_done`. So does a library with threads of its own.
+
+- At most 62 sources on Windows. They are loops, not sockets.
 - On Windows libuv shows no descriptor, but the queue it waits on is a field of `uv_loop_t`, and a queue can be waited on like any handle. This is not documented.
 
-Tried on Windows and Linux with one source file and libuv 1.52.1 as it is: two loops that do not know each other, a process, a thread that completes
-tickets, and a host with its own loop, on Windows a window. One wait in 300 ms with nothing to do. One byte back and forth, in µs:
+Tried with one source file and libuv 1.52.1 as it is, on Windows in a window and on Linux in the main loop of GLib: two loops that do not know each other, a
+process, a coroutine that opens a dialog (a loop inside) while the others go on. One wait in 300 ms with nothing to do. One byte back and forth, in µs:
 
 | | Windows | Linux (WSL) |
 |---|---:|---:|
 | libuv alone | 35 to 36 | 43 to 44 |
-| the main thread is ours | 36 to 37 | 43 to 46 |
-| the main thread is of a GUI | 44 | 58 |
+| everything in the loop of the GUI | 38 to 39 | 44 to 47 |
+| the same, with a thread that waits | 44 | 58 |
 
-macOS was not tried.
+macOS, iOS and Android were not tried.
 
 ## 10. FFI [first version done]
 
@@ -331,8 +345,8 @@ ARM64, `blocking` calls on a thread pool.
 
 No global state except the JIT's code area, to be moved into a shared context before threads arrive.
 **One VM per thread, no shared memory [proposed]**: counters stay non-atomic, with no locks and no global collector. VMs
-exchange messages through the serializer. The host keeps its own loop: it gives `wake()`, and calls `ph_run(ph, us)` when it is
-woken. See section 9.
+exchange messages through the serializer. The host keeps its own loop, and that
+calls `ph_run(ph)` when our descriptor is ready. See section 9.
 
 ## 12. Batteries
 
