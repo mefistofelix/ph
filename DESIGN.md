@@ -255,13 +255,11 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 
 | Need | Choice | Why |
 |---|---|---|
-| Who waits, and in what order things run | **Ours** | It has to live with other loops: GUI, libraries |
-| Sockets, timers, processes, pipes, console, DNS, files, watching directories | **libuv** [proposed] | Solved on all five systems; about 200 KB |
+| Who waits, and in what order things run | **Ours**: a list of sources | It has to live with loops of others: GUI, libraries, what comes later |
+| Our own I/O: sockets, timers, processes, pipes, console, DNS, files, directories | **libuv** [proposed], as one of the sources | Solved on all five systems; about 200 KB |
 | Sockets of other libraries (curl, libpq) | `uv_poll` | Readiness; on Windows it uses AFD |
-| Any other handle on Windows | `NtAssociateWaitCompletionPacket` | libuv has nothing for it; elsewhere a descriptor is enough |
 | C calls that block | A pool of ours | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
-| Embedding in a foreign loop | It waits on one descriptor, or one handle, of ours | No thread and no polling at intervals |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
 | Serializer, arrays, strings, JSON, parser | Ours | They work directly on our values |
@@ -269,20 +267,36 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 **One model: something is ready, then we read or write.** Nobody else holds a buffer of ours, so a coroutine can be cancelled at any time and
 its state can be saved.
 
-**One wait.** libuv does not say on Windows what it waits on, but it waits in one place only, `uv__poll`. We compile that file with
-`-DGetQueuedCompletionStatusEx=ph_uv_take` and give the loop our own event queue (a completion port of the kernel: nothing to do with the network).
-So we wait, for everything: what belongs to libuv is put aside, and `uv_run(UV_RUN_NOWAIT)` finds it through `ph_uv_take`. Its source is
-not touched. On the other systems `uv_backend_fd` goes in our epoll or kqueue. `uv_backend_timeout` says how long to wait.
+**A loop is a source [proposed].** Whatever has something to wait for gives three things, the same on every system, and libuv is one like the others:
 
-Tried with libuv 1.52.1 on Windows and Linux: timers, processes, wake-ups from threads, directories, DNS; on Windows also pipes, window
-messages and handles of other kinds in the same wait. It sleeps when there is nothing to do. One byte back and forth, in µs:
+```c
+typedef struct { void *x; Handle (*handle)(void *); int (*timeout)(void *); void (*run)(void *); } Source;
+```
+
+what it waits on (a descriptor, or a HANDLE), until when, and: go on without waiting. We wait for all of them with `poll`, or `WaitForMultipleObjects`, and
+one more handle that other threads use to wake us. These two calls and the type `Handle` are all that changes from one system to another.
+
+| What | How it comes in |
+|---|---|
+| libuv, curl through `uv_poll`, a loop that shows its descriptor | A source |
+| A library that works on its own thread, or only blocks (tokio, Turso, audio) | It completes a ticket with `ph_done`, from its thread or from the pool |
+| A GUI, or any program that owns the main thread | The same wait goes on a thread, that calls `wake()` of the host and stops until the host has called `ph_run` |
+
+A GUI is not asked for anything but a way to wake it (`PostMessage`, `CFRunLoopSourceSignal`, `g_idle_add`, `ALooper_wake`), so there is no code for each. It also
+works when the GUI does not come back to its loop, as Windows does while a window is dragged or a menu is open.
+
+- When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
+- At most 63 sources on Windows. They are loops, not sockets.
+- On Windows libuv shows no descriptor, but the queue it waits on is a field of `uv_loop_t`, and a queue can be waited on like any handle. This is not documented.
+
+Tried on Windows and Linux with one source file and libuv 1.52.1 as it is: two loops that do not know each other, a process, a thread that completes
+tickets, and a host with its own loop, on Windows a window. One wait in 300 ms with nothing to do. One byte back and forth, in µs:
 
 | | Windows | Linux (WSL) |
 |---|---:|---:|
-| libuv alone | 34 to 35 | 50.5 |
-| libuv, we wait | 34 to 35 | 50.5 |
-| `uv_poll`, we wait | 35 to 36 | |
-| AFD or epoll called by us | 34 to 36 | 52.4 |
+| libuv alone | 35 to 36 | 43 to 44 |
+| the main thread is ours | 36 to 37 | 43 to 46 |
+| the main thread is of a GUI | 44 | 58 |
 
 macOS was not tried.
 
@@ -317,8 +331,8 @@ ARM64, `blocking` calls on a thread pool.
 
 No global state except the JIT's code area, to be moved into a shared context before threads arrive.
 **One VM per thread, no shared memory [proposed]**: counters stay non-atomic, with no locks and no global collector. VMs
-exchange messages through the serializer. The host keeps its own loop: `ph_pump(vm, ms)` runs for a limited time and
-returns, `ph_next_deadline(vm)` says when to call again.
+exchange messages through the serializer. The host keeps its own loop: it gives `wake()`, and calls `ph_run(ph, us)` when it is
+woken. See section 9.
 
 ## 12. Batteries
 
