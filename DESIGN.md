@@ -317,7 +317,9 @@ A loop gets into another with three things: a descriptor to watch, a deadline, a
 
 On Windows `uv_backend_fd` is -1, also in libuv 1.53. There we are the loop, so nothing has to be given to the system: we wait on `loop.iocp` ourselves. It is a field of the public header, and we
 compile libuv. [Slint](https://slint.dev/blog/slint-and-the-nodejs-event-loop) waits on the same queue, but reads it at a fixed offset, because it is a guest of the libuv that is inside Node.
-No patch of libuv is needed (`UV_LOOP_INTERRUPT_ON_IO_CHANGE`): ph takes the original. The tests on macOS and iOS were made with the original, the others with that copy.
+No patch of libuv is needed (`UV_LOOP_INTERRUPT_ON_IO_CHANGE`): ph takes the original.
+The six libraries at once were tried with the original 1.53.0 on Windows, Linux with GTK and macOS: the same results. On Windows 1.53 also needs `synchronization.lib`. `loop.iocp` must be looked at again
+with each new version.
 
 | Where | Who loops | How ours gets in | What to know |
 |---|---|---|---|
