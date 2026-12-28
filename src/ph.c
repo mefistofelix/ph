@@ -4739,9 +4739,11 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
     if (l->whole && !c.ret) c.ok = false;
     if (!c.ok) goto end;
     loop_lasts(&c);
-    for (u32 i = 0; i < nregs; i++) if (held(head[i]) && c.last[i] >= 0 && (head[i] != T_STR || c.wr[i])) { // a string that does not change stays in the frame
-        u32 m = (u32)loop_slot(&c, i, head[i], true);
-        if (l->whole) piece(&c, BY(head[i], P_RAW) + m, i * 16, 0, 0);
+    for (u32 i = 0; i < nregs; i++) {
+        bool in = held(head[i]) && c.last[i] >= 0 && (head[i] != T_STR || c.wr[i]); // a string that is only looked at stays in the frame
+        for (u32 j = 0; j < n && head[i] == T_STR; j++) in |= c.code[j].op == O_MOV && c.code[j].c == i;
+        int m = in ? loop_slot(&c, i, head[i], true) : 0;
+        if (in && l->whole) piece(&c, BY(head[i], P_RAW) + m, i * 16, 0, 0);
     }
     for (u32 i = 0; i < n && c.ok; i++) {
         u32 op = base_op[c.code[i].op], reg = op == O_FE ? c.code[i].c : c.code[i].a;
