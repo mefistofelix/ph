@@ -251,58 +251,19 @@ runs again from the top and completed steps return the saved result.
 resume where it was, with no replay and no determinism rule. In exchange it only resumes on the same source, and live
 resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 
-## 9. Components and OS APIs [decided]
+## 9. Event loop, components and OS APIs [decided]
 
 | Need | Choice | Why |
 |---|---|---|
-| Who waits, and in what order things run | **Ours**: a list of sources | It has to live with loops of others: GUI, libraries, what comes later |
-| Our own I/O: sockets, timers, processes, pipes, console, DNS, files, directories | **libuv** [proposed], as one of the sources | Solved on all five systems; about 200 KB |
-| Sockets of other libraries (curl, libpq) | `uv_poll` | Readiness; on Windows it uses AFD |
+| Event loop | **None in ph**: who uses it gives `wake` | It has to live inside loops of others, or with none at all |
+| I/O of the `ph` command: sockets, timers, processes, pipes, console, DNS, files, directories | A library over **libuv** [proposed] | The de facto standard, solved on all five systems; about 200 KB, only where it is linked |
 | C calls that block | A pool of ours, that starts when it is first used | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
 | Serializer, arrays, strings, JSON, parser | Ours | They work directly on our values |
 
-**One model: something is ready, then we read or write.** Nobody else holds a buffer of ours, so a coroutine can be cancelled at any time and
-its state can be saved.
-
-**A loop is a source [proposed].** Whatever has something to wait for gives three things, the same on every system, and libuv is one like the others:
-
-```c
-typedef struct { void *x; Handle (*handle)(void *); int (*deadline)(void *); void (*run)(void *); } Source;
-```
-
-what it waits on (a descriptor, or a HANDLE), when its next timer ends if it has one, and: go on without waiting.
-
-**Everything is on the main thread [decided].** There is one wait, for all of them: who gets ready does its work, then we wait for any of them again.
-**Only events make them take turns**: no time slices, no timer that goes to look. A deadline is an event too, a `sleep` that ends, and with no timers there is none. No
-thread waits for us, because on macOS, iOS and Android the main one is all a GUI gives. On Unix the sources and the next deadline go in one descriptor of
-ours (an epoll or kqueue inside another, `timerfd` or `EVFILT_TIMER`); on Windows they are a list of handles, one of them a high resolution timer.
-
-| Who owns the main thread | Who waits |
-|---|---|
-| Nobody else | We do |
-| Win32 | We do, with `MsgWaitForMultipleObjectsEx`: messages and handles together |
-| macOS, iOS | Its run loop: `CFFileDescriptor` in the common modes. **Not working yet**: with a kqueue inside ours it woke twice, then never again |
-| Android | Its looper: our epoll with `ALooper_addFd` |
-| GLib, Qt, any loop that takes a descriptor | That loop |
-
-One adapter for each row, a few lines. Any other host calls `ph_run` when our descriptor is ready.
-
-How something of a library makes our descriptor ready. There are four ways, and in all of them the main thread is only woken by something that happened.
-
-| The library | What we put in our descriptor | Example |
-|---|---|---|
-| has a loop, and shows its descriptor | that descriptor | libuv, any epoll or kqueue |
-| has no loop: it says which sockets to look at, and when to call it | its sockets, through `uv_poll`, and its deadline | curl (`curl_multi_socket_action`), libpq, c-ares |
-| shows nothing: it has threads of its own, or it blocks | the bell, that `ph_done` rings from any thread | tokio, Turso, audio, a `blocking` call |
-| never tells: no descriptor, no callback, no call that waits | the same bell: a thread of the pool calls it every few ms, and rings when there is something [decided] | few, and old |
-
-**One function for all: `ph_done(ticket, value)` [decided].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does
-not know who rang. It puts the value in the queue and calls `wake`, the function that was given to `ph_new`, from any thread.
-
-**ph does not depend on libuv, nor on having an event loop [decided].** This is all that ph and who uses it say to each other:
+### What ph and who uses it say to each other
 
 ```c
 typedef struct { void (*wake)(void *x); void *x; } PhHost;  // called from any thread: make the main one call ph_run
@@ -311,65 +272,92 @@ void ph_run(Ph *);                                          // the main thread: 
 void ph_done(Ph *, PhTicket, PhValue);                      // any thread: this happened
 ```
 
-| Who uses ph | `wake` | There and back, µs: Windows, Linux |
-|---|---|---:|
-| the `ph` command, with its library over libuv | `uv_async_send` | 6 to 9, 42 |
-| a GUI, without libuv | `PostMessage`, `g_idle_add`, `CFRunLoopSourceSignal` | 11 to 12, 43 |
-| a program with a loop of its own (a game) | none: it calls `ph_run` once in each turn | its turn |
-| who only runs scripts | none, and never calls `ph_run` | |
+A coroutine that waits has a ticket. `ph_done` puts the value in a queue and calls `wake`; `ph_run` takes from the queue. The queue is a list with one atomic pointer: no lock, no code for each
+system, 19 lines that were compiled without libuv.
 
-libuv is a library like the others: it calls `ph_done`, and only the `ph` command links it. Without a loop a function that would suspend, like `sleep` or reading a socket, just blocks [proposed]:
-the same script runs in both. The queue is a list with one atomic pointer: no lock, no code for each system, 19 lines that were compiled without libuv.
+| Who uses ph | `wake` |
+|---|---|
+| the `ph` command | `uv_async_send` |
+| a GUI, without libuv | `PostMessage`, `g_idle_add`, `CFRunLoopSourceSignal` with `CFRunLoopWakeUp` |
+| a program with a loop of its own (a game) | none: it calls `ph_run` once in each turn |
+| who only runs scripts | none, and never calls `ph_run` |
 
-libuv alone has nothing the same as `ph_done`. One `uv_async_t` for each wait, with the value in it, would need no queue, but many calls on a handle become one (of 100,000 the loop saw 4,297 on
-Windows and 124 on Linux), so it is no good for a callback that is called again and again; and on Linux each ring looks at all the handles: 340 µs with 50,000 waiting, against 44 with the queue.
+Without an active loop a function that would suspend, like `sleep` or reading a socket, just blocks **[decided]**: the same script runs in both.
 
-With libuv, the handle of `uv_async_send` must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
+### Why it is like this
 
-Six libraries at once on Windows and in GTK (a socket, timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool), 110,091 events:
-none lost, twice, or out of order, all on the main thread; the GUI waited 11 ms at most in GTK, 32 on Windows, where its own timer takes 16.
+| Choice | Why | What was left out |
+|---|---|---|
+| ph has no loop, and does not know libuv | A GUI, a game, a server have theirs already; on macOS, iOS and Android the system loops and never gives the main thread back | A loop of ours, or libuv, in the core |
+| ph code runs only on the main thread | No locks, and counters that are not atomic; a GUI may only be touched from there; phones give nothing else | A thread of ours that waits and wakes the GUI: it worked, but slower (44 µs against 38 on Windows, 58 against 46 on Linux) |
+| Loops take turns only because something happened | Nothing runs when nothing happens, and there is no delay. A `sleep` that ends is an event too | Time slices; a timer of 10 ms while Windows has a dialog open |
+| Something is ready, then we read or write | Nobody else holds a buffer of ours: a coroutine can be cancelled at any time, and its state can be saved | Completion: IOCP reads and writes, `io_uring` |
+| On Windows sockets are watched with AFD (it is inside `uv_poll`) | It says "ready", also for a socket that belongs to another library | `ProcessSocketNotifications`: only sockets, only recent Windows. For any other handle, the handle itself is waited on |
+| One queue for all, with `ph_done` | A program uses many libraries at once, each with its own way: who takes from the queue does not know who rang | `uv_async_send` alone: it carries no value, and joins calls (of 100,000 the loop saw 4,297 on Windows, 124 on Linux). A handle for each wait: 340 µs with 50,000 waiting on Linux, against 44 |
+| Descriptors **and** callbacks | With a descriptor the kernel wakes us, with no thread; a callback is the general case, because most libraries show no descriptor. Both end in the queue | Only one of the two |
+| A synchronous call stops everybody | `MessageBox`, a file dialog, any C function that returns only when it is over: one uses the asynchronous form, or `blocking` | A trick for each kind of dialog |
+
+### Who loops, on each system
+
+A loop gets into another with three things: a descriptor to watch, a deadline, and a function that goes on without waiting (for libuv `uv_backend_fd`, `uv_backend_timeout`, `uv_run` with
+`UV_RUN_NOWAIT`). Each loop goes in by itself, nothing has to be put inside something else.
+
+| Where | Who loops | How ours gets in | What to know |
+|---|---|---|---|
+| the `ph` command | libuv | it is the loop | |
+| Windows | **we do, by hand** | `MsgWaitForMultipleObjectsEx`: messages and handles together, at most 62 | libuv shows no descriptor, but the queue in `uv_loop_t` is a handle like the others (not documented). While a window is moved, or a menu or dialog is open, Windows is in a loop of its own: we wait in `WM_ENTERIDLE`, `WM_ENTERSIZEMOVE` and `WM_WINDOWPOSCHANGED`, until there is a message for it |
+| macOS, iOS | **the system** (run loop) | `CFFileDescriptor` and `CFRunLoopTimer`, in the common modes: they also work while a dialog is open | It tells once, then it has to be asked again: *after* reading, and before running coroutines. Asked before reading, it woke for the first event and never again |
+| Android | **the system** (looper) | `ALooper_addFd`, a `timerfd` | Not tried |
+| GTK | its loop | `g_unix_fd_source_new`, a `timerfd` | `g_source_set_can_recurse`, or it stops while a dialog is open |
+| Qt | its loop | `QSocketNotifier`, `QWinEventNotifier` | Not tried |
+
+### How a library tells us
+
+| The library | Who wakes the main thread | Example |
+|---|---|---|
+| has a loop, and shows its descriptor | the kernel | libuv, any epoll or kqueue |
+| has no loop: it says which sockets to look at, and when to call it | the kernel: its sockets go in `uv_poll` | curl (`curl_multi_socket_action`), libpq, c-ares |
+| has threads of its own, or blocks | `ph_done`, from its callback or at the end of a `blocking` call | tokio, Turso, audio |
+| never tells | `ph_done`, from a thread of the pool that calls it every few ms | few, and old |
 
 **A callback of ours, given to any library [proposed].** The function that C receives is always the same, and does one of three things:
 
 | Who calls it | What it does |
 |---|---|
 | the main thread, during a call of ours (`qsort`) | runs the ph function at once; it cannot suspend |
-| another thread, and nobody wants a result | copies the arguments, puts them in a queue, rings, returns. No ph code on that thread |
+| another thread, and nobody wants a result | copies the arguments, `ph_done`, returns. No ph code on that thread |
 | another thread, and the library wants a result, or passes a pointer that is only good now | the same, then that thread waits for the answer of the main one |
 
-- One ring for all that is in the queue. The main thread takes 512 of them, then the GUI has its turn: without this limit threads that never stop kept it for hundreds of ms.
-- A ticket has a number that changes each time it is used: completed twice, or when nobody waits any more, it is ignored.
-- **It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `blocking`.
-- A library that wants all its calls from the same thread gets one of the pool for itself.
+**Threads only for what blocks**: a call with `blocking`, a library that never tells, and the ones of libuv for files and DNS. They start when they are first used, and never run ph code. A library that
+wants all its calls from the same thread gets one for itself.
 
-1. **What a source calls never runs ph code**: it only marks a coroutine as ready, and it runs when all sources are done. `uv_run` cannot be inside itself,
-   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on (on GLib with `g_source_set_can_recurse`).
-2. The next deadline is set *before* running coroutines, for the same reason.
-3. After a few turns it goes back to the GUI even if there is more to do, and leaves our descriptor ready, to be called again.
-4. While a window is moved, or a menu or a dialog is open, Windows is in a loop of its own, that hands over to the window: `WM_ENTERIDLE` when a menu or a dialog has nothing
-   to do, `WM_ENTERSIZEMOVE` and `WM_WINDOWPOSCHANGED` when a window is moved. There we do the same wait as always, until there is a message for that loop.
-5. **A synchronous call stops everybody [decided]**: `MessageBox`, a file dialog, any C function that returns only when it is over. Use the asynchronous form, or `blocking`.
-6. Every call from the GUI into ph, such as the handler of a click, ends with `ph_run`: libuv tells the kernel about a new socket only when it runs, so without it nobody
-   would ever be woken. And `uv_update_time` comes before starting a timer, or a `sleep` counts from the last time libuv has run.
-7. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
+**It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `blocking`.
 
-**Threads only for what blocks**: a C function called with `blocking`, and the ones of libuv for files and DNS. They start when they are first used, never run ph
-code, and complete a ticket with `ph_done`. So does a library with threads of its own.
+### Rules, each one found by a test that failed
 
-- At most 62 sources on Windows. They are loops, not sockets.
-- On Windows libuv shows no descriptor, but the queue it waits on is a field of `uv_loop_t`, and a queue can be waited on like any handle. This is not documented.
+1. What a loop calls never runs ph code: it only says `ph_done`. `uv_run` cannot be inside itself, while a coroutine may open a dialog, that has a loop inside.
+2. The next deadline is set, and Apple is asked again, before running coroutines: that dialog may last for long, and the others must go on.
+3. `ph_run` takes 512 from the queue, then calls `wake` and returns: threads that never stop kept the GUI out for hundreds of ms.
+4. When the GUI calls ph code, a click for example, libuv must run once before going back: only then it tells the kernel about a new socket. Without it nobody was ever woken.
+5. `uv_update_time` before starting a timer from there, or `sleep` counts from the last time libuv has run.
+6. A libuv loop that is watched must always have something active (never `uv_unref` the handle of `uv_async_send`): with nothing active `uv_run` reads nothing, the descriptor stays ready for ever,
+   and the main thread runs for nothing: 430,000 calls instead of 1,300.
+7. A ticket has a number that changes each time it is used: completed twice, or when nobody waits any more, it is ignored.
 
-Tried with one source file and libuv 1.52.1 as it is, on Windows in a window and on Linux in the main loop of GLib: two loops that do not know each other, a
-process, a coroutine that opens a dialog (a loop inside) while the others go on. One wait in 300 ms with nothing to do. One byte back and forth, in µs:
+### Tried
 
-| | Windows | Linux (WSL) |
+Six libraries at once: a socket, the timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool; 110,091 events. On Windows with a
+window, on Linux in GTK 3, on macOS 26 and in the iOS simulator in `CFRunLoop`: none lost, twice, or out of order, all on the main thread. The GUI waited 11 ms at most in GTK, 19 on iOS, 32 on
+Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK also three downloads of curl, and a dialog of a coroutine while the others go on. Nothing runs in 500 ms with nothing to do.
+
+| Times in µs | Windows | Linux (WSL) |
 |---|---:|---:|
-| libuv alone | 35 to 36 | 43 to 44 |
-| everything in the loop of the GUI | 38 to 39 | 44 to 47 |
-| the same, with a thread that waits | 44 | 58 |
+| one byte back and forth, libuv alone | 35 to 36 | 43 to 44 |
+| the same, in the loop of the GUI | 38 to 39 | 44 to 47 |
+| `ph_done` from another thread and back, `wake` is `uv_async_send` | 6 to 9 | 42 |
+| the same, `wake` is `PostMessage` or `g_idle_add` | 11 to 12 | 43 |
 
-Rule 4 on Windows: with a window being moved, a menu or a dialog, a wake-up from another thread is seen after 10 to 150 µs. Tried by moving with the keyboard, not with the mouse.
-Android was not tried.
+Not tried: Android, Qt, a window moved with the mouse (only with the keyboard), Turso (there was a thread in its place), a real iPhone.
 
 ## 10. FFI [first version done]
 
