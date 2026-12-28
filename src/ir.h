@@ -431,7 +431,7 @@ typedef struct Win { Fn *fn; struct Win *up; struct At *call; int base; u32 dept
 typedef struct At { Win *w; u32 ins; u16 path[PATH]; u8 np; int *e, id; struct At *first, *next; Win *callee; State *st; Code *code; } At; // an instruction in one of its copies: which turn of each loop it is in, which call. first: where the operation begins
 typedef struct Phi { int node; u8 kind, size; int base, off; } Phi; // kind 0: number off of the block; 1: memory
 typedef struct Edge { struct Spot *from, *to; State *st; int *phi; u8 side; bool on; } Edge;
-enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN };
+enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN, E_END };
 typedef struct { u8 op, size, cls, real, want; int out, a, b, off; At *at; Ins *pc; const Inst *in; int *args; } Eff;
 typedef struct Spot { At *at; Block *b; u32 bi, id, n; bool todo, head, live; Edge out[2], **in; u32 nin, cin; State *st, *met; Phi *phi; u32 nphi, cphi; Eff *eff; u32 neff; struct Blk *blk; } Spot; // a block in one copy of its operation
 static struct {
@@ -485,6 +485,7 @@ static u64 ir_mk(int op, u64 x, u64 y) {
 #define MK(op, a, b) (int)ir_mk(op, (u64)(a), (u64)(b))
     if (op == IR_DBL && N(a).op == IR_INT) return (u64)N(a).a;
     if (op == IR_INT && N(a).op == IR_DBL) return (u64)N(a).a;
+    if ((op == IR_DBL && N(a).real) || (op == IR_INT && !N(a).real)) return (u64)a;
     bool swaps = op == IR_ADD || op == IR_MUL || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_EQ;
     if (swaps && (ir_isk(a) || (!ir_isk(b) && a > b))) { int t = a; a = b; b = t; }
     bool kb = two && !real && ir_isk(b);
@@ -1014,8 +1015,9 @@ static void ir_block(Spot *s) {
             if (i->flag & REAL && i->bits == 32 && at >= 0) ir_unfact(&g.now, at); // rounded
         } else if (i->op == I_CALL) ir_call(i, x, n);
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
-        else if (i->op == I_RET) { ir_flush(); ir_eff((Eff){.op = E_EXIT, .at = a->first}); ir_fail("the end of the program"); break; }
+        else if (i->op == I_RET) { ir_flush(); ir_eff((Eff){.op = E_END}); break; } // of the program
         else if (i->op == I_JMP) { ir_way(0, (u32)i->a[0].k); break; }
+        else if (i->op == I_SELECT && ir_isk(x[0])) a->e[i->out] = ir_as(x[N(x[0]).k ? 1 : 2], i->flag & REAL);
         else if (i->op == I_BR) {
             int c = x[0], flip = 0;
             while (N(c).op == IR_XOR && ir_isk(N(c).b) && N(N(c).b).k == 1) { c = ir_look(N(c).a); flip ^= 1; }
@@ -1088,7 +1090,7 @@ static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
 // going forward: when there is no room the value that is needed last goes to memory (ir_grab). An operation has one stencil for each choice
 // of registers, so all there is to do is to pick it. Where ways meet, those that arrive later put their values where the first one did.
 #include "micro.h"
-enum { M_PURE, M_LOAD, M_STORE, M_TEST, M_TAG, M_OV, M_CALL, M_GO, M_EXIT };
+enum { M_PURE, M_LOAD, M_STORE, M_TEST, M_TAG, M_OV, M_CALL, M_GO, M_EXIT, M_END };
 enum { INTS = 9, REGS = 17, PLACES = REGS + SLOTS, AFAR = 60000, NEVER = 65535 }; // places: integers, doubles, vm->slot
 typedef struct { int v; u16 next; bool cold; } Use; // cold: only if it leaves here
 typedef struct { u8 op, size; bool want, dead; int def, a, b, off; u16 next; u8 nu; Use *u; At *at; const Inst *in; int *args; } Mop;
@@ -1200,6 +1202,7 @@ static void ir_list(Blk *b) {
                 ir_add(b, (Mop){.op = M_CALL, .def = e->out, .in = e->in, .args = e->args});
                 break;
             case E_LEAVE: case E_DYN: ir_compute(b, e->a); ir_compute(b, e->b); ir_hot(e->a); ir_hot(e->b); ir_add(b, (Mop){.op = M_GO, .a = e->a, .b = e->b}); break;
+            case E_END: ir_add(b, (Mop){.op = M_END}); break;
             case E_EXIT: ir_all_cold(e->at); ir_add(b, (Mop){.op = M_EXIT, .at = e->at}); break;
             }
         }
@@ -1562,7 +1565,7 @@ static void ir_emit(Blk *b) {
             for (u32 j = 0; j < o->in->n; j++) if (ir_fixed(o->args[j])) t.at[2 + j] = 0;
             ir_shuffle(&t, NULL);
             for (u32 j = 0; j < o->in->n; j++) if (ir_fixed(o->args[j])) ir_out(U_MOV, 2 + (int)j, N(o->args[j]).op == IR_R ? 9 : 10, 0);
-            ir_out(o->in->bits == 64 ? U_CALL8 : U_CALL4, 0, 0, 0)->fn = o->in->fn;
+            ir_out(o->in->bits == 64 ? U_CALL8 : o->in->bits == 32 ? U_CALL4 : U_CALL1, 0, 0, 0)->fn = o->in->fn;
             for (int p = 2; p < REGS; p++) m.s.at[p] = 0;
             m.s.at[2] = o->def;
         } else if (o->op == M_GO) {
@@ -1574,6 +1577,7 @@ static void ir_emit(Blk *b) {
             m.npin = 0;
             return;
         } else if (o->op == M_EXIT) { ir_exit(o->at); return; }
+        else if (o->op == M_END) { ir_out(U_END, 0, 0, 0); return; }
         else if (o->at) { // a guard
             int fix = -1, reg = 0, by = 0; i64 k = 0;
             ir_check(o, &fix, &reg, &by, &k);
@@ -1714,7 +1718,7 @@ static void ir_say(int v) {
     else { printf("%s(", n[x->op]); ir_say(x->a); if (x->b) { printf(","); ir_say(x->b); } printf(")"); }
 }
 static void ir_show(void) {
-    static const char *const n[] = {"load", "store", "guard", "call", "br", "jmp", "leave", "exit", "dyn"};
+    static const char *const n[] = {"load", "store", "guard", "call", "br", "jmp", "leave", "exit", "dyn", "end"};
     for (u32 i = 0; i < g.ns; i++) {
         Spot *s = g.s[i];
         if (!s->live) continue;

@@ -21,7 +21,7 @@
     AK(SHLK, SHIFT(shlq, (i64)((u64)A << K))) AK(SHRK, SHIFT(shrq, (i64)((u64)A >> K))) AK(SARK, SHIFT(sarq, A >> K)) AK(OVAK, if (UNLIKELY(__builtin_add_overflow(A, K, &A))) AWAY) \
     AK(IFEQK, UNLESS(SAME(A, K))) AK(IFLTK, UNLESS(A < K)) AK(IFULTK, UNLESS((u64)A < (u64)K)) \
     TK(IFTAG, UNLESS(*(u32 *)(C + K) == T)) TK(S4T, *(u32 *)(C + K) = T) \
-    NO(JMP, ) NO(CALL4, CALLED(u32)) NO(CALL8, CALLED(i64)) NO(LEFT, ONWARD(ir_left_, r, i0))
+    NO(JMP, ) NO(CALL1, CALLED(u8)) NO(CALL4, CALLED(u32)) NO(CALL8, CALLED(i64)) NO(LEFT, ONWARD(ir_left_, r, i0)) NO(END, return 0)
 #ifdef PH_STENCIL
 typedef __UINT32_TYPE__ __attribute__((unused)) unused_;
 #undef REGS
