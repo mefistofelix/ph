@@ -121,6 +121,8 @@ static Arg ir_arg(const char **pp, u32 bits) { // skips type and attributes. End
 }
 static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: with something not known here
     static Code *done[O_COUNT], bad;
+    static bool ready;
+    if (!ready) { ready = true; ir_init(); }
     if (done[op]) return done[op] == &bad ? NULL : done[op];
     static Inst in[1024]; static Arg args[4096]; static Block bl[128];
     static short block[1024], pair[1024];
@@ -475,12 +477,50 @@ static int ir_node(int op, bool real, int a, int b, i64 k, int bits, int cls) {
     return g.hash[h] = g.nn++;
 }
 static int ir_num(i64 k) { return ir_node(IR_K, false, 0, 0, k, k < 0 ? 64 : k ? 64 - __builtin_clzll((u64)k) : 0, 0); }
-#undef N // of the pieces
+#undef N
 #define N(i) g.n[i]
 static bool ir_isk(int v) { return N(v).op == IR_K; }
+static bool ir_isn(int v) { return ir_isk(v) && !N(v).a; } // a number, and not an address
+// The C it writes runs in another process, where nothing is at the same address: there a number that is an address has a name (its `a`), how to
+// find it when the program begins. All of them come from a function or a type, or are read from where another one points to.
+enum { AT_FN, AT_K, AT_CODE, AT_TYPE, AT_LOADED };
+typedef struct { u8 what; bool values; u32 id; i64 off; u64 at; } Name; // values: a list of Value
+static struct { bool on; Name *n; u32 nn, cn, fns, types; } ir_names; // fns, types: how many there are when the program begins
+static int ir_named(Name x, u64 k) { // address k, inside what is called x
+    if (!ir_names.on) return ir_num((i64)k);
+    u32 i = 1;
+    while (i < ir_names.nn && ir_names.n[i].at != x.at) i++;
+    if (i >= ir_names.nn) {
+        if (i >= ir_names.cn) ir_names.n = realloc(ir_names.n, (ir_names.cn = ir_names.cn ? ir_names.cn * 2 : 64) * sizeof(Name));
+        ir_names.n[i] = x; ir_names.nn = i + 1;
+    }
+    return ir_node(IR_K, false, (int)i, 0, (i64)k, 64, 0);
+}
+static int ir_of_fn(int what, const Fn *f, u32 ins) { // the function, its constants, its code
+    const void *p = what == AT_FN ? (void *)f : what == AT_K ? (void *)f->k : f->code;
+    if (ir_names.on && f->id >= ir_names.fns) ir_fail("a function that is not there yet");
+    return ir_named((Name){.what = (u8)what, .values = what == AT_K, .id = f->id, .at = (u64)(uintptr_t)p}, (u64)(uintptr_t)p + ins * sizeof(Ins));
+}
+static int ir_guessed(u64 k) { // a function or a type
+    if (!ir_names.on || !(k >> 16)) return ir_num((i64)k);
+    for (u32 i = 0; i < ir_names.fns; i++) if ((u64)(uintptr_t)g.vm->fns[i] == k) return ir_of_fn(AT_FN, g.vm->fns[i], 0);
+    for (u32 i = 0; i < ir_names.types; i++) if ((u64)(uintptr_t)g.vm->types[i] == k) return ir_named((Name){.what = AT_TYPE, .id = i, .at = k}, k);
+    ir_fail("something that is not there yet");
+    return ir_num(0);
+}
+static int ir_constant(int base, int off, int size, int cls) { // what is read from there
+    u64 z = 0, from = (u64)N(base).k + (u64)(i64)off;
+    memcpy(&z, (void *)(uintptr_t)from, (size_t)size);
+    if (!ir_names.on || size < 8 || !(z >> 16) || cls == C_STR || cls == C_TAG) return ir_num((i64)z);
+    if (!N(base).a) { ir_fail("an address without a name"); return ir_num(0); }
+    Name *n = ir_names.n + N(base).a;
+    if (n->values && cls == C_ELEM && *(u32 *)(uintptr_t)(from + 8) <= T_FLT) return ir_num((i64)z);
+    for (u32 i = 0; cls >= C_FIELD && i < ir_names.fns; i++) if ((u64)(uintptr_t)g.vm->fns[i]->code == z) return ir_of_fn(AT_CODE, g.vm->fns[i], 0); // execution may come in there
+    return ir_named((Name){.what = AT_LOADED, .values = cls == C_ARRV, .id = (u32)N(base).a, .off = (i64)(from - n->at), .at = z}, z);
+}
 static void ir_split(int v, int *base, int *off) { // an address: base and distance
     *base = v; *off = 0;
-    if (N(v).op == IR_ADD && ir_isk(N(v).b) && N(N(v).b).k == (int)N(N(v).b).k) { *off = (int)N(N(v).b).k; *base = N(v).a; }
+    if (N(v).op == IR_ADD && ir_isn(N(v).b) && N(N(v).b).k == (int)N(N(v).b).k) { *off = (int)N(N(v).b).k; *base = N(v).a; }
 }
 static int ir_root(int v) { // where an address comes from: the machine, the frame, the elements of an array, something else
     int a = v;
@@ -494,6 +534,11 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     if (!two) b = 0;
     if (ir_isk(a) && (!two || ir_isk(b))) {
         i64 k = (i64)ir_fold(op, (u64)N(a).k, (u64)N(b).k);
+        int na = N(a).a, nb = two ? N(b).a : 0;
+        if (na || nb) { // an address: it can only be moved or compared
+            if ((op == IR_ADD && !(na && nb)) || (op == IR_SUB && !nb)) return (u64)ir_node(IR_K, false, na ? na : nb, 0, k, 64, 0);
+            if (op != IR_EQ && !(op == IR_SUB && na == nb)) return (u64)ir_node(op, real, a, b, 0, 64, 0);
+        }
         return (u64)(real ? ir_node(IR_K, true, 0, 0, k, 64, 0) : ir_num(k));
     }
 #define MK(op, a, b) (int)ir_mk(op, (u64)(a), (u64)(b))
@@ -502,31 +547,31 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     if ((op == IR_DBL && N(a).real) || (op == IR_INT && !N(a).real)) return (u64)a;
     bool swaps = op == IR_ADD || op == IR_MUL || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_EQ;
     if (swaps && (ir_isk(a) || (!ir_isk(b) && a > b))) { int t = a; a = b; b = t; }
-    bool kb = two && !real && ir_isk(b);
+    bool kb = two && !real && ir_isn(b);
     i64 k = kb ? N(b).k : 0;
     if (op == IR_SUB) {
         if (kb) return ir_mk(IR_ADD, (u64)a, (u64)ir_num((i64)-(u64)k));
         if (a == b) return (u64)ir_num(0);
-        if (N(b).op == IR_ADD && ir_isk(N(b).b)) return ir_mk(IR_ADD, ir_mk(op, (u64)a, (u64)N(b).a), (u64)ir_num((i64)-(u64)N(N(b).b).k));
+        if (N(b).op == IR_ADD && ir_isn(N(b).b)) return ir_mk(IR_ADD, ir_mk(op, (u64)a, (u64)N(b).a), (u64)ir_num((i64)-(u64)N(N(b).b).k));
         if (N(a).op == IR_ADD && ir_isk(N(a).b)) return ir_mk(IR_ADD, ir_mk(op, (u64)N(a).a, (u64)b), (u64)N(a).b);
     }
     if (op == IR_ADD) { // numbers go outside
         if (kb && !k) return (u64)a;
-        if (N(a).op == IR_ADD && ir_isk(N(a).b)) return kb ? ir_mk(op, (u64)N(a).a, (u64)ir_num((i64)((u64)N(N(a).b).k + (u64)k))) : ir_mk(op, ir_mk(op, (u64)N(a).a, (u64)b), (u64)N(a).b);
+        if (N(a).op == IR_ADD && ir_isk(N(a).b)) return ir_isk(b) ? ir_mk(op, (u64)N(a).a, ir_mk(op, (u64)N(a).b, (u64)b)) : ir_mk(op, ir_mk(op, (u64)N(a).a, (u64)b), (u64)N(a).b);
         if (N(b).op == IR_ADD && ir_isk(N(b).b)) return ir_mk(op, ir_mk(op, (u64)a, (u64)N(b).a), (u64)N(b).b);
     }
     if (kb && !k && (op == IR_OR || op == IR_XOR || op == IR_SHL || op == IR_SHR || op == IR_SAR)) return (u64)a;
     if (kb && !k && (op == IR_AND || op == IR_MUL || op == IR_OVA || op == IR_OVM || op == IR_ULT)) return (u64)ir_num(0);
     if (kb && k == 1 && (op == IR_MUL || op == IR_OVM)) return op == IR_MUL ? (u64)a : (u64)ir_num(0);
     if (kb && op == IR_MUL && k > 0 && !(k & (k - 1))) return ir_mk(IR_SHL, (u64)a, (u64)ir_num(__builtin_ctzll((u64)k)));
-    if (kb && op == IR_SHL && N(a).op == IR_ADD && ir_isk(N(a).b)) return ir_mk(IR_ADD, ir_mk(op, (u64)N(a).a, (u64)b), (u64)ir_num((i64)((u64)N(N(a).b).k << k)));
+    if (kb && op == IR_SHL && N(a).op == IR_ADD && ir_isn(N(a).b)) return ir_mk(IR_ADD, ir_mk(op, (u64)N(a).a, (u64)b), (u64)ir_num((i64)((u64)N(N(a).b).k << k)));
     if (kb && op == IR_OVS && k != INT64_MIN) return ir_mk(IR_OVA, (u64)a, (u64)ir_num(-k));
     if (op == IR_XOR && a == b) return (u64)ir_num(0);
-    if (kb && op == IR_XOR && N(a).op == IR_XOR && ir_isk(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k ^ k));
+    if (kb && op == IR_XOR && N(a).op == IR_XOR && ir_isn(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k ^ k));
     int ba = N(a).bits, bb = N(b).bits;
     if (kb && op == IR_AND) {
         if (!((u64)k & ((u64)k + 1)) && ba <= bb) return (u64)a; // a mask that takes nothing away
-        if (N(a).op == IR_AND && ir_isk(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k & k));
+        if (N(a).op == IR_AND && ir_isn(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k & k));
         if (N(a).op == IR_ADD && ir_isk(N(a).b) && N(N(a).a).op == IR_AND && N(N(a).a).b == b && !((u64)k & ((u64)k + 1))) return ir_mk(op, ir_mk(IR_ADD, (u64)N(N(a).a).a, (u64)N(a).b), (u64)b);
         if (N(a).op == IR_OR && N(N(a).a).op == IR_SHL && ir_isk(N(N(a).a).b) && N(N(N(a).a).b).k >= bb) return ir_mk(op, (u64)N(a).b, (u64)b); // two halves put together
         if (N(a).op == IR_OR && N(N(a).b).op == IR_SHL && ir_isk(N(N(a).b).b) && N(N(N(a).b).b).k >= bb) return ir_mk(op, (u64)N(a).a, (u64)b);
@@ -534,8 +579,8 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     if (op == IR_EQ) {
         if (a == b) return (u64)ir_num(1);
         if (kb && !k && N(a).op == IR_OUT && N(a).cls == C_RC) return (u64)ir_num(0); // what is there has somebody that holds it
-        if (kb && N(a).op == IR_ADD && ir_isk(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num((i64)((u64)k - (u64)N(N(a).b).k)));
-        if (kb && N(a).op == IR_AND && ir_isk(N(a).b) && N(N(a).a).op == IR_ADD && ir_isk(N(N(a).a).b)) { // a narrow sum
+        if (kb && N(a).op == IR_ADD && ir_isn(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num((i64)((u64)k - (u64)N(N(a).b).k)));
+        if (kb && N(a).op == IR_AND && ir_isn(N(a).b) && N(N(a).a).op == IR_ADD && ir_isn(N(N(a).a).b)) { // a narrow sum
             u64 m = (u64)N(N(a).b).k;
             int v = N(N(a).a).a;
             if (!(m & (m + 1)) && N(v).bits <= N(N(a).b).bits) return ir_mk(op, (u64)v, (u64)ir_num((i64)(((u64)k - (u64)N(N(N(a).a).b).k) & m)));
@@ -554,8 +599,8 @@ static u64 ir_mk(int op, u64 x, u64 y) {
         int d = N(a).op == IR_ADD && ir_isk(N(a).b) ? N(a).a : a;
         if (N(d).op == IR_SUB && ir_isk(N(d).a) && N(N(d).b).op == IR_R) return (u64)ir_num(0);
     }
-    if (op == IR_LT && ir_isk(a) && N(a).k != INT64_MAX) return ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
-    if (op == IR_ULT && ir_isk(a)) return N(a).k == -1 || (bb < 64 && (1ull << bb) - 1 <= (u64)N(a).k) ? (u64)ir_num(0) : ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
+    if (op == IR_LT && ir_isn(a) && N(a).k != INT64_MAX) return ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
+    if (op == IR_ULT && ir_isn(a)) return N(a).k == -1 || (bb < 64 && (1ull << bb) - 1 <= (u64)N(a).k) ? (u64)ir_num(0) : ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
     if (kb && op == IR_ULT && k == 1) return ir_mk(IR_EQ, (u64)a, (u64)ir_num(0));
     if (kb && op == IR_ULT && ba < 64 && (1ull << ba) - 1 < (u64)k) return (u64)ir_num(1);
     int bits = op == IR_AND ? (ba < bb ? ba : bb) : op == IR_OR || op == IR_XOR ? (ba > bb ? ba : bb) : op == IR_SHR && kb ? (ba > k ? ba - (int)k : 0) : op == IR_SHL && kb ? (ba + k < 64 ? ba + (int)k : 64)
@@ -856,7 +901,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     int at = ir_fact(s, base, off, size);
     if (at >= 0) return ir_as(ir_look(s->m[at].val), real);
     if (ir_isk(base) && (u64)N(base).k >> 16) { // constants and functions do not change. A small number is no address: we are where it never goes
-        if (cls != C_RC && cls != C_CHAIN && cls != C_INS) { u64 z = 0; memcpy(&z, (void *)(uintptr_t)(N(base).k + off), (size_t)size); return ir_as(ir_num((i64)z), real); }
+        if (cls != C_RC && cls != C_CHAIN && cls != C_INS) return ir_as(ir_constant(base, off, size, cls), real);
     }
     int lo = ir_fact(s, base, off, 4), hi = ir_fact(s, base, off + 4, 4), all = ir_fact(s, base, off, 8);
     if (size == 4 && all >= 0) return MK(IR_AND, ir_as(s->m[all].val, false), ir_num(0xFFFFFFFF));
@@ -877,7 +922,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     if (i->mark >= 0 && !s->spent) {
         Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
         if (w->set >> i->mark & 1 && !(w->many >> i->mark & 1)) { // always the same: checked once, then it is a number
-            int k = ir_num((i64)w->val[i->mark]);
+            int k = ir_guessed(w->val[i->mark]);
             ir_eff((Eff){.op = E_GUARD, .a = MK(IR_EQ, v, k), .want = 1, .at = g.at->first});
             ir_know(s, v, k);
             v = k;
@@ -889,16 +934,15 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
 }
 static int ir_r(void) { return ir_node(IR_R, false, 0, 0, 0, 64, 0); }
 static int ir_vm(void) { return ir_node(IR_VM, false, 0, 0, 0, 64, 0); }
-static bool *ir_alive(Fn *f, u32 ins); // which registers somebody may still read
 static void ir_begin(At *a) { // an operation begins: what does not depend on how we got here
     State *s = &g.now;
     Win *w = a->w;
     int r = ir_r(), regs = w->fn->nregs;
     s->spent = false;
     if (ir_fact(s, ir_vm(), 0, 8) < 0) ir_learn(s, ir_vm(), 0, 8, C_FIELD, MK(IR_ADD, r, ir_num(w->base)), false);
-    if (ir_fact(s, r, w->base - 32, 8) < 0) ir_learn(s, r, w->base - 32, 8, C_FIELD, ir_num((i64)(uintptr_t)w->fn), false);
-    if (ir_fact(s, r, w->base - 16, 8) < 0) ir_learn(s, r, w->base - 16, 8, C_FIELD, ir_num((i64)(uintptr_t)w->fn->k), false);
-    if (w->call && ir_fact(s, r, w->base - 24, 8) < 0) ir_learn(s, r, w->base - 24, 8, C_FIELD, ir_num((i64)(uintptr_t)(w->up->fn->code + w->call->ins + 1)), false);
+    if (ir_fact(s, r, w->base - 32, 8) < 0) ir_learn(s, r, w->base - 32, 8, C_FIELD, ir_of_fn(AT_FN, w->fn, 0), false);
+    if (ir_fact(s, r, w->base - 16, 8) < 0) ir_learn(s, r, w->base - 16, 8, C_FIELD, ir_of_fn(AT_K, w->fn, 0), false);
+    if (w->call && ir_fact(s, r, w->base - 24, 8) < 0) ir_learn(s, r, w->base - 24, 8, C_FIELD, ir_of_fn(AT_CODE, w->up->fn, w->call->ins + 1), false);
     if (w->call && ir_fact(s, r, w->base - 8, 4) < 0) ir_learn(s, r, w->base - 8, 4, C_FIELD, ir_num((w->base - w->up->base) / 16), false);
     if (w->call && ir_fact(s, r, w->base - 4, 4) < 0) ir_learn(s, r, w->base - 4, 4, C_FIELD, ir_num(w->up->fn->code[w->call->ins].b), false);
     bool *alive = ir_alive(w->fn, a->ins);
@@ -917,49 +961,6 @@ static void ir_begin(At *a) { // an operation begins: what does not depend on ho
         else ir_unfact(s, i--);
     }
 }
-static bool ir_reads(const Ins *in, u32 k, const Fn *f) { // may it read register k? If in doubt, yes. The last one is the cursor
-    u32 op = base_op[in->op];
-    if (k == f->nregs) return (op > O_LREF && op <= O_LPOP) || op == O_AS;
-    bool b = k == in->b, c = k == in->c && op == in->op;
-    if (k >= f->nlocals && k < f->nheld) return true; // an error releases them
-    switch (op) {
-    case O_JMP: case O_LAPP: case O_LGET: case O_NEWARR: return false;
-    case O_FREE: case O_RET: case O_LREF: case O_THROW: case O_LAND: return k == in->a;
-    case O_MOV: case O_LIDX: case O_LPUT: case O_LFIND: case O_LDEL: case O_ECHO: return c;
-    case O_TAKE: case O_BOOL: case O_NOT: case O_JF: case O_JT: case O_JNN: return b;
-    case O_CALL: case O_CALLR: case O_TCALL: return c || (k >= in->a && k < in->a + 2u + in->b);
-    case O_FE: return b || c || k == in->b + 1u;
-    case O_FKEY: return b || k == in->b + 1u;
-    case O_METHOD: return b || c || (k > in->b && k < in->b + 4u);
-    case O_RETR: case O_CLOSURE: return k < f->nlocals || k == in->a || c;
-    case O_CMP: case O_CONCAT: case O_GET: return b || c;
-    default: return ((op >= O_ADD && op <= O_SHR) || (op >= O_EQ && op <= O_GE) || jumps((int)op) ? false : k == in->a) || b || c;
-    }
-}
-static bool ir_writes(const Ins *in, u32 k, const Fn *f) { // does it certainly replace register k?
-    u32 op = base_op[in->op];
-    if (k == f->nregs) return op == O_LREF || op == O_SREF || op == O_PUSH || op == O_PUT;
-    return k == in->a && (op == O_MOV || op == O_TAKE || op == O_BOOL || op == O_NOT || (op >= O_ADD && op <= O_GET) || op == O_LGET || op == O_FKEY) && op != O_ECHO;
-}
-static bool *ir_alive(Fn *f, u32 ins) {
-    u32 n = f->nregs + 1u;
-    if (!f->alive) {
-        bool *a = f->alive = calloc(f->ncode + 1, n);
-        for (bool more = true; more; ) {
-            more = false;
-            for (u32 i = f->ncode; i--; ) for (u32 k = 0; k < n; k++) {
-                const Ins *in = f->code + i;
-                u32 to = jumps(in->op) ? i + (u32)(int)(int16_t)in->a : f->ncode, op = base_op[in->op];
-                bool ends = op == O_JMP || op == O_RET || op == O_RETR || op == O_THROW || op == O_HALT;
-                bool v = (!ends && a[(i + 1) * n + k]) || a[to * n + k];
-                v = ir_reads(in, k, f) || (v && !ir_writes(in, k, f)) || (f->ntries && k < f->nlocals);
-                if (v && !a[i * n + k]) more = a[i * n + k] = true;
-            }
-        }
-    }
-    return f->alive + ins * n;
-}
-
 static u64 ir_make(int op, u64 a, u64 b) { return (u64)ir_look((int)ir_mk(op, a, b)); }
 static bool ir_inside(const Win *w, u32 ins) { return w->up || (ins >= g.l->start && ins <= g.l->end); }
 static bool ir_outside(const At *a, u32 bi) { // does this block only go on out of the region, or of a loop? Sooner or later it happens
@@ -1063,7 +1064,7 @@ static void ir_block(Spot *s) {
     if (a == a->first && !s->bi) {
         ir_begin(a);
         a->st = ir_freeze();
-        if (a->code) { a->e[0] = ir_vm(); a->e[1] = MK(IR_ADD, ir_r(), ir_num(a->w->base)); a->e[2] = ir_num((i64)(uintptr_t)(a->w->fn->code + a->ins)); }
+        if (a->code) { a->e[0] = ir_vm(); a->e[1] = MK(IR_ADD, ir_r(), ir_num(a->w->base)); a->e[2] = ir_of_fn(AT_CODE, a->w->fn, a->ins); }
     }
     s->st = ir_freeze();
     if (!a->code) { ir_eff((Eff){.op = E_EXIT, .at = a}); goto end; }
@@ -1349,6 +1350,110 @@ static bool ir_lives(Blk *b, bool end) { // going back: when each value is neede
     return more;
 }
 
+static bool ir_blocks(Version *v) { // what is computed and where
+    memset(&m, 0, sizeof m);
+    m.v = v;
+    m.b = ir_room(g.ns * sizeof *m.b);
+    for (u32 i = 0; i < g.ns; i++) {
+        Spot *s = g.s[i], *p;
+        if (!s->live) continue;
+        p = s->nin == 1 && !s->nphi ? s->in[0]->from : NULL;
+        if (p && p->blk && p->blk->out == p && !(p->out[0].to && p->out[1].to)) { s->blk = p->blk; p->blk->out = s; continue; }
+        u32 depth = 0;
+        for (u32 j = 1; j + 2 < s->at->np; j += 2) depth += s->at->path[j] == 2;
+        s->blk = ir_room(sizeof(Blk));
+        *s->blk = (Blk){.in = s, .out = s, .depth = depth, .index = m.nb};
+        m.b[m.nb++] = s->blk;
+    }
+    m.words = (u32)g.nn / 64 + 40; // the few nodes made from here on
+    int limit = (int)m.words * 64;
+    for (u32 i = 0; i < m.nb && g.ok; i++) { ir_list(m.b[i]); if (g.nn > limit) ir_fail("nodes"); }
+    return g.ok;
+}
+// ---- The same as C, for an executable. A value is a variable, a block a label: clang does the rest.
+static const char *const ir_text_of[] = { // A and B are the operands
+    [IR_ADD] = "(A + B)", [IR_SUB] = "(A - B)", [IR_MUL] = "(A * B)", [IR_AND] = "(A & B)", [IR_OR] = "(A | B)", [IR_XOR] = "(A ^ B)", [IR_SHL] = "(A << (B & 63))", [IR_SHR] = "(A >> (B & 63))",
+    [IR_SAR] = "(u64)((i64)A >> (B & 63))", [IR_SDIV] = "(u64)((i64)A / (i64)B)", [IR_SREM] = "(u64)((i64)A % (i64)B)", [IR_UDIV] = "(A / B)", [IR_UREM] = "(A % B)",
+    [IR_EQ] = "(u64)(A == B)", [IR_LT] = "(u64)((i64)A < (i64)B)", [IR_ULT] = "(u64)(A < B)", [IR_OVA] = "over(add, A, B)", [IR_OVS] = "over(sub, A, B)", [IR_OVM] = "over(mul, A, B)",
+    [IR_D2I] = "(u64)(i64)A", [IR_INT] = "bits(A)", [IR_FEQ] = "(u64)(A == B)", [IR_FLT] = "(u64)(A < B)", [IR_FLE] = "(u64)(A <= B)", [IR_FADD] = "(A + B)", [IR_FSUB] = "(A - B)", [IR_FMUL] = "(A * B)",
+    [IR_FDIV] = "(A / B)", [IR_FNEG] = "(-A)", [IR_FABS] = "__builtin_fabs(A)", [IR_I2D] = "(double)(i64)A", [IR_U2D] = "(double)A", [IR_DBL] = "real(A)"};
+static struct { FILE *o; bool **enter; const u32 *num; } w; // enter: for each function, the instructions where execution comes in. num: its number among those written
+static void ir_say_c(int v, const Mop *from, bool whole) { // from: on a way out only what is listed there is in a variable. whole: how it is computed
+    const Nod *x = g.n + v;
+    if (x->op == IR_VM || x->op == IR_R) { fputs(x->op == IR_R ? "(u64)r" : "(u64)vm", w.o); return; }
+    if (x->op == IR_K) {
+        const Name *n = ir_names.n + x->a;
+        if (!x->a) { fprintf(w.o, x->real ? "real(0x%llxull)" : "0x%llxull", (unsigned long long)x->k); return; }
+        fprintf(w.o, "(at[%d] + %lld)", x->a, (long long)((u64)x->k - n->at));
+        if (n->what == AT_CODE && (u64)x->k - n->at < g.vm->fns[n->id]->ncode * sizeof(Ins)) w.enter[n->id][((u64)x->k - n->at) / sizeof(Ins)] = true;
+        return;
+    }
+    bool there = !from && !whole;
+    for (u32 i = 0; from && i < from->nu; i++) there |= from->u[i].cold && from->u[i].v == v;
+    if (there) { fprintf(w.o, "%c%d", x->real ? 'd' : 'v', v); return; }
+    if (x->op < IR_ADD) { ir_fail("a value was lost"); return; }
+    for (const char *p = ir_text_of[x->op]; *p; p++) if (*p == 'A') ir_say_c(x->a, from, false); else if (*p == 'B') ir_say_c(x->b, from, false); else putc(*p, w.o);
+}
+static void ir_store_c(int base, int off, int size, int v, const Mop *from) {
+    fprintf(w.o, " *(%s *)(", N(v).real ? size == 4 ? "f4" : "f8" : size == 1 ? "u1" : size == 2 ? "u2" : size == 4 ? "u4" : "u8_"); ir_say_c(base, from, false); fprintf(w.o, " + %d) = ", off); ir_say_c(v, from, false); fputs(";", w.o);
+}
+static void ir_exit_c(const At *a, const Mop *from) { // the same as ir_exit
+    for (u32 i = 0; i < a->st->nm && g.ok; i++) { const Fact *f = a->st->m + i; if (f->dirty) ir_store_c(f->base, f->off, f->size, ir_part(f->val, f->size), from); }
+    Fn *f = a->w->fn;
+    int pc = ir_of_fn(AT_CODE, f, a->ins);
+    if (!g.ok) return;
+    if (g.l->nver > 1 && (g.l->once ? !a->w->up && a->ins == g.l->start : g.peel && a->path[1] == 1)) { fputs(" ((Ins *)", w.o); ir_say_c(ir_of_fn(AT_CODE, g.f, g.l->start), NULL, false); fputs(")->fn = loop_head;", w.o); } // other data: another version
+    fputs(" TAIL ", w.o);
+    if (loop_find(f, f->code + a->ins)) fprintf(w.o, "fn%u", w.num[f->id]); else { fputs("((Ins *)", w.o); ir_say_c(pc, NULL, false); fputs(")->fn", w.o); }
+    fprintf(w.o, "(vm, (Value *)((u64)r + %d), (Ins *)", a->w->base); ir_say_c(pc, NULL, false); fputs(");\n", w.o);
+}
+static void ir_cross_c(const Edge *e) { // what is owed, what the meeting is given, and there
+    for (u32 i = 0; i < e->st->nm; i++) if (ir_owed(e, i)) { const Fact *f = e->st->m + i; ir_store_c(f->base, f->off, f->size, ir_part(f->val, f->size), NULL); }
+    for (u32 i = 0; i < e->to->nphi; i++) { int v = ir_phi_arg(e, e->to->phi + i); fprintf(w.o, " %s t%u = ", N(v).real ? "double" : "u64", i); ir_say_c(v, NULL, false); fputs(";", w.o); }
+    for (u32 i = 0; i < e->to->nphi; i++) { int v = e->to->phi[i].node; fprintf(w.o, " %c%d = t%u;", N(v).real ? 'd' : 'v', v, i); }
+    fprintf(w.o, " goto B%u; }\n", e->to->blk->index);
+}
+static bool ir_write_c(Version *v, const char *name) { // a function that begins where the region does. False: it cannot, and what it wrote is no use
+    if (!ir_blocks(v)) return false;
+    fprintf(w.o, "static CC int %s(Vm *vm, Value *r, Ins *pc) {\n    bool o;\n", name);
+    for (int i = 1; i < g.nn; i++) if (N(i).id && !ir_isk(i) && !ir_fixed(i)) fprintf(w.o, "    %s%d;\n", N(i).real ? "double d" : "u64 v", i);
+    for (u32 i = 0; i < m.nb && g.ok; i++) {
+        Blk *b = m.b[i];
+        fprintf(w.o, "B%u:;\n", i);
+        for (u32 j = 0; j < b->n && g.ok; j++) {
+            const Mop *q = b->op + j;
+            fputs("   ", w.o);
+            #define DEF(v) fprintf(w.o, " %c%d = ", N(v).real ? 'd' : 'v', v)
+            if (q->op == M_PURE) { DEF(q->def); ir_say_c(q->def, NULL, true); fputs(";\n", w.o); }
+            else if (q->op == M_LOAD) { DEF(q->def); fprintf(w.o, "*(%s *)(", N(q->def).real ? q->size == 4 ? "f4" : "f8" : q->size == 1 ? "u1" : q->size == 2 ? "u2" : q->size == 4 ? "u4" : "u8_"); ir_say_c(q->a, NULL, false); fprintf(w.o, " + %d);\n", q->off); }
+            else if (q->op == M_STORE) { ir_store_c(q->a, q->off, q->size, q->b, NULL); putc('\n', w.o); }
+            else if (q->op == M_CALL) {
+                if (q->def) DEF(q->def); else putc(' ', w.o);
+                fprintf(w.o, "(%s)%s(", !q->def ? "void" : q->in->bits == 64 ? "u64" : q->in->bits == 32 ? "u32" : "u8", q->in->fn);
+                for (u32 k = 0; k < q->in->n; k++) { if (k) fputs(", ", w.o); ir_say_c(q->args[k], NULL, false); }
+                fputs(");\n", w.o);
+            } else if (q->op == M_GO) { fputs(" TAIL ((Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(")->fn(vm, (Value *)", w.o); ir_say_c(q->a, NULL, false); fputs(", (Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(");\n", w.o); }
+            else if (q->op == M_EXIT) ir_exit_c(q->at, q);
+            else if (q->op == M_END) fputs(" return 0;\n", w.o);
+            else {
+                const Nod *c = g.n + q->a;
+                if (q->op == M_OV) {
+                    fprintf(w.o, " { i64 t; o = __builtin_%s_overflow((i64)", c->op == IR_OVA ? "add" : c->op == IR_OVS ? "sub" : "mul"); ir_say_c(c->a, NULL, false); fputs(", (i64)", w.o); ir_say_c(c->b, NULL, false); fputs(", &t);", w.o);
+                    if (q->def) { DEF(q->def); fputs("(u64)t;", w.o); }
+                    fputs(" }", w.o);
+                } else { fputs(" o = ", w.o); ir_say_c(q->a, NULL, (c->op >= IR_EQ && c->op <= IR_ULT) || (c->op >= IR_FEQ && c->op <= IR_FLE)); fputs(";", w.o); }
+                if (q->at) { fprintf(w.o, " if (UNLIKELY(%so)) {", q->want ? "!" : ""); ir_exit_c(q->at, q); fputs("    }\n", w.o); continue; }
+                Edge *e = b->out->out;
+                fprintf(w.o, " if (%so) {", q->want ? "" : "!"); ir_cross_c(e);
+                fputs("    {", w.o); ir_cross_c(e + 1);
+            }
+        }
+        Edge *e = b->out->out;
+        if (g.ok && !(e[0].to && e[1].to) && (e[0].to || e[1].to)) { fputs("    {", w.o); ir_cross_c(e + !e[0].to); }
+    }
+    fputs("}\n", w.o);
+    return g.ok;
+}
 // The code, as a list of stencils.
 static int ir_label(void) { if (m.nl == m.cl) m.label = realloc(m.label, (m.cl = m.cl ? m.cl * 2 : 1024) * sizeof(int)); m.label[m.nl] = -1; return (int)m.nl++; }
 static void ir_here(int label) { m.label[label] = (int)m.no; }
@@ -1783,6 +1888,11 @@ static void ir_mark(void) {
     memset(ir_prof.hot, 0, sizeof ir_prof.hot);
 }
 #endif
+static const char *jit_tail(const Stencil *t) { // where the last instruction jumps to
+    for (u32 j = 0; j < t->nrel; j++)
+        if (t->rel[j].off == t->off + t->size - 4 && t->code[t->size - 5] == 0xE9) return t->elf->str + t->elf->sym[t->rel[j].sym].name;
+    return "";
+}
 static Op ir_install(void) { // copies the stencils
     u8 **at = ir_room((m.no + 1) * sizeof *at), *p = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15), *start = p;
     u8 *how = ir_room(m.no);
@@ -1827,25 +1937,9 @@ static Op ir_install(void) { // copies the stencils
     return (Op)start;
 }
 static Op ir_code_of(Version *v) {
-    memset(&m, 0, sizeof m);
-    m.v = v;
-    m.b = ir_room(g.ns * sizeof *m.b);
-    for (u32 i = 0; i < g.ns; i++) {
-        Spot *s = g.s[i], *p;
-        if (!s->live) continue;
-        p = s->nin == 1 && !s->nphi ? s->in[0]->from : NULL;
-        if (p && p->blk && p->blk->out == p && !(p->out[0].to && p->out[1].to)) { s->blk = p->blk; p->blk->out = s; continue; }
-        u32 depth = 0;
-        for (u32 j = 1; j + 2 < s->at->np; j += 2) depth += s->at->path[j] == 2;
-        s->blk = ir_room(sizeof(Blk));
-        *s->blk = (Blk){.in = s, .out = s, .depth = depth, .index = m.nb, .label = ir_label()};
-        m.b[m.nb++] = s->blk;
-    }
-    m.words = (u32)g.nn / 64 + 40; // the few nodes made from here on
-    int limit = (int)m.words * 64;
-    for (u32 i = 0; i < m.nb && g.ok; i++) { ir_list(m.b[i]); if (g.nn > limit) ir_fail("nodes"); }
-    if (g.ok && (size_t)m.nb * (size_t)(m.nv + 1) > 20000000) ir_fail("too many values for so much code");
-    if (!g.ok) return NULL;
+    if (!ir_blocks(v)) return NULL;
+    for (u32 i = 0; i < m.nb; i++) m.b[i]->label = ir_label();
+    if ((size_t)m.nb * (size_t)(m.nv + 1) > 20000000) { ir_fail("too many values for so much code"); return NULL; }
     m.dist = ir_room((size_t)(m.nv + 1) * 2);
     for (u32 i = 0; i < m.nb; i++) m.b[i]->next = memset(ir_room((size_t)(m.nv + 1) * 2), 255, (size_t)(m.nv + 1) * 2);
     for (bool more = true; more; ) { more = false; for (u32 i = m.nb; i--; ) more |= ir_lives(m.b[i], false); }

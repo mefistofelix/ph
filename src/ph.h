@@ -61,9 +61,7 @@ struct Type {
     Type **list; u32 nlist;
     Ctype *ct;    // null: no layout
 };
-// Something a loop has checked: an element, and if it is an array or a layout what is inside.
-enum { VIEWS = 24, SLOTS = 40 };
-typedef struct { Value *v; void *p; i64 n; } View;
+enum { SLOTS = 40 };
 
 struct Ins;
 typedef CC int (*Op)(Vm *, Value *, struct Ins *);
@@ -91,11 +89,6 @@ typedef struct Fn {
     bool *alive; // which registers may still be read, before each instruction
 } Fn;
 typedef struct { const char *name, *src; size_t len; } File; // AOT: the sources are inside the executable
-// Where a constant of a loop comes from: a number, constant b of function a, function a, type a with tag b, or a function of a C library,
-// found on the way in: b is the hash of its declaration.
-enum { K_NUMBER, K_CONSTANT, K_FUNCTION, K_KIND, K_LIB, NO_TYPE = 0xFFFFFFFF };
-typedef struct { u32 how, a, b; } Known;
-typedef struct { Value *k; const Value *n; const Known *how; u32 nk; } Consts; // AOT: k is filled in at startup
 struct Clo { u32 rc, n; Fn *fn; Value cap[]; };
 
 // Takes the two registers before r[0]. The stack can move: a distance, not a pointer.
@@ -138,12 +131,7 @@ struct Vm {
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
     struct { u8 *p; Ctype *t; } at; // the field behind cell
     Value *state;           // the state variables of all files
-    View view[VIEWS + 1];   // of the loop in registers that is running; the last is a cursor inside a layout
-    Value name;             // the string that is the next key, in a loop in registers
-    Value *k;               // the constants of that loop
-    Value *limit;           // no function in registers may begin beyond it
-    Regs regs; u64 back[2]; // arguments and result of the C function it calls
-    u32 epoch;              // grows when a file adds names: methods found before may no longer be right
+    Regs regs;              // arguments of the C function being called
     bool raised;            // an error is crossing a call with ref arguments: they go back first, see LAND
     // from here on private to ph.c
         u32 nstate;
@@ -184,7 +172,6 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_grow, (Vm *, Ins *, u32)) \
     H(int, ph_call, (Vm *, Ins *, Value *, Value *)) \
     H(void, ph_clear, (Vm *, Value *, u32)) \
-    H(bool, ph_same_c, (Value *, Value *)) \
     H(Value *, ph_named, (Value *, Value *)) \
     H(int, ph_isa, (Vm *, Value *, Value *, Value *)) \
     H(int, ph_is, (Vm *, Value *, Value *, Value *)) \
@@ -197,11 +184,8 @@ enum { E_INDEX, E_FOREACH };
 HELPERS(H)
 #undef H
 
-// A piece of a loop has no pc and no slow paths: 4 means that nothing was done and the normal version must do it.
-#define IN_PIECE (__builtin_constant_p(!pc) && !pc)
-#define SLOW(call) (IN_PIECE ? 4 : (call))
 INL int arith(Vm *vm, Ins *pc, Value *a, Value *b, Value *c, int op) {
-    return SLOW(ph_arith(vm, pc, a, b, c, op));
+    return ph_arith(vm, pc, a, b, c, op);
 }
 INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
@@ -415,7 +399,7 @@ INL Value *fresh(Value *p, i64 i) { // appends to a packed array with room, or N
 OP(GET) {
     Value *v = element(b, c);
     if (LIKELY(v || (v = named(b, c)))) return set(vm, a, copy(*v));
-    if (!IN_PIECE && (b->t == T_MEM || b->t == T_UNDEF)) {
+    if ((b->t == T_MEM || b->t == T_UNDEF)) {
         u8 *p = b->t == T_MEM ? b->m->data : b->p;
         Ctype *t = b->t == T_MEM ? b->m->type->ct : vm->types[b->x]->ct;
         if (field(&p, &t, c)) {
@@ -427,7 +411,7 @@ OP(GET) {
             }
         }
     }
-    return SLOW(ph_get(vm, pc, a, b, c));
+    return ph_get(vm, pc, a, b, c);
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
 OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, copy(*c)); }
@@ -439,7 +423,7 @@ OP(LIDX) {
     Value *p = vm->ref, *v = element(p, c);
     if (LIKELY((v || (v = named(p, c))) && p->a->rc == 1)) { vm->ref = v; return 0; }
     if (c->t == T_INT && (v = fresh(p, c->i))) { vm->ref = v; return 0; }
-    if (!IN_PIECE && (p == &vm->cell || (p->t == T_MEM && p->m->rc == 1))) {
+    if ((p == &vm->cell || (p->t == T_MEM && p->m->rc == 1))) {
         u8 *q = p == &vm->cell ? vm->at.p : p->m->data;
         Ctype *t = p == &vm->cell ? vm->at.t : p->m->type->ct;
         bool load = pc[1].op == O_LGET || pc[1].op == O_LPOP;
@@ -452,17 +436,17 @@ OP(LIDX) {
             }
         }
     }
-    return SLOW(ph_index(vm, pc, c));
+    return ph_index(vm, pc, c);
 }
 OP(LAPP) {
     Value *v = vm->ref->t == T_ARR ? fresh(vm->ref, vm->ref->a->n) : NULL;
     if (LIKELY(v)) { vm->ref = v; return 0; }
-    return SLOW(ph_append(vm, pc));
+    return ph_append(vm, pc);
 }
 OP(LFIND) { return ph_find(vm, c, false); }  // like LIDX but does not create: ref is null if missing
 OP(LDEL) { return ph_find(vm, c, true); }
 OP(LPUT) {
-    if (!IN_PIECE && vm->ref == &vm->cell) {
+    if (vm->ref == &vm->cell) {
         u32 kind = vm->at.t->kind;
         return kind < C_ANY && kind != C_BOOL && c->t >= T_BOOL && c->t <= T_FLT && c_put(vm->at.p, (int)kind, c) ? 0 : ph_store(vm, pc, c);
     }
@@ -483,12 +467,12 @@ OP(JARG) { return FRAME(r)->nargs > pc->b; }
 
 // b[0] array, b[1] position, c variable. The array is retained, so the loop sees one fixed version.
 OP(FE) {
-    if (b->t != T_ARR) return b->t == T_NULL ? 1 : SLOW(ph_fail(vm, pc, E_FOREACH, b));
+    if (b->t != T_ARR) return b->t == T_NULL ? 1 : ph_fail(vm, pc, E_FOREACH, b);
     Arr *s = b->a;
     i64 i = b[1].i;
     if (i >= s->n) return 1;
     Value *v = s->h ? &ENTRY(s)[i].v : s->v + i;
-    if (v->t == T_UNDEF) return SLOW(ph_next(vm, b, c));
+    if (v->t == T_UNDEF) return ph_next(vm, b, c);
     b[1].i = i + 1;
     return set(vm, c, copy(*v));
 }
@@ -610,330 +594,22 @@ OP(HALT) { return 3; }
     case 0: goto next; case 1: goto target; \
     case 2: r = vm->r; pc = vm->pc; TAIL pc->fn(vm, r, pc); default: return 0; }
 
-// ---- Pieces of loops ----
-// Loops on numbers, see the JIT section: LI integers and LF doubles in machine registers.
-enum { LI = 6, LF = 8 };
-#define LOOP_INT(X) X(MOV) X(ADD) X(SUB) X(MUL) X(MOD) X(AND) X(OR) X(XOR) X(SHL) X(SHR) X(IDIV)
-#define LOOP_FLT(X) X(MOV) X(ADD) X(SUB) X(MUL) X(DIV)
-#define LOOP_TEST(X) X(JEQ) X(JLT) X(JLE)
-enum { // a and c registers; c == LI: a constant in the piece
-    P_INT, P_FLT = P_INT + 11 * LI * (LI + 1), P_TI = P_FLT + 5 * LF * (LF + 1), P_TF = P_TI + 3 * LI * (LI + 1),
-    P_SQI = P_TF + 3 * (LF + 1) * (LF + 1), P_SQF = P_SQI + LI, P_CONV = P_SQF + LF, P_CUT = P_CONV + LF * LI, P_TRUE = P_CUT + LF * LI,
-    P_LDI = P_TRUE + LI, P_LDF = P_LDI + LI, P_STI = P_LDF + LF, P_STF = P_STI + LI, P_KI = P_STF + LF, P_KF = P_KI + LI,
-    P_FEI = P_KF + LF, P_FEF = P_FEI + LI, P_FES = P_FEF + LF, P_FKEY = P_FES + LI, P_VEND = P_FKEY + LI, P_SAME = P_VEND + LI,
-    P_KEEP = P_SAME + (LI + 1) * (LI + 2), P_NAME = P_KEEP + LI,
-    // accesses, see there: how vm->ref moves, what a view remembers, numbers read and written
-    P_ROOT = P_NAME + LI + 1, P_STEP, P_LIDX = P_STEP + LI + 3, P_LAPP = P_LIDX + LI + 3, P_VSTEP,
-    P_KSTEP = P_VSTEP + LI + 1, P_FROM, P_OWN, P_SLOT, P_PACKED, P_LAYOUT, P_HASH, P_INDEX, P_KGETI = P_INDEX + LI, P_KGETF = P_KGETI + LI * (LI + 3),
-    P_SGETI = P_KGETF + LF * (LI + 3), P_SGETF = P_SGETI + LI, P_SPUTI = P_SGETF + LF, P_SPUTF = P_SPUTI + LI,
-    P_VGETI = P_SPUTF + LF, P_VGETF = P_VGETI + LI * LI, P_VPUTI = P_VGETF + LF * LI, P_VPUTF = P_VPUTI + LI * LI,
-    P_MGETI = P_VPUTF + LF * LI, P_MGETF = P_MGETI + 9 * LI, P_MPUTI = P_MGETF + 2 * LF, P_MPUTF = P_MPUTI + 9 * LI,
-    P_HEAD = P_MPUTF + 2 * LF, P_JMP, P_GO, P_PC, P_ENTER, P_COPY, P_MOVE, P_OUT, P_LEFT, P_PUTK, P_COUNTED, P_NAMED, P_K, P_ROOM, P_KIND, P_ISFN,
-    P_CARGI, P_CARGF = P_CARGI + 9 * LI, P_CARGS = P_CARGF + 2 * LF, P_CARGK = P_CARGS + LI, P_CARGT, P_CARGV, P_CCALL,
-    // functions in registers, see there
-    P_RAWI = P_CCALL + 4, P_RAWF = P_RAWI + LI, P_RSTI = P_RAWF + LF, P_RSTF = P_RSTI + LI, P_CALLI = P_RSTF + LF, P_CALLF = P_CALLI + LI, P_RETI = P_CALLF + LF, P_RETF = P_RETI + LI,
-    P_QUIT = P_RETF + LF, P_RUN, P_COUNT
-};
+#if defined PH_STENCIL // ---- What the JIT fills in: the operands, as distances in bytes, and where to go on ----
 #define AT(base, hole) ((Value *)((char *)(base) + (uintptr_t)(hole)))
-typedef struct { i64 v, left; } Back; // what a function in registers returns: the result, or that it left. 2: it was not meant to
-// Pieces: the same operations on values that stay in machine registers. A loop is a list of them, and the list has two forms:
-// the JIT copies their stencils one after the other, the AOT writes them as C and they are inlined. Numbered in order of
-// definition, as the enum. The slow path of an operation is LEAVE: nothing has been written yet.
-#if defined PH_IR
 extern char HA[], HB[], HC[], HJ[];
 CC int NEXT(Vm *, Value *, Ins *);
 CC int JUMP(Vm *, Value *, Ins *);
-#elif defined PH_STENCIL
-extern char HA[], HB[], HC[], HJ[]; // operands: byte distances, filled in by the JIT
-CC int NEXT(Vm *, Value *, Ins *);
-CC int JUMP(Vm *, Value *, Ins *);
-#define REGS i64 i0, i64 i1, i64 i2, i64 i3, i64 i4, i64 i5, \
-    double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
-#define ALL vm, r, pc, i0, i1, i2, i3, i4, i5, f0, f1, f2, f3, f4, f5, f6, f7
-typedef CC int (*Piece)(Vm *, Value *, Ins *, REGS);
-CC int FORTH(Vm *, Value *, Ins *, REGS) __asm__("NEXT");
-CC int BACK(Vm *, Value *, Ins *, REGS) __asm__("JUMP");
-CC int LEAVE(Vm *, Value *, Ins *, REGS);
-CC int loop_head(Vm *, Value *, Ins *, REGS);
-CC int loop_left(Vm *, Value *, Ins *, REGS);
-#define i6 ((i64)(int)(uintptr_t)HC) // constants
-#define f8 (AT(NUMBERS, HC)->d)
-#define CONSTANTS vm->k
-#define NUMBERS vm->k
-#define VIEW_OF(at) ((View *)((char *)vm + (uintptr_t)(at))) // or vm->ref: it is the first field
-#define GO(to) TAIL to(ALL)
-#define GO_ON TAIL ((Piece)pc->fn)(ALL)
-#define PIECE__(n, ...) CC int p_##n(Vm *vm, Value *r, Ins *pc, REGS) { __VA_ARGS__; GO(FORTH); }
-CC Back BODY_(Vm *, Value *, Ins *, REGS) __asm__("JUMP");
-typedef CC Back (*Inner)(Vm *, Value *, Ins *, REGS);
-#define BODY(r) BODY_(vm, r, pc, i0, i1, i2, i3, i4, i5, f0, f1, f2, f3, f4, f5, f6, f7)
-#define INNER__(n, ...) CC Back p_##n(Vm *vm, Value *r, Ins *pc, REGS) { __VA_ARGS__; GO_IN(FORTH); }
-#define GO_IN(to) TAIL ((Inner)to)(ALL)
-#define RETURN(v, left) return (Back){v, left}
-#define ANY(x, in) { register i64 any __asm__(in); __asm__("" : "=r"(any)); x = any; } // whatever is there: nothing to save across the call
-#define ANYF(x, in) { register double any __asm__(in); __asm__("" : "=x"(any)); x = any; }
-#define FORGET ANY(i0, "r15") ANY(i1, "rdi") ANY(i2, "rsi") ANY(i3, "rdx") ANY(i4, "rcx") ANY(i5, "r8") \
-    ANYF(f0, "xmm0") ANYF(f1, "xmm1") ANYF(f2, "xmm2") ANYF(f3, "xmm3") ANYF(f4, "xmm4") ANYF(f5, "xmm5") ANYF(f6, "xmm6") ANYF(f7, "xmm7")
-#elif defined PH_PIECES
-typedef struct { i64 i[LI]; double f[LF]; View view[VIEWS + 1]; Value *k; const Value *n; CC Back (*body)(Vm *, Value *, Ins *); Back back; } Machine; // clang takes it apart
-#define i0 m->i[0]
-#define i1 m->i[1]
-#define i2 m->i[2]
-#define i3 m->i[3]
-#define i4 m->i[4]
-#define i5 m->i[5]
-#define f0 m->f[0]
-#define f1 m->f[1]
-#define f2 m->f[2]
-#define f3 m->f[3]
-#define f4 m->f[4]
-#define f5 m->f[5]
-#define f6 m->f[6]
-#define f7 m->f[7]
-#define i6 ((i64)HC)
-#define f8 (AT(NUMBERS, HC)->d)
-#define CONSTANTS m->k
-#define NUMBERS m->n // where clang can see them
-#define VIEW_OF(at) view_of(vm, m, (size_t)(at))
-INL View *view_of(Vm *vm, Machine *m, size_t at) { return at == offsetof(Vm, ref) ? (View *)&vm->ref : &m->view[(at - offsetof(Vm, view)) / sizeof(View)]; }
-enum { FORTH, BACK, LEAVE, loop_head, loop_left, ONWARD, ENDED };
-#define GO(to) return to
-#define GO_ON return ONWARD
-#define PIECE__(n, ...) INL int p_##n(Vm *vm, Value *r, Ins *pc, Machine *m, i64 HA, i64 HB, i64 HC, i64 HJ) { __VA_ARGS__; return FORTH; }
-#define DO(normal, n, a, b, c, j, next, jump, leave) switch (p_##n(vm, r, pc, &m, a, b, c, j)) { \
-    case FORTH: goto next; case BACK: goto jump; case LEAVE: goto leave; \
-    case loop_left: left++; r = vm->r; if (vm->pc == pc) TAIL normal(vm, r, pc); /* fallthrough */ \
-    case ONWARD: r = vm->r; pc = vm->pc; TAIL pc->fn(vm, r, pc); \
-    default: TAIL normal(vm, r, pc); }
-#define BODY(r) m->body(vm, r, pc)
-#define INNER__ PIECE__
-#define GO_IN(to) return to
-#define RETURN(v, left) return m->back = (Back){v, left}, ENDED
-#define FORGET
-#define DO_IN(n, a, b, c, j, next, jump, leave) switch (p_##n(vm, r, pc, &m, a, b, c, j)) { \
-    case FORTH: goto next; case BACK: goto jump; case LEAVE: goto leave; case ENDED: return m.back; default: __builtin_unreachable(); }
-#endif
-#if (defined PH_STENCIL && !defined PH_IR) || defined PH_PIECES
-#define PIECE(...) PIECE_(__COUNTER__, __VA_ARGS__)
-#define PIECE_(n, ...) PIECE__(n, __VA_ARGS__)
-#define N6(F, ...) F(__VA_ARGS__, 0) F(__VA_ARGS__, 1) F(__VA_ARGS__, 2) F(__VA_ARGS__, 3) F(__VA_ARGS__, 4) F(__VA_ARGS__, 5)
-#define M6(F, ...) F(__VA_ARGS__, 0) F(__VA_ARGS__, 1) F(__VA_ARGS__, 2) F(__VA_ARGS__, 3) F(__VA_ARGS__, 4) F(__VA_ARGS__, 5)
-#define M7(F, ...) M6(F, __VA_ARGS__) F(__VA_ARGS__, 6)
-#define N8(F, ...) N6(F, __VA_ARGS__) F(__VA_ARGS__, 6) F(__VA_ARGS__, 7)
-#define M8(F, ...) M6(F, __VA_ARGS__) F(__VA_ARGS__, 6) F(__VA_ARGS__, 7)
-#define M9(F, ...) M8(F, __VA_ARGS__) F(__VA_ARGS__, 8)
-#define VI(x) {.i = (x), .t = T_INT}
-#define VF(x) {.d = (x), .t = T_FLT}
-#define ON_INT(op, a, c) PIECE(Value x = VI(i##a), y = VI(c), z = {0}; \
-    if (op_##op(vm, r, NULL, &z, &x, &y) || z.t != T_INT) GO(LEAVE); i##a = z.i)
-#define ON_FLT(op, a, c) PIECE(Value x = VF(f##a), y = c, z = {0}; \
-    if (op_##op(vm, r, NULL, &z, &x, &y) || z.t != T_FLT) GO(LEAVE); f##a = z.d)
-#define JUMP_IF(op, x_, y_) PIECE(Value x = x_, y = y_; if (op_##op(vm, r, NULL, &x, &x, &y)) GO(BACK))
-#define II(op, a, c) ON_INT(op, a, i##c)
-#define FF(op, a, c) ON_FLT(op, a, VF(f##c))
-#define TI(op, a, c) JUMP_IF(op, VI(i##a), VI(i##c))
-#define TF(op, a, c) JUMP_IF(op, VF(f##a), VF(f##c))
-#define I_ROW(op, a) M7(II, op, a)
-#define F_ROW(op, a) M9(FF, op, a)
-#define TI_ROW(op, a) M7(TI, op, a)
-#define TF_ROW(op, a) M9(TF, op, a)
-#define X(op) N6(I_ROW, op)
-LOOP_INT(X)
-#undef X
-#define X(op) N8(F_ROW, op)
-LOOP_FLT(X)
-#undef X
-#define X(op) N6(TI_ROW, op)
-LOOP_TEST(X)
-#undef X
-#define X(op) N8(TF_ROW, op) TF_ROW(op, 8)
-LOOP_TEST(X)
-#undef X
-#define SQUARE_I(_, a) ON_INT(POW, a, 2)
-#define SQUARE_F(_, a) ON_FLT(POW, a, VI(2))
-N6(SQUARE_I, ) N8(SQUARE_F, )
-// As number(), but on x86-64 cvtsi2sd would otherwise wait for the last value of the register, a whole turn of the loop.
-#if defined __x86_64__ && defined PH_STENCIL
-#define CONV(_, a, c) PIECE(__asm__("xorps %0, %0\n\tcvtsi2sdq %1, %0" : "=x"(f##a) : "r"(i##c)))
-#else
-#define CONV(_, a, c) PIECE(Value x = VI(i##c); f##a = number(&x))
-#endif
-#define CONV_ROW(_, a) M6(CONV, _, a)
-#define CUT(_, a, c) PIECE(if (!(f##a >= -9223372036854775808.0 && f##a < 9223372036854775808.0)) GO(LEAVE); i##c = (i64)f##a)
-#define CUT_ROW(_, a) M6(CUT, _, a)
-N8(CONV_ROW, ) N8(CUT_ROW, )
-#define TRUE(_, a) JUMP_IF(JT, VI(i##a), VI(0))
-N6(TRUE, )
-#define TAG ((u32)(uintptr_t)HJ) // int, bool or string
-#define LOAD_I(_, a) PIECE(Value *v = AT(r, HA); if (v->t != TAG) GO(loop_head); i##a = v->i)
-#define LOAD_F(_, a) PIECE(Value *v = AT(r, HA); if (v->t != T_FLT) GO(loop_head); f##a = v->d)
-#define STORE_I(_, a) PIECE(set(vm, AT(r, HA), (Value){.i = i##a, .t = TAG}))
-#define STORE_F(_, a) PIECE(set_flt(vm, AT(r, HA), f##a))
-#define CONST_I(_, a) PIECE(Value *k = (Value *)AT(NUMBERS, HA); if (k->t == T_NULL) k = AT(CONSTANTS, HA); i##a = k->i) // or a string
-#define CONST_F(_, a) PIECE(f##a = number(AT(NUMBERS, HA)))
-N6(LOAD_I, ) N8(LOAD_F, ) N6(STORE_I, ) N8(STORE_F, ) N6(CONST_I, ) N8(CONST_F, )
-// An element of another type is put back.
-#define EXPECT(z, tag, undo) if (z.t != (tag)) { undo; if (z.t >= T_STR) --*z.rc; GO(LEAVE); }
-#define FE_(to, tag) PIECE(Value *b = AT(r, HB), z = {0}; int e = op_FE(vm, r, NULL, b, b, &z); \
-    if (e == 1) GO(BACK); if (e) GO(LEAVE); EXPECT(z, tag, b[1].i--) to)
-#define FE_I(_, a) FE_(i##a = z.i, TAG)
-#define FE_F(_, a) FE_(f##a = z.d, T_FLT)
-#define FE_S(_, a) FE_(i##a = z.i; --*z.rc, T_STR)
-N6(FE_I, ) N8(FE_F, ) N6(FE_S, )
-#define FKEY(_, a) PIECE(Value *b = AT(r, HB), z = {0}; if (op_FKEY(vm, r, NULL, &z, b, b)) GO(LEAVE); \
-    if (z.t >= T_STR) --*z.rc; if (z.t != TAG) GO(LEAVE); i##a = z.i)
-#define VIEW VIEW_OF(HB)
-#define VEND(_, c) PIECE(if ((u64)i##c >= (u64)VIEW->n) GO(BACK))
-N6(FKEY, ) N6(VEND, )
-// Strings. A register borrows them: inside the loop nothing is released or replaced by something else, so whoever owns the
-// string keeps it. It is counted again when it goes back to the frame: all of them first, then what was there is released.
-#define VS(x) ((Value){.i = (x), .t = T_STR})
-#define SB_0 VS(i0)
-#define SB_1 VS(i1)
-#define SB_2 VS(i2)
-#define SB_3 VS(i3)
-#define SB_4 VS(i4)
-#define SB_5 VS(i5)
-#define SC_6 *AT(CONSTANTS, HC)
-#define SC_7 *AT(r, HC)
-#define SAME_(x_, y_) PIECE(Value x = x_, y = y_; if (x.t != T_STR || y.t != T_STR) GO(LEAVE); if (!differ(x.s, y.s)) GO(BACK))
-#define SAME(_, x, c) SAME_(x, SB_##c)
-#define SAMES(_, x) M6(SAME, , x) SAME_(x, SC_6) SAME_(x, SC_7)
-#define SAME_ROW(_, b) SAMES(, SB_##b)
-N6(SAME_ROW, ) SAMES(, *AT(r, HB))
-#define KEEP(_, a) PIECE(++*(u32 *)i##a)
-#define NAME(_, a) PIECE(vm->name = VS(i##a))
-N6(KEEP, ) N6(NAME, ) PIECE(vm->name = *AT(r, HC))
-// Accesses. Keys: a register, a constant in the piece (6), one of the function (7) or a string put in vm->name (8).
-#define KEY_0 VI(i0)
-#define KEY_1 VI(i1)
-#define KEY_2 VI(i2)
-#define KEY_3 VI(i3)
-#define KEY_4 VI(i4)
-#define KEY_5 VI(i5)
-#define KEY_6 VI(i6)
-#define KEY_7 *AT(CONSTANTS, HC)
-#define KEY_8 vm->name
-#define MOST ((u32)(uintptr_t)HJ) // the highest counter allowed: 1 if the loop writes there
-PIECE(Value *a = AT(r, HA); op_LREF(vm, r, NULL, a, a, a))
-#define STEP_IN(_, c) PIECE(Value y = KEY_##c, *b = vm->ref, *v = element(b, &y); \
-    if ((!v && !(v = named(b, &y))) || b->a->rc > MOST) GO(LEAVE); vm->ref = v)
-#define LIDX(_, c) PIECE(Value y = KEY_##c; if (op_LIDX(vm, r, NULL, &y, &y, &y)) GO(LEAVE))
-M9(STEP_IN, ) M9(LIDX, )
-PIECE(Value *a = vm->ref; if (op_LAPP(vm, r, NULL, a, a, a)) GO(LEAVE))
-#define PACKED(c) if ((u64)i##c >= (u64)VIEW->n) GO(LEAVE); Value *v = (Value *)VIEW->p + i##c
-#define TO VIEW_OF(HJ)->v // of another view, or vm->ref
-#define VSTEP(_, c) PIECE(PACKED(c); TO = v)
-M7(VSTEP, )
-PIECE(Value *k = AT(CONSTANTS, HC), *v = AT(VIEW->p, HA); /* where today's record has it */ \
-    if (UNLIKELY((uintptr_t)HA >= (u64)VIEW->n || ((Entry *)v)->k != k->s) && !(v = ph_named(VIEW->v, k))) GO(LEAVE); TO = v)
-PIECE(vm->ref = VIEW->v)
-PIECE(if (*VIEW->v->rc != 1) GO(LEAVE))
-PIECE(VIEW->v = vm->ref)
-PIECE(Value *b = VIEW->v; if (b->t != T_ARR || b->a->h || b->a->rc > MOST) GO(LEAVE); VIEW->p = b->a->v; VIEW->n = b->a->n)
-PIECE(Value *b = VIEW->v; if (b->t != T_MEM || b->m->shape != (u32)(uintptr_t)HC || b->m->rc > MOST) GO(LEAVE); VIEW->p = b->m->data)
-PIECE(Value *b = VIEW->v; if (b->t != T_ARR || !b->a->h || b->a->rc > MOST) GO(LEAVE); VIEW->p = ENTRY(b->a); VIEW->n = b->a->n * (i64)sizeof(Entry))
-#define INDEX(_, c) PIECE(if ((u64)i##c >= (u64)(uintptr_t)HC) GO(LEAVE); \
-    VIEW_OF(HA)->p = (u8 *)VIEW->p + i##c * (i64)(uintptr_t)HJ)
-N6(INDEX, )
-#define KGET(to, tag, c) PIECE(Value y = KEY_##c, z = {0}; if (op_GET(vm, r, NULL, &z, vm->ref, &y)) GO(LEAVE); EXPECT(z, tag, ) to)
-#define KGET_I(a, c) KGET(i##a = z.i, TAG, c)
-#define KGET_F(a, c) KGET(f##a = z.d, T_FLT, c)
-#define KEYS_OF(F, a) M9(F, a)
-N6(KEYS_OF, KGET_I) N8(KEYS_OF, KGET_F)
-#define SLOT Value *v = VIEW->v // or vm->ref: it is the first field
-#define TO_I(a) if (v->t != TAG) GO(LEAVE); i##a = v->i
-#define TO_F(a) if (v->t != T_FLT) GO(LEAVE); f##a = v->d
-#define FROM_I(a) if (v->t >= T_UNDEF) GO(LEAVE); v->i = i##a; v->t = TAG // only over what exists and owns no memory
-#define FROM_F(a) if (v->t >= T_UNDEF) GO(LEAVE); v->d = f##a; v->t = T_FLT
-#define SGET_I(_, a) PIECE(SLOT; TO_I(a))
-#define SGET_F(_, a) PIECE(SLOT; TO_F(a))
-#define SPUT_I(_, a) PIECE(SLOT; FROM_I(a))
-#define SPUT_F(_, a) PIECE(SLOT; FROM_F(a))
-N6(SGET_I, ) N8(SGET_F, ) N6(SPUT_I, ) N8(SPUT_F, )
-#define VGET_I(_, a, c) PIECE(PACKED(c); TO_I(a))
-#define VGET_F(_, a, c) PIECE(PACKED(c); TO_F(a))
-#define VPUT_I(_, a, c) PIECE(PACKED(c); FROM_I(a))
-#define VPUT_F(_, a, c) PIECE(PACKED(c); FROM_F(a))
-#define COLS(F, a) M6(F, , a)
-N6(COLS, VGET_I) N8(COLS, VGET_F) N6(COLS, VPUT_I) N8(COLS, VPUT_F)
-#define FIELD ((u8 *)VIEW->p + (uintptr_t)HC)
-#define MGET_I(kind, a) PIECE(Value z = c_get(FIELD, kind); if (kind == C_U64 && z.t != T_INT) GO(LEAVE); i##a = z.i)
-#define MGET_F(kind, a) PIECE(f##a = c_get(FIELD, kind).d)
-#define MPUT_I(kind, a) PIECE(Value y = VI(i##a); if (!c_put(FIELD, kind, &y)) GO(LEAVE))
-#define MPUT_F(kind, a) PIECE(Value y = VF(f##a); c_put(FIELD, kind, &y))
-#define KINDS(F) N6(F, C_I8) N6(F, C_U8) N6(F, C_I16) N6(F, C_U16) N6(F, C_I32) N6(F, C_U32) N6(F, C_I64) N6(F, C_U64) N6(F, C_BOOL)
-KINDS(MGET_I) N8(MGET_F, C_F32) N8(MGET_F, C_F64) KINDS(MPUT_I) N8(MPUT_F, C_F32) N8(MPUT_F, C_F64)
-PIECE(GO(loop_head))
-PIECE(GO(BACK))
-PIECE(GO_ON)
-// The way out: frames for the functions the loop was inside of, registers back in their places, then the normal version.
-#define FAR(from) ((Ins *)((char *)(from) + (intptr_t)HJ))
-PIECE(vm->r = r; vm->pc = pc)
-PIECE(enter(vm, vm->r, FAR(vm->pc), AT(vm->r, HA), AT(CONSTANTS, HC)->f->fn))
-PIECE(set(vm, AT(r, HA), copy(*AT(r, HC))))
-PIECE(Value *v = AT(r, HC); *AT(r, HA) = *v; v->t = T_NULL)
-PIECE(vm->pc = pc = FAR(vm->pc); r = vm->r; GO_ON)
-PIECE(vm->pc = FAR(vm->pc); GO(loop_left))
-PIECE(set(vm, AT(r, HA), copy(*AT(CONSTANTS, HC))))
-#define LENT VIEW_OF(HC) // a variable that was a name of an element gets it: all are counted first
-PIECE(Value v = copy(*LENT->v); LENT->p = v.rc; LENT->n = v.t)
-PIECE(set(vm, AT(r, HA), (Value){.rc = LENT->p, .t = (u32)LENT->n}))
-// The way in: constants, room for the frames, what the methods were chosen for.
-PIECE(CONSTANTS = (Value *)((u64)(u32)(uintptr_t)HJ << 32 | (u32)(uintptr_t)HC))
-PIECE(if (AT(r, HA) > vm->top) GO(loop_head))
-PIECE(Value *v = vm->ref, *k = AT(CONSTANTS, HC); Type *t = v->t == T_ARR ? v->a->type : v->t == T_MEM ? v->m->type : NULL; \
-    if (v->t != k->t || (i64)t != k->i || vm->epoch != k->x) GO(LEAVE))
-PIECE(Value *v = vm->ref, *k = AT(CONSTANTS, HC); if (v->t != T_FN || (v->f != k->f && !ph_same_c(v, k))) GO(LEAVE))
-// Calls to C: the arguments go one by one where the call will find them, and nothing can fail once it is made.
-#define CARG ((u8 *)vm + (uintptr_t)HC)
-#define CARG_I(kind, a) PIECE(Value y = VI(i##a); u64 x; if (!c_put((u8 *)&x, kind, &y)) GO(LEAVE); *(i64 *)CARG = kind == C_BOOL ? y.i != 0 : y.i)
-#define CARG_F32(_, a) PIECE(*(float *)CARG = (float)f##a)
-#define CARG_F64(_, a) PIECE(*(double *)CARG = f##a)
-#define CARG_S(_, a) PIECE(*(char **)CARG = ((Str *)i##a)->s)
-KINDS(CARG_I) N8(CARG_F32, ) N8(CARG_F64, ) N6(CARG_S, )
-PIECE(*(i64 *)CARG = AT(NUMBERS, HA)->i)
-PIECE(*(char **)CARG = AT(CONSTANTS, HA)->s->s)
-PIECE(*(void **)CARG = VIEW->p)
-#define CCALL(R, few) PIECE(Regs *q = &vm->regs; void *at = *(void **)AT(CONSTANTS, HC)->f->fn->c; \
-    R x = C_CALL(R, few); FORGET __builtin_memcpy(vm->back, &x, 8); VIEW_OF(offsetof(Vm, view[VIEWS]))->p = vm->back)
-CCALL(u64, true) CCALL(u64, false) CCALL(double, true) CCALL(double, false)
-// From the frame and back, over what owns no memory. HB is 1 when it is only for a register to survive a call to C, and in the AOT clang knows better.
-#ifdef PH_STENCIL
-#define RAW(...) PIECE(__VA_ARGS__)
-#else
-#define RAW(...) PIECE(if (HB != 1) { __VA_ARGS__; })
-#endif
-#define RAW_I(_, a) RAW(i##a = AT(r, HA)->i)
-#define RAW_F(_, a) RAW(f##a = AT(r, HA)->d)
-#define RST_I(_, a) RAW(Value *v = AT(r, HA); v->i = i##a; v->t = TAG)
-#define RST_F(_, a) RAW(Value *v = AT(r, HA); v->d = f##a; v->t = T_FLT)
-N6(RAW_I, ) N8(RAW_F, ) N6(RST_I, ) N8(RST_F, )
-// Functions that call themselves. The body is a list like that of a loop, but it is called: by the way in, and by itself. Between
-// calls every variable is in its place in the frame, and only there. The two registers that would hold a Frame stay empty: if
-// something has to leave, the machine calls return one by one, each fills in the frame of the one it had called, and the normal
-// version finds the stack as if it had been running all the time. So nothing outside ever sees these calls.
-#define INNER(...) INNER_(__COUNTER__, __VA_ARGS__)
-#define INNER_(n, ...) INNER__(n, __VA_ARGS__)
-
-#define CALL_(to) INNER(Value *n = AT(r, HA); if (UNLIKELY(n > vm->limit)) GO_IN(LEAVE); \
-    Back b = BODY(n); \
-    if (UNLIKELY(b.left)) { \
-        Ins *at = (Ins *)((char *)pc + (intptr_t)HJ); Fn *f = AT(CONSTANTS, HC)->f->fn; \
-        *FRAME(n) = (Frame){f, at + 1, f->k, (u32)(n - r), at->b}; \
-        RETURN(0, b.left); } \
-    FORGET to)
-#define CALL_I(_, a) CALL_(i##a = b.v)
-#define CALL_F(_, a) CALL_(f##a = ((Value){.i = b.v}).d)
-#define RET_I(_, a) INNER(RETURN(i##a, 0))
-#define RET_F(_, a) INNER(RETURN(((Value){.d = f##a}).i, 0))
-N6(CALL_I, ) N8(CALL_F, ) N6(RET_I, ) N8(RET_F, )
-INNER(vm->pc = FAR(vm->pc); RETURN(0, (i64)(int)(uintptr_t)HC))
-PIECE(Value *top = AT(vm->top, -(intptr_t)HC); vm->limit = top - r > 1 << 16 ? r + (1 << 16) : top; \
-    Back b = BODY(r); \
-    FORGET \
-    if (UNLIKELY(b.left)) { if (b.left == 2 || vm->pc == pc) GO(loop_left); } \
-    else { Value v = {.i = b.v, .t = TAG}; op_RET(vm, r, pc, &v, &v, &v); } \
-    r = vm->r; pc = vm->pc; GO_ON)
-_Static_assert(__COUNTER__ == P_COUNT, "pieces and enum differ");
+#elif defined PH_C // ---- What the optimizer writes for an executable: every value is a u64 or a double ----
+#pragma clang diagnostic ignored "-Wint-conversion"
+#pragma clang diagnostic ignored "-Wparentheses-equality"
+typedef __attribute__((may_alias)) u8 u1; typedef __attribute__((may_alias)) uint16_t u2; typedef __attribute__((may_alias)) u32 u4; typedef __attribute__((may_alias)) u64 u8_;
+typedef __attribute__((may_alias)) float f4; typedef __attribute__((may_alias)) double f8;
+INL double real(u64 x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
+INL u64 bits(double d) { u64 x; __builtin_memcpy(&x, &d, 8); return x; }
+#define over(op, x, y) ({ i64 t_; (u64)__builtin_##op##_overflow((i64)(x), (i64)(y), &t_); })
+#define TWO(a, b) (Value){.i = (i64)(a), .t = (u32)(b), .x = (u32)((b) >> 32)} // a value goes in two registers
+#define ph_free(vm, a, b) ph_free(vm, TWO(a, b))
+#define ph_throw(vm, pc, a, b) ph_throw(vm, pc, TWO(a, b))
+CC int loop_head(Vm *, Value *, Ins *);
+void ph_made(Vm *, u32 fn, u32 start, Op made, const u64 *kinds);
 #endif
