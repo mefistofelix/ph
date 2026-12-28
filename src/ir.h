@@ -66,7 +66,7 @@ static void ir_init(void) {
         else if ((arr || mem || ir_is(n, "Str\"") || ir_is(n, "Clo\"") || ir_is(n, "Names\"")) && !off) ir_cls[i] = C_RC;
         else if ((arr && (off == offsetof(Arr, type) || off == offsetof(Arr, room))) || (mem && off < 16) || ((ir_is(n, "Clo\"") || ir_is(n, "Cfn\"")) && off == 8)) ir_cls[i] = C_KNOWN;
         else if (arr && off == offsetof(Arr, names)) ir_cls[i] = C_NAMES;
-        else if (arr && off == offsetof(Arr, v)) ir_cls[i] = C_ARRV;
+        else if ((arr && off == offsetof(Arr, v)) || (s >= 0 && ir_is(n, "Fn\"") && off == offsetof(Fn, k))) ir_cls[i] = C_ARRV; // a list of Value
         else {
             u32 j = 0;
             while (j < nfield && (field[j].s != s || field[j].off != off)) j++;
@@ -637,7 +637,8 @@ static u64 ir_mk(int op, u64 x, u64 y) {
         i64 k = (i64)ir_fold(op, (u64)N(a).k, (u64)N(b).k);
         int na = N(a).a, nb = two ? N(b).a : 0;
         if (na || nb) { // an address: it can only be moved or compared
-            if ((op == IR_ADD && !(na && nb)) || (op == IR_SUB && !nb)) return (u64)ir_node(IR_K, false, na ? na : nb, 0, k, 64, 0);
+            if (op == IR_ADD && na && nb) return (u64)ir_num(k); // we are where it never goes
+            if (op == IR_ADD || (op == IR_SUB && !nb)) return (u64)ir_node(IR_K, false, na ? na : nb, 0, k, 64, 0);
             if (op != IR_EQ && !(op == IR_SUB && na == nb)) return (u64)ir_node(op, real, a, b, 0, 64, 0);
         }
         return (u64)(real ? ir_node(IR_K, true, 0, 0, k, 64, 0) : ir_num(k));
@@ -915,7 +916,7 @@ static bool ir_changed(const At *a, const Fact *f) { // since the operation bega
     int i = was ? ir_fact(was, f->base, f->off, f->size) : -1;
     return i < 0 || was->m[i].val != f->val;
 }
-static bool ir_own(int base); static bool ir_within(int v, int p);
+static bool ir_own(int base); static bool ir_within(int v, int p); static int ir_vm(void);
 static void ir_meet(Spot *s) {
     State *old = s->head ? s->st : NULL, *a = s->in[0]->st;
     if (!s->head) s->nphi = 0; // only the beginning of a loop waits for what comes back
@@ -941,6 +942,13 @@ static void ir_meet(Spot *s) {
         bool all = !old || ir_known(old->k, old->nk, a->k[i].node) >= 0;
         for (u32 j = 1; j < n && all; j++) { int q = ir_known(s->in[j]->st->k, s->in[j]->st->nk, a->k[i].node); all = q >= 0 && s->in[j]->st->k[q].val == a->k[i].val; }
         if (all) g.now.k[g.now.nk++] = a->k[i];
+    }
+    for (u32 j = 0; j < n; j++) { // somebody comes with vm->ref on a register, and here nobody knows it any more: then neither what is in that register
+        const State *in = s->in[j]->st;
+        int q = ir_fact(in, ir_vm(), offsetof(Vm, ref), 8), h = ir_fact(&g.now, ir_vm(), offsetof(Vm, ref), 8), base, off;
+        if (q < 0 || (h >= 0 && g.now.m[h].val == in->m[q].val)) continue;
+        ir_split(in->m[q].val, &base, &off);
+        for (int i = 0; ir_fixed(base) && i < g.now.nm; i++) if (g.now.m[i].base == base && g.now.m[i].off >= off && g.now.m[i].off < off + 16) ir_unfact(&g.now, i--);
     }
     for (int i = 0; i < g.now.nm; i++) if (g.now.m[i].off == OURS) { // still ours, if whoever knew its address knows it by the same name
         bool ours = true;
@@ -971,13 +979,14 @@ static void ir_late(bool end) { // the writes that were waiting
 // taken off its list (class C_ROOM) until its address is stored where others look. Its writes wait too, and if it is free again before
 // anybody looked they are never done: a record that does not outlive the turn is not made at all. A fact at distance OURS says so.
 static bool ir_own(int base) { return ir_fixed(base) || ir_fact(&g.now, base, OURS, 8) >= 0; }
-static int ir_ours(int v) { // the block of ours this address is in, or 0
-    if (ir_fact(&g.now, v, OURS, 8) >= 0) return v;
-    if (N(v).op != IR_ADD) return 0;
-    int p = ir_ours(N(v).a);
-    return p ? p : ir_ours(N(v).b);
+static int ir_block_of(int v, int p, int deep) { // the block of ours this address is in, or 0. p: this one, 0 for any. An address is a block, an element, a part: what is deeper is a sum of numbers
+    if (p ? v == p : ir_fact(&g.now, v, OURS, 8) >= 0) return v;
+    if (N(v).op != IR_ADD || !deep) return 0;
+    int in = ir_block_of(N(v).a, p, deep - 1);
+    return in ? in : ir_block_of(N(v).b, p, deep - 1);
 }
-static bool ir_within(int v, int p) { return v == p || (N(v).op == IR_ADD && (ir_within(N(v).a, p) || ir_within(N(v).b, p))); }
+static int ir_ours(int v) { return ir_block_of(v, 0, 3); }
+static bool ir_within(int v, int p) { return ir_block_of(v, p, 3); }
 static void ir_empty(int p) { // what is in this block, but the way to the next free one
     State *s = &g.now;
     for (int i = 0; i < s->nm; i++) if (ir_within(s->m[i].base, p) && s->m[i].off != OURS && s->m[i].cls != C_ROOM) ir_unfact(s, i--);

@@ -7,7 +7,8 @@
 #define STENCIL(name, op, cbase) CC int s_##name(Vm *vm, Value *r, Ins *pc) { \
     switch (op_##op(vm, r, pc, AT(r, HA), AT(r, HB), AT(cbase, HC))) { \
     case 0: TAIL NEXT(vm, r, pc + 1); \
-    case 1: TAIL JUMP(vm, r, (Ins *)((char *)pc + (intptr_t)HJ)); \
+    case 1: if (!jumps(O_##op)) __builtin_unreachable(); \
+        TAIL JUMP(vm, r, (Ins *)((char *)pc + (intptr_t)HJ)); \
     case 2: r = vm->r; pc = vm->pc; TAIL pc->fn(vm, r, pc); \
     default: return 0; } }
 #define X(n) STENCIL(n, n, r)
@@ -3567,12 +3568,13 @@ static void st(Gen *g, Node *n) {
 
 // --------------------------------------------------------------------------------- interpreter
 
-#define X(n) static CC int i_##n(Vm *vm, Value *r, Ins *pc) { STEP(op_##n(vm, r, pc, r + pc->a, r + pc->b, r + pc->c)) }
+#define X(n) static CC int i_##n(Vm *vm, Value *r, Ins *pc) { STEP(n, op_##n(vm, r, pc, r + pc->a, r + pc->b, r + pc->c)) }
 #define XK(n) X(n) static CC int i_##n##_K(Vm *vm, Value *r, Ins *pc) { \
-    STEP(op_##n(vm, r, pc, r + pc->a, r + pc->b, FRAME(r)->k + pc->c)) }
-#define STEP(call) switch (call) { \
+    STEP(n, op_##n(vm, r, pc, r + pc->a, r + pc->b, FRAME(r)->k + pc->c)) }
+#define STEP(n, call) switch (call) { \
     case 0: pc++; TAIL pc->fn(vm, r, pc); \
-    case 1: pc += (int16_t)pc->a; TAIL pc->fn(vm, r, pc); \
+    case 1: if (!jumps(O_##n)) __builtin_unreachable(); \
+        pc += (int16_t)pc->a; TAIL pc->fn(vm, r, pc); \
     case 2: r = vm->r; pc = vm->pc; TAIL pc->fn(vm, r, pc); \
     default: return 0; }
 OPS(X, XK)
@@ -3585,7 +3587,6 @@ static const Op interp[] = {OPS(X, XK)};
 #undef XK
 #define X(n) #n,
 #define XK(n) #n, #n "_K",
-static bool jumps(int op) { return op >= O_JMP && op < O_FKEY; } // the others never return 1
 static const char *const op_names[] = {OPS(X, XK)};
 #undef X
 #undef XK

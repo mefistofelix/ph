@@ -257,6 +257,7 @@ INL Found *found(Vm *vm, Type *t, Str *name, u32 kind) { return vm->found + ((((
 #define X(n) O_##n,
 #define XK(n) O_##n, O_##n##_K,
 enum { OPS(X, XK) O_COUNT };
+INL bool jumps(int op) { return op >= O_JMP && op < O_FKEY; } // the others never return 1
 #undef X
 #undef XK
 
