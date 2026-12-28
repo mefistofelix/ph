@@ -476,11 +476,12 @@ static Mem *mem_new(Vm *vm, Type *type) {
     m->rc = 1; m->type = type; m->shape = type->ct->shape;
     return m;
 }
+typedef struct { Ctype *t; u32 off; } Part;
+static Part part(Ctype *t, u32 i) { return t->kind == C_ARRAY ? (Part){t->of, i * t->of->size} : (Part){t->f[i].t, t->f[i].off}; } // an element or a field
 static void mem_values(Vm *vm, u8 *p, Ctype *t, bool add) { // counts the ph values inside, or releases them
     if (!t->any) return;
     if (t->kind == C_ANY) { if (add) copy(*(Value *)p); else drop(vm, *(Value *)p); }
-    else if (t->kind == C_ARRAY) for (u32 i = 0; i < t->n; i++) mem_values(vm, p + i * t->of->size, t->of, add);
-    else for (u32 i = 0; i < t->n; i++) mem_values(vm, p + t->f[i].off, t->f[i].t, add);
+    else for (u32 i = 0; i < t->n; i++) { Part q = part(t, i); mem_values(vm, p + q.off, q.t, add); }
 }
 static void mem_free(Vm *vm, Mem *m) {
     mem_values(vm, m->data, m->type->ct, false);
@@ -516,9 +517,9 @@ static Arr *mem_arr(Vm *vm, Mem *m) { // the same content as an ordinary array
     Arr *a = arr_new(vm);
     Ctype *t = m->type->ct;
     for (u32 i = 0; i < t->n; i++) {
-        if (t->kind == C_ARRAY) { arr_push(vm, a, mem_load(vm, m->data + i * t->of->size, t->of)); continue; }
-        Str *s = t->f[i].name;
-        set(vm, arr_slot(vm, a, str_hash(s), s), mem_load(vm, m->data + t->f[i].off, t->f[i].t));
+        Part q = part(t, i);
+        Str *s = t->kind == C_ARRAY ? NULL : t->f[i].name;
+        set(vm, arr_slot(vm, a, s ? str_hash(s) : i, s), mem_load(vm, m->data + q.off, q.t));
     }
     if (m->extra.t == T_ARR) EACH(m->extra.a, i, v) { Entry *e = m->extra.a->e + i; set(vm, arr_slot(vm, a, m->extra.a->h ? e->i : i, m->extra.a->h ? e->k : NULL), copy(*v)); }
     return a;
@@ -578,8 +579,8 @@ static bool mem_same(u8 *p, u8 *q, Ctype *t) {
     if (t->kind == C_ANY) return same((Value *)p, (Value *)q);
     if (!t->any) return !memcmp(p, q, t->size); // padding is always zero
     for (u32 i = 0; i < t->n; i++) {
-        u32 off = t->kind == C_ARRAY ? i * t->of->size : t->f[i].off;
-        if (!mem_same(p + off, q + off, t->kind == C_ARRAY ? t->of : t->f[i].t)) return false;
+        Part x = part(t, i);
+        if (!mem_same(p + x.off, q + x.off, x.t)) return false;
     }
     return true;
 }
@@ -701,6 +702,7 @@ static bool to_num(Value *v, Value *out) {
     return false;
 }
 static double dbl(Value v) { return v.t == T_INT ? (double)v.i : v.d; }
+static Value *twin(Arr *a, u32 i, Arr *in) { return a->h ? arr_at(in, a->e[i].i, a->e[i].k) : arr_at(in, i, NULL); } // the element of in with the key of element i of a
 static bool to_int(Value v, i64 *out) {
     if (v.t == T_INT) { *out = v.i; return true; }
     if (!(v.d >= -9223372036854775808.0 && v.d < 9223372036854775808.0)) return false;
@@ -790,8 +792,7 @@ static int compare(Value *b, Value *c) { // -1, 0, 1 as in PHP 8; 2 if not compa
     else if (b->t == T_ARR && c->t == T_ARR) {
         if (b->a->count != c->a->count) return b->a->count < c->a->count ? -1 : 1;
         EACH(b->a, i, v) {
-            Entry *e = b->a->h ? b->a->e + i : NULL;
-            Value *w = arr_at(c->a, e ? e->i : i, e ? e->k : NULL);
+            Value *w = twin(b->a, i, c->a);
             int d = w ? compare(v, w) : 2;
             if (d) return d;
         }
@@ -814,8 +815,7 @@ static bool equal(Value *b, Value *c) { // ==
     if (b->a == c->a) return true;
     if (b->a->count != c->a->count) return false;
     EACH(b->a, i, v) {
-        Entry *e = b->a->h ? b->a->e + i : NULL;
-        Value *w = arr_at(c->a, e ? e->i : i, e ? e->k : NULL);
+        Value *w = twin(b->a, i, c->a);
         if (!w || !equal(v, w)) return false;
     }
     return true;
@@ -1167,7 +1167,7 @@ static int c_floats(Ctype *t, u32 off) { // the halves of a struct of 16 bytes t
     if (t->kind == C_F32 || t->kind == C_F64) return 3;
     if (t->kind < C_ANY) return off < 8 ? 2 : 1;
     int r = 3;
-    for (u32 i = 0; i < t->n; i++) r &= c_floats(t->kind == C_ARRAY ? t->of : t->f[i].t, off + (t->kind == C_ARRAY ? i * t->of->size : t->f[i].off));
+    for (u32 i = 0; i < t->n; i++) r &= c_floats(part(t, i).t, off + part(t, i).off);
     return r;
 }
 #ifdef _WIN32
@@ -1176,7 +1176,7 @@ static bool c_whole(Ctype *t) { return t->size <= 8 && !(t->size & (t->size - 1)
 #else
 static bool c_aligned(Ctype *t, u32 off) {
     if (t->kind < C_ANY) return !(off & (t->size - 1));
-    for (u32 i = 0; i < t->n; i++) if (!c_aligned(t->kind == C_ARRAY ? t->of : t->f[i].t, off + (t->kind == C_ARRAY ? i * t->of->size : t->f[i].off))) return false;
+    for (u32 i = 0; i < t->n; i++) if (!c_aligned(part(t, i).t, off + part(t, i).off)) return false;
     return true;
 }
 static bool c_whole(Ctype *t) { return t->size <= 16 && c_aligned(t, 0); }
@@ -1280,18 +1280,20 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     u64 out[2] = {0};
     Mem *back = NULL;
     bool ok = true;
-    if (!c->at) { set(vm, &vm->err, error_new(vm, "Error", "%s() is only described: lib(\"name\", File).%s() calls it", f->name, f->name)); ok = false; }
-    else if (n < c->n || (n > c->n && !c->more) || n > 32) { set(vm, &vm->err, error_new(vm, "ArgumentCountError", "%s(): %u arguments, expected %u", f->name, n, c->n)); ok = false; }
+    #define FAILS(...) (set(vm, &vm->err, error_new(vm, __VA_ARGS__)), ok = false)
+    if (!c->at) FAILS("Error", "%s() is only described: lib(\"name\", File).%s() calls it", f->name, f->name);
+    else if (n < c->n || (n > c->n && !c->more) || n > 32) FAILS("ArgumentCountError", "%s(): %u arguments, expected %u", f->name, n, c->n);
     if (ok && c->ret->kind > C_ANY && c->ret->kind != C_VOID) {
         back = mem_new(vm, c->ret->type);
         if (!c_whole(c->ret)) c_push(&q, (u64)(uintptr_t)back->data, false);
     }
     u32 done = 0;
     for (; ok && done < n; done++) { loan[done].p = NULL; loan[done].text = false; ok = c_pass(vm, f, &q, loan + done, done < c->n ? c->arg[done] : NULL, v + done, done + 1, refs >> done & 1); }
-    if (ok && q.ns > C_SLOTS) { set(vm, &vm->err, error_new(vm, "Error", "%s(): too many arguments for a C call", f->name)); ok = false; }
+    if (ok && q.ns > C_SLOTS) FAILS("Error", "%s(): too many arguments for a C call", f->name);
 #if !defined(__x86_64__)
-    for (u32 i = 0; ok && i <= c->n; i++) if ((i < c->n ? c->arg[i] : c->ret)->kind == C_STRUCT) { set(vm, &vm->err, error_new(vm, "Error", "%s(): structs by value are not supported here yet", f->name)); ok = false; }
+    for (u32 i = 0; ok && i <= c->n; i++) if ((i < c->n ? c->arg[i] : c->ret)->kind == C_STRUCT) FAILS("Error", "%s(): structs by value are not supported here yet", f->name);
 #endif
+    #undef FAILS
     if (ok) c_jump(c->at, &q, back ? C_KIND(c->ret) : c->ret->kind == C_F32 || c->ret->kind == C_F64 ? 1 : 0, (u8 *)out);
     for (u32 i = 0; i < done; i++) {
         Loan *l = loan + i;
@@ -2037,46 +2039,36 @@ static Value c_unary(Parser *p) {
     if (p->header != 2) fail(p, p->tline, "%s is not a constant", name);
     return INT(0); // in an #if
 }
+static bool compute(Vm *vm, int op, Value *v, Value *a, Value *b) { // *v = a op b, by the operation the program would run. False: it is an error
+    Ins *volatile none = NULL; // not a piece of a loop: the slow paths are needed
+    Ins *pc = none;
+    int e = 1;
+    switch (op) {
+#define F(name) case O_##name: e = op_##name(vm, vm->r, pc, v, a, b); break;
+    F(ADD) F(SUB) F(MUL) F(DIV) F(IDIV) F(MOD) F(POW) F(AND) F(OR) F(XOR) F(SHL) F(SHR) F(CONCAT)
+    F(EQ) F(NE) F(ID) F(NID) F(LT) F(LE) F(GT) F(GE) F(CMP)
+#undef F
+    }
+    if (!e) return true;
+    set(vm, v, NIL);
+    set(vm, &vm->err, NIL);
+    return false;
+}
 static Value c_value(Parser *p, int min) {
-    static const struct { int tok, prec; } ops[] = {{'?', 1}, {C2('|', '|'), 2}, {C2('&', '&'), 3}, {'|', 4}, {'^', 5}, {'&', 6}, {C2('=', '='), 7}, {C2('!', '='), 7},
-        {'<', 8}, {'>', 8}, {C2('<', '='), 8}, {C2('>', '='), 8}, {C2('<', '<'), 9}, {C2('>', '>'), 9}, {'+', 10}, {'-', 10}, {'*', 11}, {'/', 11}, {'%', 11}};
+    static const struct { int tok; u8 prec, op; } ops[] = {{'?', 1, 0}, {C2('|', '|'), 2, 0}, {C2('&', '&'), 3, 0}, {'|', 4, O_OR}, {'^', 5, O_XOR}, {'&', 6, O_AND},
+        {C2('=', '='), 7, O_EQ}, {C2('!', '='), 7, O_NE}, {'<', 8, O_LT}, {'>', 8, O_GT}, {C2('<', '='), 8, O_LE}, {C2('>', '='), 8, O_GE},
+        {C2('<', '<'), 9, O_SHL}, {C2('>', '>'), 9, O_SHR}, {'+', 10, O_ADD}, {'-', 10, O_SUB}, {'*', 11, O_MUL}, {'/', 11, O_DIV}, {'%', 11, O_MOD}};
     Value a = c_unary(p);
     for (;;) {
-        int op = p->tok, prec = 0;
-        for (u32 i = 0; i < sizeof ops / sizeof *ops; i++) if (ops[i].tok == op) prec = ops[i].prec;
+        int tok = p->tok, prec = 0, op = 0;
+        for (u32 i = 0; i < sizeof ops / sizeof *ops; i++) if (ops[i].tok == tok) prec = ops[i].prec, op = ops[i].op;
         if (!prec || prec <= min) return a;
         next(p);
-        if (op == '?') { Value b = c_value(p, 0); expect(p, ':'); Value c = c_value(p, 0); a = (a.t == T_FLT ? a.d != 0 : a.i != 0) ? b : c; continue; }
-        Value b = c_value(p, prec);
-        if (a.t == T_FLT || b.t == T_FLT) {
-            double x = number(&a), y = number(&b);
-            if (op == '<' || op == '>') a = INT(op == '<' ? x < y : x > y);
-            else if (op == '+' || op == '-' || op == '*' || op == '/') a = FLT(op == '+' ? x + y : op == '-' ? x - y : op == '*' ? x * y : x / y);
-            else unexpected(p, "an integer");
-            continue;
-        }
-        i64 x = a.i, y = b.i;
-        if ((op == '/' || op == '%') && (!y || y == -1)) { if (!y && p->header != 2) unexpected(p, "a divisor"); a.i = op == '%' || !y ? 0 : (i64)(0 - (u64)x); continue; }
-        switch (op) {
-        case C2('|', '|'): a.i = x || y; break;
-        case C2('&', '&'): a.i = x && y; break;
-        case C2('=', '='): a.i = x == y; break;
-        case C2('!', '='): a.i = x != y; break;
-        case C2('<', '='): a.i = x <= y; break;
-        case C2('>', '='): a.i = x >= y; break;
-        case C2('<', '<'): a.i = (i64)((u64)x << (y & 63)); break;
-        case C2('>', '>'): a.i = x >> (y & 63); break;
-        case '|': a.i = x | y; break;
-        case '^': a.i = x ^ y; break;
-        case '&': a.i = x & y; break;
-        case '<': a.i = x < y; break;
-        case '>': a.i = x > y; break;
-        case '+': a.i = (i64)((u64)x + (u64)y); break;
-        case '-': a.i = (i64)((u64)x - (u64)y); break;
-        case '*': a.i = (i64)((u64)x * (u64)y); break;
-        case '/': a.i = x / y; break;
-        case '%': a.i = x % y; break;
-        }
+        Value b = c_value(p, tok == '?' ? 0 : prec), v = NIL;
+        if (tok == '?') { expect(p, ':'); Value c = c_value(p, 0); a = truth(&a) ? b : c; continue; }
+        if (!op) v = INT(tok == C2('|', '|') ? truth(&a) || truth(&b) : truth(&a) && truth(&b));
+        else if (!compute(p->vm, op == O_DIV && a.t == T_INT && b.t == T_INT ? O_IDIV : op, &v, &a, &b) && p->header != 2) unexpected(p, "a constant"); // in an #if it is 0
+        a = v.t == T_FLT ? v : INT(v.i);
     }
 }
 static void c_begin(Parser *p, const char *s, size_t n) { p->pos = s; p->end = s + n; p->line = 1; p->depth = 1; next(p); }
@@ -2489,21 +2481,8 @@ static Node *fold(Parser *p, Node *n) {
         for (u32 i = 0; safe && i < sizeof turned / 2; i++) if (n->op == turned[i][0]) { n->op = turned[i][1]; n->a = b; n->b = a; break; }
         return n;
     }
-    Vm *vm = p->vm;
-    Ins *volatile none = NULL; // not a piece of a loop: the slow paths are needed
-    Ins *pc = none;
     Value v = NIL;
-    int e = 1;
-    switch (n->op) {
-#define F(name) case O_##name: e = op_##name(vm, vm->r, pc, &v, &a->v, &b->v); break;
-    F(ADD) F(SUB) F(MUL) F(DIV) F(IDIV) F(MOD) F(POW) F(AND) F(OR) F(XOR) F(SHL) F(SHR) F(CONCAT)
-    F(EQ) F(NE) F(ID) F(NID) F(LT) F(LE) F(GT) F(GE) F(CMP)
-#undef F
-    }
-    if (!e) return literal(p, v);
-    drop(vm, v);
-    set(vm, &vm->err, NIL);
-    return n;
+    return compute(p->vm, n->op, &v, &a->v, &b->v) ? literal(p, v) : n;
 }
 static Node *binary(Parser *p, int op, Node *a, Node *b) { Node *n = node(p, N_BIN, a, b); n->op = op; n->line = a->line; return fold(p, n); }
 
