@@ -534,6 +534,10 @@ static u64 ir_mk(int op, u64 x, u64 y) {
         if ((N(xa).op == IR_R && N(xb).op == IR_VM) || (N(xb).op == IR_R && N(xa).op == IR_VM)) return (u64)ir_num(0);
     }
     if ((op == IR_LT || op == IR_ULT) && a == b) return (u64)ir_num(0);
+    if (kb && op == IR_ULT && (u64)k < 1 << 24) { // is a constant one of the registers?
+        int d = N(a).op == IR_ADD && ir_isk(N(a).b) ? N(a).a : a;
+        if (N(d).op == IR_SUB && ir_isk(N(d).a) && N(N(d).b).op == IR_R) return (u64)ir_num(0);
+    }
     if (op == IR_LT && ir_isk(a) && N(a).k != INT64_MAX) return ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
     if (op == IR_ULT && ir_isk(a)) return N(a).k == -1 || (bb < 64 && (1ull << bb) - 1 <= (u64)N(a).k) ? (u64)ir_num(0) : ir_mk(IR_XOR, ir_mk(op, (u64)b, (u64)ir_num(N(a).k + 1)), (u64)ir_num(1));
     if (kb && op == IR_ULT && k == 1) return ir_mk(IR_EQ, (u64)a, (u64)ir_num(0));
@@ -843,11 +847,10 @@ static void ir_begin(At *a) { // an operation begins: what does not depend on ho
         Fact *f = s->m + i;
         if (f->base != r || f->off < w->base) continue;
         int k = (f->off - w->base) / 16, part = (f->off - w->base) % 16;
-        if (k >= regs) { ir_unfact(s, i--); continue; } // above there is nothing
-        if (alive[k]) continue;
+        if (k < regs && alive[k]) continue;
         // Nobody reads it any more, and it owns nothing: a temporary never does by now, a variable if it is a number.
         int t = ir_fact(s, r, w->base + k * 16 + 8, 4);
-        if (k < w->fn->nlocals && !(t >= 0 && ir_isk(s->m[t].val) && N(s->m[t].val).k < T_STR)) continue;
+        if (k < (int)w->fn->nlocals && !(t >= 0 && ir_isk(s->m[t].val) && N(s->m[t].val).k < T_STR)) continue;
         if (part == 8 && f->size == 4) { if (f->dirty || !ir_isk(f->val)) { f->val = ir_num(T_NULL); f->dirty = true; } }
         else if (part >= 8 && f->size == 8) { *f = (Fact){r, w->base + k * 16 + 8, ir_num(T_NULL), 4, C_TAG, true, 0}; }
         else ir_unfact(s, i--);
@@ -1086,6 +1089,9 @@ static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
     }
     return g.ok;
 }
+#ifdef PH_IRDEBUG
+static void ir_say(int v);
+#endif
 // ---- Machine code. First which values are computed and where (ir_list), then until where each is needed (ir_lives), then the registers,
 // going forward: when there is no room the value that is needed last goes to memory (ir_grab). An operation has one stencil for each choice
 // of registers, so all there is to do is to pick it. Where ways meet, those that arrive later put their values where the first one did.
@@ -1313,7 +1319,11 @@ static int ir_need(int v) { // in a register
         else { p = ir_grab(false); ir_set(p, N(v).k); }
     } else if ((q = ir_slot(v)) >= 0) { p = ir_grab(N(v).real); ir_move(p, q); }
     else if (m.cold && N(v).op >= IR_ADD) return ir_do(v);
+#ifdef PH_IRDEBUG
+    else { if (g.ok && getenv("PH_IRLOG")) { printf("NOWHERE %d dist %d ", v, ir_dist(v)); ir_say(v); puts(""); } ir_fail("a value is nowhere"); return 0; }
+#else
     else { ir_fail("a value is nowhere"); return 0; }
+#endif
     m.s.at[p] = v;
     return p;
 }
@@ -1346,9 +1356,12 @@ static int ir_do(int v) { // computes it
     bool low = op == IR_AND && ir_isk(b) && N(b).k == 0xFFFFFFFF;
     bool k = ir_imm(op, b), swaps = op == IR_ADD || op == IR_MUL || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_EQ || op == IR_FADD || op == IR_FMUL || op == IR_FEQ;
     if (m.npin > 28) { ir_fail("depth"); return 0; }
+    u32 pins = m.npin;
     m.pin[m.npin++] = a;
+    if (b && !k && b != a) m.pin[m.npin++] = b; // before looking for a register: nobody may need them later
     x = ir_need(a);
-    if (b && !k) { m.pin[m.npin++] = b; y = ir_need(b); }
+    if (b && !k) y = ir_need(b);
+    if (m.cold) x = ir_need(a);
     if (y >= 0 && swaps && a != b && (ir_fixed(a) || !ir_over(a, x)) && !ir_fixed(b) && ir_over(b, y)) { int t = a; a = b; b = t; t = x; x = y; y = t; }
     int real = N(a).real ? INTS : 0;
     if (op == IR_I2D || op == IR_U2D || op == IR_DBL) { d = ir_grab(true); ir_out(plain[op], d - INTS, x, 0); }
@@ -1362,23 +1375,23 @@ static int ir_do(int v) { // computes it
         ir_out(k ? imm[op] : plain[op], d - real, k ? 0 : y - real, k ? N(b).k : 0);
         if (op >= IR_FEQ && op <= IR_FLE) { int i = ir_grab(false); ir_out(U_D2I, d - INTS, i, 0); d = i; }
     }
-    m.npin -= 1 + (N(v).b && !k);
+    m.npin = pins;
     m.s.at[d] = v;
     return d;
 }
 static void ir_write_back(int base, int off, int size, int v) {
+    u32 pins = m.npin;
     m.pin[m.npin++] = base;
+    m.pin[m.npin++] = v;
     int x = ir_need(base);
     if (size == 4 && ir_isk(v) && (u64)N(v).k < 16) ir_out(U_S4T, (int)N(v).k, x, off);
     else {
-        m.pin[m.npin++] = v;
         int y = ir_loose(v);
         x = ir_need(base);
         if (N(v).real) ir_out(size == 4 ? U_SF : U_SD, y - INTS, x, off);
         else ir_out(size == 1 ? U_S1 : size == 2 ? U_S2 : size == 4 ? U_S4 : U_S8, y, x, off);
-        m.npin--;
     }
-    m.npin--;
+    m.npin = pins;
 }
 static int ir_wait(Cold c) { // code to be written later
     for (u32 i = m.nc; c.at && c.fix < 0 && i-- && i + 12 > m.nc; ) if (m.c[i].at == c.at && m.c[i].fix < 0 && !memcmp(&m.c[i].st, &m.s, sizeof m.s)) return m.c[i].label;
@@ -1503,13 +1516,15 @@ static void ir_cross(Edge *e, const Blk *after) { // the code of a way, then the
     if (t != after) ir_out(U_JMP, 0, 0, 0)->next = t->label;
 }
 static Out *ir_check(const Mop *o, int *fix, int *reg, int *by, i64 *k) { // the test itself: goes on if it is true. next and away are for who asks
-    if (o->op == M_TAG) return ir_out(U_IFTAG, (int)N(N(o->a).b).k, ir_need(o->b), o->off);
+    m.pin[m.npin++] = o->op == M_TAG ? o->b : o->a;
+    if (o->op == M_TAG) { int x = ir_need(o->b); return ir_out(U_IFTAG, (int)N(N(o->a).b).k, x, o->off); }
     int c = o->a, op = N(c).op, a = N(c).a, b = N(c).b, x, y = -1;
-    if (!((op >= IR_EQ && op <= IR_OVM) || (op >= IR_FEQ && op <= IR_FLE))) return ir_out(U_IFEQK, ir_need(c), 0, 0);
+    if (!((op >= IR_EQ && op <= IR_OVM) || (op >= IR_FEQ && op <= IR_FLE))) { x = ir_need(c); return ir_out(U_IFEQK, x, 0, 0); }
     bool imm = ir_imm_test(op, b);
     m.pin[m.npin++] = a;
+    if (!imm) m.pin[m.npin++] = b;
     x = ir_loose(a);
-    if (!imm) { m.pin[m.npin++] = b; y = ir_need(b); }
+    if (!imm) y = ir_need(b);
     Out *t;
     if (o->op == M_OV) {
         bool cold[2] = {0}, over[2] = {true, true};
@@ -1524,7 +1539,7 @@ static Out *ir_check(const Mop *o, int *fix, int *reg, int *by, i64 *k) { // the
         m.s.at[d] = o->def; // even when it does not fit
     } else if (N(a).real) t = ir_out(op == IR_FEQ ? U_IFFEQ : op == IR_FLT ? U_IFFLT : U_IFFLE, x - INTS, y - INTS, 0);
     else t = ir_out((op == IR_EQ ? U_IFEQ : op == IR_LT ? U_IFLT : U_IFULT) + (imm ? U_IFEQK - U_IFEQ : 0), x, imm ? 0 : y, imm ? N(b).k : 0);
-    m.npin -= imm ? 1 : 2;
+    m.npin = 0;
     return t;
 }
 static void ir_emit(Blk *b) {
@@ -1570,8 +1585,8 @@ static void ir_emit(Blk *b) {
             m.s.at[2] = o->def;
         } else if (o->op == M_GO) {
             m.pin[m.npin++] = o->a;
-            int x = ir_need(o->a);
             m.pin[m.npin++] = o->b;
+            int x = ir_need(o->a);
             int y = ir_need(o->b);
             ir_out(U_DYN, y, x, 0);
             m.npin = 0;
@@ -1622,9 +1637,23 @@ static void ir_show_code(u8 **at, const u8 *how) {
         int u = 0;
         while (u + 1 < U_COUNT && ir_first(u + 1) <= (i64)m.o[i].id) u++;
         u32 k = m.o[i].id - (u32)ir_first(u);
-        printf("    %s %u %u %lld next L%d away L%d %s how %d size %d\n", name[u], k / micro_size[u].cols, k % micro_size[u].cols, (long long)m.o[i].k, m.o[i].next, m.o[i].away, m.o[i].fn ? m.o[i].fn : "", how[i], (int)(at[i + 1] - at[i]));
+        printf("%6d %s %u %u %lld next L%d away L%d %s how %d size %d\n", (int)(at[i] - at[0]), name[u], k / micro_size[u].cols, k % micro_size[u].cols, (long long)m.o[i].k, m.o[i].next, m.o[i].away, m.o[i].fn ? m.o[i].fn : "", how[i], (int)(at[i + 1] - at[i]));
     }
     fflush(stdout);
+}
+#endif
+#if defined PH_IRDEBUG && defined _WIN32
+static struct { u8 *at, *end; } ir_made[4000]; static u32 ir_nmade;
+static LONG CALLBACK ir_crash(EXCEPTION_POINTERS *e) {
+    u8 *ip = (u8 *)e->ContextRecord->Rip;
+    if (e->ExceptionRecord->ExceptionCode != 0xC0000005) return EXCEPTION_CONTINUE_SEARCH;
+    fflush(stdout);
+    fprintf(stderr, "crash at %p, address %llx, made %u", (void *)ip, (unsigned long long)e->ExceptionRecord->ExceptionInformation[1], ir_nmade);
+    for (u32 i = 0; i < ir_nmade; i++) if (ip >= ir_made[i].at && ip < ir_made[i].end) fprintf(stderr, ", in number %u at %d", i + 1, (int)(ip - ir_made[i].at));
+    u64 *sp = (u64 *)e->ContextRecord->Rsp;
+    for (int n = 0; n < 600; n++) for (u32 i = 0; i < ir_nmade; i++) if ((u8 *)sp[n] >= ir_made[i].at && (u8 *)sp[n] < ir_made[i].end) fprintf(stderr, ", called from number %u at %d", i + 1, (int)((u8 *)sp[n] - ir_made[i].at));
+    fprintf(stderr, ", in ph at %llx\n", (unsigned long long)(ip - (u8 *)GetModuleHandle(NULL)));
+    exit(99);
 }
 #endif
 static Op ir_install(void) { // copies the stencils
@@ -1662,6 +1691,10 @@ static Op ir_install(void) { // copies the stencils
     }
     jit_protect(false);
 #ifdef PH_IRDEBUG
+#ifdef _WIN32
+    if (!ir_nmade) AddVectoredExceptionHandler(1, ir_crash);
+    ir_made[ir_nmade].at = start; ir_made[ir_nmade++].end = p;
+#endif
     if (getenv("PH_IRBIN")) { FILE *f = fopen(getenv("PH_IRBIN"), "wb"); fwrite(start, 1, (size_t)(p - start), f); fclose(f); }
 #endif
     return (Op)start;

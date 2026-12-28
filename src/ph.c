@@ -4815,7 +4815,7 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, int turns) { //
         static int count; if (getenv("PH_IRMAX") && ++count > atoi(getenv("PH_IRMAX"))) ok = false;
 #endif
         if (ok) made = ir_code_of();
-        if (!made && getenv("PH_IRLOG")) fprintf(stderr, "ir: %s:%u %s\n", f->name, l->start, g.why);
+        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s try %u, %u blocks, %u stencils\n", f->name, l->start, made ? "made" : g.why, l->tries, m.nb, m.no);
         ir_free();
     }
     if (made) l->made = made;
