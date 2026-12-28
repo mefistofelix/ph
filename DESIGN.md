@@ -360,7 +360,8 @@ wants all its calls from the same thread gets one for itself.
 
 Six libraries at once: a socket, the timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool; 110,091 events. On Windows with a
 window, on Linux in GTK 3, on macOS 26 and in the iOS simulator in `CFRunLoop`: none lost, twice, or out of order, all on the main thread. The GUI waited 11 ms at most in GTK, 12 on iOS, 32 on
-Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK and on macOS also three downloads of curl; there and on iOS a dialog of a coroutine while the others go on. Nothing runs in 500 ms with nothing to do.
+Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK and on macOS also three downloads of curl; there and on iOS a dialog of a coroutine while the others go on;
+on macOS that was a real modal window in `[NSApp run]` of AppKit. Nothing runs in 500 ms with nothing to do.
 
 | Times in µs | Windows | Linux (WSL) | macOS (virtual) | iOS (simulator) |
 |---|---:|---:|---:|---:|
