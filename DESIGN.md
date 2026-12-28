@@ -79,13 +79,16 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
   and down in the same turn are not written.
 - **Machine code**: `src/micro.h` is a table of about 80 small operations in C. Clang compiles each one for every choice of registers, so
   there is no encoder: allocating registers is choosing which one to copy. Nothing there is about x86 except a few shifts.
-- **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, the guess comes
-  from what clang calls likely in the C and from the types that are declared, or always the same where they are assigned. A wrong guess costs speed,
-  never the result: the same tests are there, and the plain code runs.
+- **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, a **dry run** takes its place.
+  Every instruction is executed, by the same C, in the order they are written and not in that in which they would run, on whatever values come by; a loop goes
+  round as long as it shows something new. What is seen there (types, shape of records, which function a name is) is noted as if it had run. Nothing gets
+  out: a builtin that would touch the world gives an example of what it returns (the table of builtins says which), C libraries are not opened, output is
+  thrown away, and what nobody can know stays unknown. It takes about 0.1 seconds. A wrong guess costs speed, never the result: the same tests are
+  there, and the plain code runs.
 - What is an address in this process is written as how to find it, and is found at startup.
 
-Known limits: a record kept in a variable and replaced at every turn by one made from it is still created (two blocks that take turns); methods
-and layouts on parameters without a type are slow in executables built without `--run`.
+Known limits: a record kept in a variable and replaced at every turn by one made from it is still created (two blocks that take turns); without `--run`,
+an executable knows nothing of values that come from outside, such as what a file contains.
 
 Random programs, compared with the plain interpreter, found errors that the tests written by hand had missed.
 
