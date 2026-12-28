@@ -945,12 +945,15 @@ static bool *ir_alive(Fn *f, u32 ins) {
 
 static u64 ir_make(int op, u64 a, u64 b) { return (u64)ir_look((int)ir_mk(op, a, b)); }
 static bool ir_inside(const Win *w, u32 ins) { return w->up || (ins >= g.l->start && ins <= g.l->end); }
-static bool ir_outside(const At *a, u32 bi) { // does this block only go on out of the region?
+static bool ir_outside(const At *a, u32 bi) { // does this block only go on out of the region, or of a loop? Sooner or later it happens
     const Block *b = a->code->b + bi;
     const Inst *l = b->i + b->n - 1;
     if (b->n && l->op == I_RET && b->n > 1) l--;
     if (l->op != I_TAIL || l == b->i || l->a[1].id < 0 || l[-1].op != I_GEP || l[-1].out != l->a[1].id || l[-1].a[0].id != 2) return false;
-    return !ir_inside(a->w, (u32)((i64)a->ins + (l[-1].a[1].k + ir_hole(a->w->fn->code + a->ins, l[-1].a[1].hole)) / 16));
+    u32 to = (u32)((i64)a->ins + (l[-1].a[1].k + ir_hole(a->w->fn->code + a->ins, l[-1].a[1].hole)) / 16);
+    if (!ir_inside(a->w, to)) return true;
+    for (Loop *x = a->w->fn->loops, *end = x + a->w->fn->nloops; x < end; x++) if (!x->once && a->ins >= x->start && a->ins <= x->end && (to < x->start || to > x->end)) return true;
+    return false;
 }
 static void ir_way(u32 side, u32 bi) { // to another block of the same operation
     At *a = g.at;

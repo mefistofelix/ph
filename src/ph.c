@@ -3551,7 +3551,7 @@ typedef struct { Rec *rec; u32 n, first, nk; Value *k; Known *how; u8 *types; Op
 enum { VERSIONS = 4 };
 typedef struct Past { struct Past *next; Fn *f; struct Ways *w; } Past; // what the instructions of a function did, by the time this version was made
 typedef struct { Op made; Past *past; u64 *kinds; u32 tries; } Version; // of a loop, for one kind of data
-typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole, once; } Loop; // once: not a loop but a function, or what comes after a call: up to the next loop. whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
+typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver, met; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole, once; } Loop; // once: not a loop but a function, or what comes after a call: up to the next loop. whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
 static void loop_forget(Loop *l) {
     while (l->nlist) { List *q = l->list + --l->nlist; free(q->rec); free(q->k); free(q->how); free(q->types); }
 }
@@ -4774,6 +4774,9 @@ static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
     for (u32 i = 0; i < f->nregs; i++) if (alive[i] && ir_kind(r + i) != v->kinds[i]) return false;
     return true;
 }
+static struct { Fn *f; Loop *l; Version *v; Value *r; Ins *at; Op was; } ir_until; // for a loop inside this one to end
+static CC int ir_wake(Vm *, Value *, Ins *);
+static void ir_forget(void) { if (ir_until.l) ir_until.at->fn = ir_until.was; ir_until.l = NULL; }
 static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { // runs a little to see what happens, then the loop is compiled for that
     Ins *head = f->code + l->start;
     Value *at = *r;
@@ -4782,7 +4785,16 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
     ir_past = &v->past;
     u32 n = 0;
-    for (; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
+    for (; n < 5000 && turns && ir_step(vm, r, pc); n++) {
+        turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
+        Loop *x = turns && *r == at ? loop_find(f, *pc) : NULL;
+        if (!x || x->once || !x->nver || x->start <= l->start || x->end > l->end || ++x->met < 3) continue;
+        x->met = 0; // made already, and seen turning: there is no need to go through it all
+        ir_forget();
+        ir_until = (__typeof(ir_until)){f, l, v, at, f->code + x->end + 1, f->code[x->end + 1].fn};
+        ir_until.at->fn = ir_wake;
+        return;
+    }
 #ifdef PH_IRDEBUG
     tr = __builtin_ia32_rdtsc() - tr;
 #endif
@@ -4814,6 +4826,13 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
     }
     head->fn = v->made ? v->made : l->normal;
 }
+static CC int ir_wake(Vm *vm, Value *r, Ins *pc) { // it did: now the rest of the turn
+    __typeof(ir_until) w = ir_until;
+    ir_forget();
+    if (r == w.r && FRAME(r)->fn == w.f) ir_loop(vm, &r, &pc, w.f, w.l, w.v, 1);
+    if (!pc) return 0;
+    TAIL pc->fn(vm, r, pc);
+}
 static CC int ir_left(Vm *vm, Value *r, Ins *exit) { // the code of a loop leaves here: what comes now it had not seen
     Exit *x = (Exit *)exit;
     Ins *pc = x->pc;
@@ -4837,6 +4856,11 @@ static Op ir_head(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l) { // the version 
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made && ir_fits(f, l, v, *r)) return (*pc)->fn = v->made;
     if (++l->heat < 50) return l->normal;
     l->heat = 0;
+    for (Version *v = l->ver; v < l->ver + l->nver; v++) if (!v->made) { // it still waits: with what was seen so far
+        ir_forget();
+        ir_loop(vm, r, pc, f, l, v, 0);
+        return (*pc)->fn;
+    }
     if (l->nver == 4) return (*pc)->fn = l->ver[3].made ? l->ver[3].made : l->normal;
     Version *v = l->ver + l->nver++;
     v->kinds = malloc(f->nregs * sizeof(u64));
