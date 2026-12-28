@@ -6,7 +6,7 @@ static const char ir_text[] = {
 };
 // Values are 64 bits: integers extended with zeros, doubles as they are in memory.
 #define IR_PURE(X) X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR) X(SHL) X(SHR) X(SAR) X(SDIV) X(SREM) X(UDIV) X(UREM) X(EQ) X(LT) X(ULT) X(OVA) X(OVS) X(OVM) \
-    X(D2I) X(INT) X(FEQ) X(FLT) X(FLE) X(FADD) X(FSUB) X(FMUL) X(FDIV) X(FNEG) X(FABS) X(FSGL) X(I2D) X(U2D) X(DBL)
+    X(D2I) X(INT) X(FEQ) X(FLT) X(FLE) X(FADD) X(FSUB) X(FMUL) X(FDIV) X(FNEG) X(FABS) X(FROUND) X(FSGL) X(I2D) X(U2D) X(DBL)
 #define X(n) IR_##n,
 enum { IR_K, IR_VM, IR_R, IR_PHI, IR_OUT, IR_PURE(X) I_COPY, I_GEP, I_SELECT, I_PHI, I_LOAD, I_STORE, I_BR, I_JMP, I_CALL, I_TAIL, I_RET };
 #undef X
@@ -349,6 +349,7 @@ static u64 ir_fold(int op, u64 a, u64 b) { // what each operation does
     case IR_FDIV: z = x / y; break;
     case IR_FNEG: return a ^ 1ull << 63;
     case IR_FABS: return a & ~(1ull << 63);
+    case IR_FROUND: { double d = (float)x; u64 w; memcpy(&w, &d, 8); return w; } // to a float
     case IR_FSGL: { float f = (float)x; u32 w; memcpy(&w, &f, 4); return w; }
     case IR_I2D: z = (double)i; break;
     case IR_U2D: z = (double)a; break;
@@ -633,7 +634,7 @@ static int ir_root(int v) { // where an address comes from: the machine, the fra
 static u64 ir_mk(int op, u64 x, u64 y) {
     if (op == IR_K) return (u64)ir_num((i64)x);
     int a = (int)x, b = (int)y;
-    bool real = op >= IR_FADD && op <= IR_DBL, two = op != IR_D2I && op != IR_INT && op != IR_DBL && op != IR_FNEG && op != IR_FABS && op != IR_FSGL && op != IR_I2D && op != IR_U2D;
+    bool real = op >= IR_FADD && op <= IR_DBL, two = op != IR_D2I && op != IR_INT && op != IR_DBL && op != IR_FNEG && op != IR_FABS && op != IR_FROUND && op != IR_FSGL && op != IR_I2D && op != IR_U2D;
     if (!two) b = 0;
     if (ir_isk(a) && (!two || ir_isk(b))) {
         i64 k = (i64)ir_fold(op, (u64)N(a).k, (u64)N(b).k);
@@ -647,6 +648,8 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     }
 #define MK(op, a, b) (int)ir_mk(op, (u64)(a), (u64)(b))
     if (op == IR_DBL && N(a).op == IR_INT) return (u64)N(a).a;
+    if (N(a).op == IR_FROUND && op == IR_FROUND) return (u64)a;
+    if (N(a).op == IR_FROUND && op == IR_FSGL) a = N(a).a;
     if (op == IR_INT && N(a).op == IR_DBL) return (u64)N(a).a;
     if ((op == IR_DBL && N(a).real) || (op == IR_INT && !N(a).real)) return (u64)a;
     bool swaps = op == IR_ADD || op == IR_MUL || op == IR_AND || op == IR_OR || op == IR_XOR || op == IR_EQ;
@@ -951,7 +954,7 @@ static void ir_meet(Spot *s) {
         v[0] = f->val;
         for (u32 j = 1; j < n && all; j++) {
             int q = ir_fact(s->in[j]->st, f->base, f->off, f->size);
-            if ((all = q >= 0 && s->in[j]->st->m[q].cls == f->cls)) { const Fact *h = s->in[j]->st->m + q; v[j] = h->val; dirty |= h->dirty; if (mem != (h->dirty ? h->mem : h->val)) mem = 0; }
+            if ((all = q >= 0 && (s->in[j]->st->m[q].cls == f->cls || N(f->base).op == IR_VM))) { const Fact *h = s->in[j]->st->m + q; v[j] = h->val; dirty |= h->dirty; if (mem != (h->dirty ? h->mem : h->val)) mem = 0; }
         }
         int was = old ? ir_fact(s->met, f->base, f->off, f->size) : -1;
         if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm].mem = dirty ? mem : 0; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v, was < 0 ? 0 : s->met->m[was].val); }
@@ -1254,8 +1257,9 @@ static const Inst *ir_straight(const int *x, int *to) {
     to[6] = ir_as(x[0], false);
     for (int j = 0; j < C_STACK; j++) if (used >> j & 1) {
         int all = ir_fact(s, ir_vm(), regs + j * 8, 8), half = ir_fact(s, ir_vm(), regs + j * 8, 4);
-        if (all < 0 && (half < 0 || !N(s->m[half].val).real)) return NULL;
-        to[j < C_FLT ? j : j - 1] = all >= 0 ? ir_as(ir_look(s->m[all].val), j >= C_FLT) : MK(IR_FSGL, s->m[half].val, 0);
+        if (all < 0 && half < 0) return NULL;
+        int v = ir_look(s->m[all >= 0 ? all : half].val);
+        to[j < C_FLT ? j : j - 1] = ir_as(all < 0 && N(v).real ? MK(IR_FSGL, v, 0) : v, j >= C_FLT);
     }
     for (int j = 0; j < s->nm; j++) if (N(s->m[j].base).op == IR_VM && s->m[j].off >= regs && s->m[j].off < regs + C_STACK * 8) ir_unfact(s, j--);
     return ir_direct + (N(x[2]).k == C_F64 ? 1 : N(x[2]).k == C_F32 ? 2 : 0) + (used >> C_STACK ? 3 : 0);
@@ -1370,9 +1374,8 @@ static void ir_block(Spot *s) {
             if (i->cls == C_ROOM && N(ir_root(base)).op == IR_VM) ir_mine(a->e[i->out]);
         } else if (i->op == I_STORE) {
             ir_split(x[1], &base, &off);
-            ir_write(base, off, i->bits / 8, i->cls, i->flag & REAL ? ir_as(x[0], true) : x[0]);
-            int at = ir_fact(&g.now, base, off, 4);
-            if (i->flag & REAL && i->bits == 32 && at >= 0 && !(ir_isk(g.now.m[at].val) && (double)(float)ir_double((u64)N(g.now.m[at].val).k) == ir_double((u64)N(g.now.m[at].val).k))) { if (g.now.m[at].dirty) ir_put(g.now.m + at); ir_unfact(&g.now, at); } // rounded
+            int v = i->flag & REAL ? ir_as(x[0], true) : x[0];
+            ir_write(base, off, i->bits / 8, i->cls, i->flag & REAL && i->bits == 32 ? MK(IR_FROUND, v, 0) : v);
         } else if (i->op == I_CALL) ir_call(i, x, n);
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
         else if (i->op == I_RET) { ir_flush(false); ir_eff((Eff){.op = E_END}); break; } // of the program
@@ -1505,6 +1508,7 @@ static void ir_cold(int v) { // what is needed to compute it, if it has not been
 static int ir_plain(int v) { return ir_isk(v) && N(v).real ? ir_num(N(v).k) : v; } // to be stored, a number is a number
 static int ir_part(int v, int size) { // what has to be computed to store so many bytes of it
     if (size == 8) return ir_plain(v);
+    if (N(v).op == IR_FROUND) return N(v).a; // storing it does that
     while (N(v).op == IR_AND && ir_isk(N(v).b) && !(~N(N(v).b).k & ((1ll << size * 8) - 1))) v = N(v).a;
     return v;
 }
@@ -1669,7 +1673,7 @@ static const char *const ir_text_of[] = { // A and B are the operands
     [IR_SAR] = "(u64)((i64)A >> (B & 63))", [IR_SDIV] = "(u64)((i64)A / (i64)B)", [IR_SREM] = "(u64)((i64)A % (i64)B)", [IR_UDIV] = "(A / B)", [IR_UREM] = "(A % B)",
     [IR_EQ] = "(u64)(A == B)", [IR_LT] = "(u64)((i64)A < (i64)B)", [IR_ULT] = "(u64)(A < B)", [IR_OVA] = "over(add, A, B)", [IR_OVS] = "over(sub, A, B)", [IR_OVM] = "over(mul, A, B)",
     [IR_D2I] = "(u64)(i64)A", [IR_INT] = "bits(A)", [IR_FEQ] = "(u64)(A == B)", [IR_FLT] = "(u64)(A < B)", [IR_FLE] = "(u64)(A <= B)", [IR_FADD] = "(A + B)", [IR_FSUB] = "(A - B)", [IR_FMUL] = "(A * B)",
-    [IR_FDIV] = "(A / B)", [IR_FNEG] = "(-A)", [IR_FABS] = "__builtin_fabs(A)", [IR_FSGL] = "single(A)", [IR_I2D] = "(double)(i64)A", [IR_U2D] = "(double)A", [IR_DBL] = "real(A)"};
+    [IR_FDIV] = "(A / B)", [IR_FNEG] = "(-A)", [IR_FABS] = "__builtin_fabs(A)", [IR_FROUND] = "(double)(float)A", [IR_FSGL] = "single(A)", [IR_I2D] = "(double)(i64)A", [IR_U2D] = "(double)A", [IR_DBL] = "real(A)"};
 static struct { FILE *o; bool **enter; const u32 *num; } w; // enter: for each function, the instructions where execution comes in. num: its number among those written
 static void ir_say_c(int v, const Mop *from, bool whole) { // from: on a way out only what is listed there is in a variable. whole: how it is computed
     const Nod *x = g.n + v;
@@ -1829,7 +1833,7 @@ static int ir_take(int v, int p) { // a register with the value of v that can be
 static int ir_do(int v) { // computes it
     static const u8 plain[] = {[IR_ADD] = U_ADD, [IR_SUB] = U_SUB, [IR_MUL] = U_MUL, [IR_AND] = U_AND, [IR_OR] = U_OR, [IR_XOR] = U_XOR, [IR_SHL] = U_SHL, [IR_SHR] = U_SHR, [IR_SAR] = U_SAR,
         [IR_SDIV] = U_SDIV, [IR_SREM] = U_SREM, [IR_UDIV] = U_UDIV, [IR_UREM] = U_UREM, [IR_EQ] = U_EQ, [IR_LT] = U_LT, [IR_ULT] = U_ULT,
-        [IR_FEQ] = U_FEQ, [IR_FLT] = U_FLT, [IR_FLE] = U_FLE, [IR_FADD] = U_FADD, [IR_FSUB] = U_FSUB, [IR_FMUL] = U_FMUL, [IR_FDIV] = U_FDIV, [IR_FNEG] = U_FNEG, [IR_FABS] = U_FABS, [IR_FSGL] = U_FSGL,
+        [IR_FEQ] = U_FEQ, [IR_FLT] = U_FLT, [IR_FLE] = U_FLE, [IR_FADD] = U_FADD, [IR_FSUB] = U_FSUB, [IR_FMUL] = U_FMUL, [IR_FDIV] = U_FDIV, [IR_FNEG] = U_FNEG, [IR_FABS] = U_FABS, [IR_FROUND] = U_FROUND, [IR_FSGL] = U_FSGL,
         [IR_I2D] = U_I2D, [IR_U2D] = U_U2D, [IR_DBL] = U_DBL, [IR_D2I] = U_D2I, [IR_INT] = U_INT};
     static const u8 imm[] = {[IR_ADD] = U_ADDK, [IR_MUL] = U_MULK, [IR_AND] = U_ANDK, [IR_OR] = U_ORK, [IR_XOR] = U_XORK, [IR_SHL] = U_SHLK, [IR_SHR] = U_SHRK, [IR_SAR] = U_SARK};
     int op = N(v).op, a = N(v).a, b = N(v).b, d, x, y = -1;
@@ -1846,7 +1850,7 @@ static int ir_do(int v) { // computes it
     int real = N(a).real ? INTS : 0;
     if (op == IR_I2D || op == IR_U2D || op == IR_DBL) { d = ir_grab(true); ir_out(plain[op], d - INTS, x, 0); }
     else if (op == IR_D2I || op == IR_INT) { d = ir_grab(false); ir_out(plain[op], x - INTS, d, 0); }
-    else if (op == IR_FNEG || op == IR_FABS || op == IR_FSGL) { d = ir_over(a, x) ? x : ir_grab(true); ir_out(plain[op], d - INTS, x - INTS, 0); }
+    else if (op == IR_FNEG || op == IR_FABS || op == IR_FROUND || op == IR_FSGL) { d = ir_over(a, x) ? x : ir_grab(true); ir_out(plain[op], d - INTS, x - INTS, 0); }
     else if (low) { d = ir_over(a, x) ? x : ir_grab(false); ir_out(U_LOW, d, x, 0); }
     else if (k && op == IR_ADD && (ir_fixed(a) || !ir_over(a, x))) { d = ir_grab(false); ir_out(U_LEA, d, x, N(b).k); }
     else {

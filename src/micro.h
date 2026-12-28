@@ -12,7 +12,7 @@
     II(L1, A = *(u8 *)(C + K)) II(L2, A = *(u16 *)(C + K)) II(L4, A = *(u32 *)(C + K)) II(L8, A = *(i64 *)(C + K)) \
     II(S1, *(u8 *)(C + K) = (u8)A) II(S2, *(u16 *)(C + K) = (u16)A) II(S4, *(u32 *)(C + K) = (u32)A) II(S8, *(i64 *)(C + K) = A) \
     II(DYN, Ins *pc = (Ins *)A; ONWARD(pc->fn, C, pc)) \
-    FF(FMOV, A = C) FF(FADD, A += C) FF(FSUB, A -= C) FF(FMUL, A *= C) FF(FDIV, A /= C) FF(FNEG, A = -C) FF(FABS, A = __builtin_fabs(C)) FF(FSGL, A = single(C)) \
+    FF(FMOV, A = C) FF(FADD, A += C) FF(FSUB, A -= C) FF(FMUL, A *= C) FF(FDIV, A /= C) FF(FNEG, A = -C) FF(FABS, A = __builtin_fabs(C)) FF(FROUND, A = (float)C) FF(FSGL, A = single(C)) \
     FF(FEQ, A = A == C) FF(FLT, A = A < C) FF(FLE, A = A <= C) FF(IFFEQ, UNLESS(A == C)) FF(IFFLT, UNLESS(A < C)) FF(IFFLE, UNLESS(A <= C)) \
     FI(I2D, CONVERT) FI(U2D, A = (double)(u64)C) FI(DBL, __builtin_memcpy(&A, &C, 8)) \
     FI(LD, A = *(double *)(C + K)) FI(LF, A = *(float *)(C + K)) FI(SD, *(double *)(C + K) = A) FI(SF, *(float *)(C + K) = (float)A) \
