@@ -313,6 +313,11 @@ in `uv_loop_t` stopped working, since that is not documented. Where the system l
 
 A loop gets into another with three things: a descriptor to watch, a deadline, and a function that goes on without waiting (for libuv `uv_backend_fd`, `uv_backend_timeout`, `uv_run` with
 `UV_RUN_NOWAIT`). Each loop goes in by itself, nothing has to be put inside something else.
+**Only one loop ever sleeps, the one of the GUI.** libuv is called like any function, never waits, and returns: going from one loop to the other is a call and a return.
+
+On Windows `uv_backend_fd` is -1, also in libuv 1.53. There we are the loop, so nothing has to be given to the system: we wait on `loop.iocp` ourselves. It is a field of the public header, and we
+compile libuv. [Slint](https://slint.dev/blog/slint-and-the-nodejs-event-loop) waits on the same queue, but reads it at a fixed offset, because it is a guest of the libuv that is inside Node.
+No patch of libuv is needed (`UV_LOOP_INTERRUPT_ON_IO_CHANGE`): ph takes the original. The tests on macOS and iOS were made with the original, the others with that copy.
 
 | Where | Who loops | How ours gets in | What to know |
 |---|---|---|---|
