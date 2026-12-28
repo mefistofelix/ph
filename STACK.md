@@ -142,7 +142,7 @@ Zig as a language stays an option for new parts, since the compiler is already h
   the JIT the stencils are instrumented as well (`-Xclang -fsanitize=address -mllvm
   -asan-instrumentation-with-call-threshold=0`), so the generated machine code checks its own accesses. Zig has no ASan
   runtime: it compiles the objects, gcc links them with its own.
-- Linux x86-64, Ubuntu under WSL, compiled from Windows: the tests and 275 random programs pass, interpreter and JIT. Executables and musl were
+- Linux x86-64, Ubuntu under WSL, compiled from Windows: the tests and about 300 random programs pass, interpreter and JIT. Executables and musl were
   tried only before the new optimizer; with musl the allocator makes `append` twice as slow.
 - The optimizer: over 7,000 random programs of 14 kinds, JIT against interpreter, and about 200 as executables, with and without `--run`.
 - C headers: 180 garbled copies of a test header and of `sqlite3.h`, without crashes or hangs. SQLite, through its own

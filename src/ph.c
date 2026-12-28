@@ -1467,7 +1467,7 @@ static void next(Parser *p) {
         else if (s < end && (*s == ' ' || *s == '\t' || *s == '\r')) continue;
         else if (s < end && (*s == '#' || (*s == '/' && s + 1 < end && s[1] == '/'))) {
             while (s + 1 < end && s[1] != '\n' && !(s[1] == '?' && s + 2 < end && s[2] == '>')) s++;
-        } else if (s + 1 < end && s[0] == '/' && s[1] == '*') {
+        } else if (end - s > 1 && s[0] == '/' && s[1] == '*') {
             for (s += 2; s + 1 < end && !(s[0] == '*' && s[1] == '/'); s++) if (*s == '\n') { p->line++; p->nl = true; }
             s++;
         } else break;
