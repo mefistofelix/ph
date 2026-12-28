@@ -19,7 +19,7 @@ typedef struct { Inst *i; u16 n, text, order, preds; } Block; // text: a switch 
 typedef struct { Block *b; u32 nb, nv; } Code;
 typedef struct Ways { u64 way[3]; u32 set, many; u64 val[14]; } Ways; // of an instruction: the ways taken, the values of the loads worth guessing
 static const char *ir_fns[O_COUNT];
-static u8 ir_cls[4096];
+static u8 ir_cls[4096], ir_rare[4096]; // by number of metadata: the class of a load, the unlikely sides of a branch
 
 static bool ir_is(const char *p, const char *w) { return !strncmp(p, w, strlen(w)); }
 static void ir_init(void) {
@@ -37,6 +37,11 @@ static void ir_init(void) {
         u32 id = (u32)strtol(p + 1, &q, 10);
         if (id >= 4096 || !ir_is(q, " = !{!")) continue;
         q += 6;
+        if (ir_is(q, "\"branch_weights\"")) { // LIKELY and UNLIKELY
+            q = strstr(q, "i32 ") + 4;
+            i64 yes = strtoll(q, &q, 10), no = ir_is(q, ", i32 ") ? strtoll(q + 6, &q, 10) : yes;
+            if (*q == '}') ir_rare[id] = (u8)(yes * 32 < no ? 1 : no * 32 < yes ? 2 : 0);
+        }
         if (*q == '"') names[id] = q + 1;
         else if (*q >= '0' && *q <= '9') {
             int s = (int)strtol(q, &q, 10), t = ir_is(q, ", !") ? (int)strtol(q + 3, &q, 10) : 0;
@@ -167,6 +172,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
             if (ir_eat(&q, "i1 ")) { i->op = I_BR; i->mark = (short)ways; ways += 2; VAL(1); }
             else i->op = I_JMP;
             while ((q = strstr(q, "label %")) && q < strchr(line, '\n')) { q += 7; GOES(atoi(q)); }
+            if (i->op == I_BR && (q = strstr(line, "!prof !")) && q < strchr(line, '\n')) i->cls = ir_rare[atoi(q + 7)];
         } else if (ir_eat(&q, "switch ")) { // a chain of tests
             u32 bits = ir_type(&q), first = (u32)b->text;
             Arg v = ir_arg(&q, bits);
@@ -366,15 +372,88 @@ static u64 ir_pure(const Inst *i, const u64 *x, Mk mk) {
     return i->flag & NEGATE ? mk(IR_XOR, v, KK(1)) : v;
 }
 static i64 ir_hole(const Ins *in, u8 hole) { return hole == 'A' ? in->a * 16 : hole == 'B' ? in->b * 16 : hole == 'C' ? in->c * 16 : hole == 'J' ? (int16_t)in->a * 16 : 0; }
+static void ir_guess(Vm *vm, Fn *f, Ways *ways);
+static Vm *ir_guessing; // nothing was seen: see ir_guess
 static Past **ir_past; // of the version that is being made
 static Ways *ir_seen(Fn *f, const Ins *pc) {
     Past *s = *ir_past;
     while (s && s->f != f) s = s->next;
-    if (!s) { s = malloc(sizeof *s); *s = (Past){*ir_past, f, calloc(f->ncode, sizeof(Ways))}; *ir_past = s; }
+    if (!s) { s = malloc(sizeof *s); *s = (Past){*ir_past, f, calloc(f->ncode, sizeof(Ways))}; *ir_past = s; if (ir_guessing) ir_guess(ir_guessing, f, s->w); }
     return s->w + (pc - f->code);
 }
 static u32 ir_news; // how many things were seen for the first time
 static void ir_went(Ways *w, int way) { u64 bit = 1ull << way % 64; ir_news += !(w->way[way / 64] & bit); w->way[way / 64] |= bit; }
+// Without having seen it run, what an instruction may do: what the C says is likely, and what does not have to call; and a variable that is always given
+// the same type has it.
+static Past *ir_guesses;
+static u32 ir_type_of(Vm *vm, const Fn *f, const Ins *in, const u8 *t) { // of what it puts in register a. T_UNDEF: who knows; 255: that depends on what is not known yet
+    u32 op = base_op[in->op];
+    bool k = op != in->op;
+    u32 b = in->b < f->nregs ? t[in->b] : T_UNDEF, c = k ? f->k[in->c].t : in->c < f->nregs ? t[in->c] : T_UNDEF;
+    if (op == O_MOV) return c;
+    if (op == O_TAKE) return b;
+    if (op == O_AS) return k ? base_of(vm, vm->types[f->k[in->c].i]) : T_UNDEF;
+    if (op == O_BOOL || op == O_NOT || (op >= O_EQ && op <= O_GE)) return T_BOOL;
+    if (op >= O_AND && op <= O_SHR) return T_INT;
+    if (op >= O_ADD && op <= O_POW) return b == 255 || c == 255 ? 255 : (b != T_INT && b != T_FLT) || (c != T_INT && c != T_FLT) ? T_UNDEF : op != O_DIV && b == T_INT && c == T_INT ? T_INT : T_FLT;
+    return T_UNDEF;
+}
+static int ir_operand(const Code *c, int id, i64 *off) { // the hole of the register an address is in
+    for (u32 b = 0; b < c->nb; b++) for (u32 j = 0; j < c->b[b].n; j++) {
+        const Inst *i = c->b[b].i + j;
+        if (i->out != id || i->op != I_GEP || i->bits || i->a[1].id >= 0) continue;
+        *off += i->a[1].k;
+        return i->a[0].id == 1 ? i->a[1].hole : i->a[1].hole ? 0 : ir_operand(c, i->a[0].id, off);
+    }
+    return 0;
+}
+static void ir_guess(Vm *vm, Fn *f, Ways *ways) {
+    u8 t[f->nregs + 1];
+    memset(t, 255, sizeof t);
+    memset(t, T_UNDEF, f->nparams);
+    for (u32 i = 0; i < f->ncode && base_op[f->code[i].op] == O_AS; i++) t[f->code[i].b] = (u8)ir_type_of(vm, f, f->code + i, t); // declared
+    bool layouts = false; // they are where they are declared
+    for (u32 i = 0; i < f->ncode; i++) layouts |= f->code[i].op == O_AS_K && vm->types[f->k[f->code[i].c].i]->ct;
+    for (bool more = true; more; ) {
+        more = false;
+        for (u32 i = 0; i < f->ncode; i++) for (u32 r = 0; r < f->nregs; r++) if (ir_writes(f->code + i, r, f)) {
+            u32 now = ir_type_of(vm, f, f->code + i, t), both = now == 255 || now == t[r] ? t[r] : t[r] == 255 ? now : T_UNDEF;
+            if (both != t[r]) { t[r] = (u8)both; more = true; }
+        }
+    }
+    for (u32 n = 0; n < f->ncode; n++) {
+        const Ins *in = f->code + n;
+        Code *c = ir_code(in->op);
+        if (!c) continue;
+        bool calls[c->nb];
+        memset(calls, 0, sizeof calls);
+        for (bool more = true; more; ) {
+            more = false;
+            for (u32 b = c->nb; b--; ) if (!calls[b]) {
+                const Block *x = c->b + b;
+                const Inst *last = x->i + x->n - 1;
+                bool y = last->op == I_BR ? calls[last->a[1].k] && calls[last->a[2].k] : last->op == I_JMP && calls[last->a[0].k];
+                for (u32 j = 0; j < x->n; j++) y |= x->i[j].op == I_CALL && strcmp(x->i[j].fn, "ph_free");
+                more |= calls[b] = y;
+            }
+        }
+        for (u32 b = 0; b < c->nb; b++) for (u32 j = 0; j < c->b[b].n; j++) {
+            const Inst *i = c->b[b].i + j;
+            if (i->mark < 0) continue;
+            i64 off = 0;
+            if (i->op == I_SELECT) { ir_went(ways + n, i->mark); ir_went(ways + n, i->mark + 1); }
+            else if (i->op == I_BR) for (int side = 0; side < 2; side++) {
+                if (!side && !layouts && j && i[-1].op == IR_EQ && i[-1].out == i->a[0].id && i[-1].a[1].id < 0 && !(i[-1].flag & NEGATE) && (i[-1].a[1].k == T_MEM || i[-1].a[1].k == T_UNDEF)) continue;
+                if (!(i->cls >> side & 1) && (!calls[i->a[1 + side].k] || calls[i->a[2 - side].k])) ir_went(ways + n, i->mark + side);
+            }
+            else if (i->op == I_LOAD && i->cls == C_TAG) {
+                int hole = ir_operand(c, i->a[0].id, &off);
+                u32 r = hole == 'A' ? in->a : hole == 'B' ? in->b : in->c;
+                if (hole && off == 8 && r < f->nlocals && t[r] < T_MEM && t[r] != T_UNDEF && t[r] != T_NULL) { ways[n].set |= 1u << i->mark; ways[n].val[i->mark] = t[r]; }
+            }
+        }
+    }
+}
 static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and remembers what it saw. False: the program ends, or it cannot
     if ((*pc)->op == O_HALT) { *pc = NULL; return false; } // there is no function around it
     Code *c = ir_code((*pc)->op);
@@ -1023,6 +1102,12 @@ typedef struct { Fn *f; Ins *pc; } Return;
 static Return ir_back[64]; // where calls return that are left out, or left halfway
 static u32 ir_nback;
 static void ir_returns(Fn *f, u32 ins) { if (ir_nback < 64) ir_back[ir_nback++] = (Return){f, f->code + ins}; }
+static bool ir_own_region(const Win *w, u32 ins) { // does another loop begin there?
+    Loop *l = ins != g.l->start || w->up ? loop_find(w->fn, w->fn->code + ins) : NULL;
+    if (!l || l->once) return false;
+    for (const At *a = g.at; a; a = a->w->call) if (a->w == w) return a->ins < l->start || a->ins > l->end;
+    return true;
+}
 static void ir_tail(int r, int pc) { // the operation ends: the registers and the instruction that come after
     At *a = g.at, *from = a;
     Win *w = a->w, *to = NULL;
@@ -1036,12 +1121,13 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
         Fn *f = i >= 0 && ir_isk(g.now.m[i].val) ? (Fn *)(uintptr_t)N(g.now.m[i].val).k : NULL;
         u32 again = 0;
         for (Win *p = w; p; p = p->up) again += p->fn == f;
-        if (f && in == f->code && (a->callee || (w->depth < 6 && (!again || (g.peel && again < 3 && g.nat < 150))))) {
+        if (f && in == f->code && (a->callee || (w->depth < 6 && (!ir_guessing || (!again && g.nat < 60)) && (!again || (g.peel && again < 3 && g.nat < 150))))) {
             from = NULL;
             to = a->callee;
             if (!to || to->fn != f || to->base != off) { to = a->callee = ir_room(sizeof *to); *to = (Win){f, w, a, off, w->depth + 1}; }
         }
     }
+    if (to && ir_guessing && g.nat >= 60 && ir_own_region(to, (u32)(in - to->fn->code))) to = NULL; // without having seen it run all its ways are open: enough
     if (to && ir_inside(to, (u32)(in - to->fn->code))) {
         At *t = ir_go(from, to, (u32)(in - to->fn->code));
         if (g.ok) ir_send(0, t, 0);

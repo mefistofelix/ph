@@ -240,7 +240,7 @@ OP(NOT) { return set_bool(vm, a, !truth(b)); }
 INL bool mixed(Value *b, Value *c) { return (b->t == T_INT && c->t == T_FLT) || (b->t == T_FLT && c->t == T_INT); }
 INL double number(Value *v) { return v->t != T_FLT ? (double)v->i : v->d; }
 #define ARITH(name, checked, sign, id) OP(name) { \
-    if (LIKELY(b->t == T_INT && c->t == T_INT)) { \
+    if (b->t == T_INT && c->t == T_INT) { \
         i64 v; \
         if (LIKELY(!checked(b->i, c->i, &v))) return set_int(vm, a, v); \
     } else if (b->t == T_FLT && c->t == T_FLT) return set_flt(vm, a, b->d sign c->d); \
@@ -307,7 +307,7 @@ INL bool temporary(Value *r, Value *v) {
 }
 #define COMPARE(name, sign, mix, equality) \
     INL bool test_##name(Vm *vm, Value *r, Value *b, Value *c, bool jump) { \
-        if (LIKELY(b->t == T_INT && c->t == T_INT)) return b->i sign c->i; \
+        if (b->t == T_INT && c->t == T_INT) return b->i sign c->i; \
         if (b->t == T_FLT && c->t == T_FLT) return b->d sign c->d; \
         if (mix && mixed(b, c)) return number(b) sign number(c); \
         if (equality && b->t == T_STR && c->t == T_STR) { \

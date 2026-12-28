@@ -3895,25 +3895,37 @@ static bool is_entry(Fn *f, u32 i) { // where execution comes in, besides the re
     for (u32 j = 0; j < f->ntries; j++) if (f->tries[j].target == i) return true;
     return false;
 }
+static bool aot_made(const Loop *l) { for (u32 i = 0; l && i < l->nver; i++) if (l->ver[i].made) return true; return false; }
+static bool aot_guess(Fn *f, const Ins *pc) { // a region the run did not find worth a version, or there was no run
+    Loop *l = loop_find(f, f->code + (pc - f->code));
+    if (!l || l->nver || (l->once && !strcmp(f->name, "{main}"))) return false; // what is there runs once
+    l->ver[l->nver++] = (Version){.made = f->code->fn, .kinds = calloc(f->nregs, sizeof(u64))};
+    return true;
+}
 static bool aot_region(Vm *vm, Fn *f, Loop *l, u32 n, u32 at) { // its versions, in functions fn<n>_<at>_<version>
     bool any = false;
     for (Version *v = l->ver; v < l->ver + l->nver; v++) {
         bool done = false;
-        ir_past = &v->past;
-        for (int peel = 1; peel >= 0 && v->past && !done; peel--) {
+        ir_guessing = v->past ? NULL : vm;
+        ir_past = v->past ? &v->past : &ir_guesses;
+        for (int peel = 1; peel >= 0 && v->made && !done; peel--) {
             char name[64];
             snprintf(name, sizeof name, "fn%u_%u_%u", n, at, (u32)(v - l->ver));
             long start = ftell(w.o);
             fputs("#if 1\n", w.o);
             done = ir_analyze(vm, f, l, peel) && ir_write_c(v, name);
 #ifdef PH_IRDEBUG
+            if (getenv("PH_IRHIST")) { u32 h[O_COUNT] = {0}, n[O_COUNT] = {0}; for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live) h[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op]++; for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live && !g.s[i]->bi && g.s[i]->at == g.s[i]->at->first) n[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op]++; for (u32 i = 0; i < O_COUNT; i++) if (h[i]) fprintf(stderr, "hist %s %u %u\n", op_names[i], h[i], n[i]); }
+            if (getenv("PH_IRHISB")) for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live && !strcmp(op_names[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op], getenv("PH_IRHISB"))) fprintf(stderr, "b %u at %u np %u ins %u\n", g.s[i]->b ? g.s[i]->b->text : 9999, g.s[i]->at->id, g.s[i]->at->np, g.s[i]->at->ins);
+            if (getenv("PH_IRWHY")) fprintf(stderr, "%s %s:%u-%u peel %d %s: %u instructions, %u blocks, %u steps, %u nodes, %ld kbytes\n", name, f->name, l->start, l->end, peel, done ? "made" : g.why, g.nat, g.ns, g.steps, g.nn, (ftell(w.o) - start) / 1024);
             static int made; if (done && getenv("PH_IRMAX")) { if (made++ >= atoi(getenv("PH_IRMAX"))) done = false; else if (made == atoi(getenv("PH_IRMAX"))) fprintf(stderr, "last: %s %s:%u-%u peel %d\n", name, f->name, l->start, l->end, peel); }
 #endif
             fputs("#endif\n", w.o);
             if (!done) { fseek(w.o, start, SEEK_SET); fputs("#if 0\n", w.o); fseek(w.o, 0, SEEK_END); }
             ir_free();
         }
-        if (!done) v->past = NULL;
+        if (!done) v->made = NULL;
+        for (u32 i = 0; done && i < ir_nback; i++) aot_guess(ir_back[i].f, ir_back[i].pc); // calls it leaves out: when they return
         any |= done;
     }
     return any;
@@ -3937,14 +3949,23 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
     for (u32 fi = 0; fi < nfns; fi++) {
         Fn *f = vm->fns[fi];
         num[fi] = n;
+        if (!f->loops && !f->native) loops_find(f);
+        for (Loop *l = f->loops; l < f->loops + f->nloops; l++) if (!l->once || !l->start) aot_guess(f, f->code + l->start);
         enter[fi] = calloc(f->ncode + 1, 1);
         if (!f->native) fprintf(o, "static CC int fn%u(Vm *, Value *, Ins *); // %s\n", n++, f->name);
     }
     long size = ftell(o);
     fprintf(o, "static u64 at[%10u]; // where things are in this process\n", 1);
-    for (u32 fi = 0; fi < nfns; fi++) for (u32 i = 0; i < vm->fns[fi]->nloops; i++) {
-        Loop *l = vm->fns[fi]->loops + i;
-        if (l->nver && aot_region(vm, vm->fns[fi], l, num[fi], i)) enter[fi][l->start] = true; else l->nver = 0;
+    bool **done = calloc(nfns, sizeof *done);
+    for (bool more = true; more; ) { // one may ask for others
+        more = false;
+        for (u32 fi = 0; fi < nfns; fi++) for (u32 i = 0; i < vm->fns[fi]->nloops; i++) {
+            Loop *l = vm->fns[fi]->loops + i;
+            if (!done[fi]) done[fi] = calloc(vm->fns[fi]->nloops, 1);
+            if (!l->nver || done[fi][i]) continue;
+            more = done[fi][i] = true;
+            enter[fi][l->start] |= aot_region(vm, vm->fns[fi], l, num[fi], i);
+        }
     }
     for (u32 fi = 0; fi < nfns; fi++) {
         Fn *f = vm->fns[fi];
@@ -3965,16 +3986,16 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
             else fprintf(o, "%s + %u", k ? "k" : "r", in->c);
             u32 to = jumps(in->op) ? i + (int16_t)in->a : i + 1;
             Loop *l = to <= i ? loop_find(f, f->code + to) : NULL;
-            fprintf(o, "), L%u, %c%u)\n", i + 1, l && l->nver ? 'B' : 'L', to);
+            fprintf(o, "), L%u, %c%u)\n", i + 1, aot_made(l) ? 'B' : 'L', to);
         }
-        for (Loop *l = f->loops; l < f->loops + f->nloops; l++) if (l->nver && !l->once) fprintf(o, "B%u:; pc = p + %u; TAIL pc->fn(vm, r, pc);\n", l->start, l->start);
+        for (Loop *l = f->loops; l < f->loops + f->nloops; l++) if (!l->once && aot_made(l)) fprintf(o, "B%u:; pc = p + %u; TAIL pc->fn(vm, r, pc);\n", l->start, l->start);
         fprintf(o, "L%u: __builtin_unreachable();\n}\n", f->ncode);
     }
     fprintf(o, "\nvoid ph_begin(Vm *vm) {\n");
     for (u32 fi = 0; fi < nfns; fi++) for (u32 i = 0; i < vm->fns[fi]->nloops; i++) {
         Fn *f = vm->fns[fi];
         Loop *l = f->loops + i;
-        for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->past) {
+        for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made) {
             for (u32 j = 0; j < f->nregs; j++) if (v->kinds[j] >> 8) ir_guessed(v->kinds[j] >> 8); // to give it a name
         }
     }
@@ -3982,7 +4003,7 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
     for (u32 fi = 0; fi < nfns; fi++) {
         Fn *f = vm->fns[fi];
         if (!f->native) fprintf(o, "    for (u32 i = 0; i < vm->fns[%u]->ncode; i++) vm->fns[%u]->code[i].fn = fn%u;\n", fi, fi, num[fi]);
-        for (Loop *l = f->loops; l < f->loops + f->nloops; l++) for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->past) {
+        for (Loop *l = f->loops; l < f->loops + f->nloops; l++) for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made) {
             fprintf(o, "    ph_made(vm, %u, %u, fn%u_%u_%u, (const u64[]){", fi, l->start, num[fi], (u32)(l - f->loops), (u32)(v - l->ver));
             for (u32 j = 0; j < f->nregs; j++) {
                 u64 k = v->kinds[j];
