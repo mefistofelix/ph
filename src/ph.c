@@ -85,7 +85,7 @@ INL void put(char *d, const char *s, size_t n) { // memcpy without the call for 
     else if (n) { char a = s[0], b = s[n / 2], c = s[n - 1]; d[0] = a; d[n / 2] = b; d[n - 1] = c; }
 }
 
-#define STR_SIZE(cap) (sizeof(Str) + (cap) + 1) // cap is chosen so that this is a multiple of 16
+#define STR_SIZE(cap) (offsetof(Str, s) + (cap) + 1) // cap is chosen so that this is a multiple of 16
 #define ARR_SIZE ((sizeof(Arr) + 15) & ~(size_t)15)
 #define ARR_UNIT(a) ((a)->h ? sizeof(Entry) + 2 * sizeof(u32) : sizeof(Value)) // one block: the elements, then the index
 
@@ -116,7 +116,7 @@ static Str *str_new(Vm *vm, const char *s, size_t len) {
     if (len >= UINT32_MAX / 2) { fputs("ph: string too long\n", stderr); exit(70); }
     u32 cap = (u32)len | 15;
     Str *p = take(vm, STR_SIZE(cap));
-    *p = (Str){.rc = 1, .len = (u32)len, .cap = cap};
+    p->rc = 1; p->len = (u32)len; p->cap = cap; p->hash = 0;
     if (s) put(p->s, s, len);
     p->s[len] = 0;
     return p;
@@ -448,7 +448,7 @@ static bool same_layout(Ctype *a, Ctype *b) {
     return a->kind == C_STRUCT ? a->f == b->f : a->kind != C_ARRAY || same_layout(a->of, b->of);
 }
 
-#define MEM_SIZE(t) ((sizeof(Mem) + (t)->size + 15) & ~(size_t)15)
+#define MEM_SIZE(t) ((offsetof(Mem, data) + (t)->size + 15) & ~(size_t)15)
 static Mem *mem_new(Vm *vm, Type *type) {
     size_t size = MEM_SIZE(type->ct);
     Mem *m = memset(take(vm, size), 0, size);

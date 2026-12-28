@@ -197,7 +197,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
             i->op = I_PHI; i->bits = (u8)(t & ~1u ? t & ~1u : 1); i->flag = t & 1 && t > 1 ? REAL : 0;
             do { q = strchr(q, '[') + 1; VAL(i->bits); q = strchr(q, '%') + 1; GOES(atoi(q)); q = strchr(q, ']') + 1; } while (*q == ',' && ir_word(q + 1)[0] == '[');
         } else if (ir_eat(&q, "select ")) {
-            i->op = I_SELECT; VAL(1); q++;
+            i->op = I_SELECT; i->mark = (short)ways; ways += 2; VAL(1); q++;
             const char *t = q; u32 bits = ir_type(&t);
             i->bits = (u8)(bits & ~1u ? bits & ~1u : 1); i->flag = bits & 1 && bits > 1 ? REAL : 0;
             VAL(i->bits); q++; VAL(i->bits);
@@ -372,6 +372,7 @@ static Ways *ir_seen(Fn *f, const Ins *pc) {
     return s->w + (pc - f->code);
 }
 static u32 ir_news; // how many things were seen for the first time
+static void ir_went(Ways *w, int way) { u64 bit = 1ull << way % 64; ir_news += !(w->way[way / 64] & bit); w->way[way / 64] |= bit; }
 static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and remembers what it saw. False: the program ends, or it cannot
     if ((*pc)->op == O_HALT) { *pc = NULL; return false; } // there is no function around it
     Code *c = ir_code((*pc)->op);
@@ -409,13 +410,16 @@ static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and re
                 if (i->out >= 0) v[i->out] = i->bits == 64 ? z : z & ((1ull << i->bits) - 1);
             } else if (i->op == I_BR || i->op == I_JMP) {
                 u32 side = i->op == I_BR && !GET_(i->a[0]);
-                if (i->op == I_BR) { u64 *w = seen->way + (i->mark + side) / 64, bit = 1ull << (i->mark + side) % 64; ir_news += !(*w & bit); *w |= bit; }
+                if (i->op == I_BR) ir_went(seen, i->mark + side);
                 from = b;
                 b = (u32)i->a[i->op == I_BR ? 1 + side : 0].k;
                 break;
             } else if (i->op == I_TAIL) { *r = (Value *)x[0]; *pc = (Ins *)x[1]; return true; }
             else if (i->op == I_RET) { *pc = NULL; return false; }
-            else v[i->out] = ir_pure(i, x, ir_fold);
+            else {
+                if (i->op == I_SELECT) ir_went(seen, i->mark + !x[0]);
+                v[i->out] = ir_pure(i, x, ir_fold);
+            }
         }
     }
 }
@@ -1060,15 +1064,20 @@ static void ir_block(Spot *s) {
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
         else if (i->op == I_RET) { ir_flush(false); ir_eff((Eff){.op = E_END}); break; } // of the program
         else if (i->op == I_JMP) { ir_way(0, (u32)i->a[0].k); break; }
-        else if (i->op == I_SELECT && ir_isk(x[0])) a->e[i->out] = ir_as(x[N(x[0]).k ? 1 : 2], i->flag & REAL);
-        else if (i->op == I_BR) {
+        else if (i->op == I_BR || i->op == I_SELECT) {
             int c = x[0], flip = 0;
             while (N(c).op == IR_XOR && ir_isk(N(c).b) && N(N(c).b).k == 1) { c = ir_look(N(c).a); flip ^= 1; }
-            u32 yes = (u32)i->a[1].k, no = (u32)i->a[2].k;
-            if (ir_isk(c)) { ir_way(0, (N(c).k != 0) ^ flip ? yes : no); break; }
-            Ways *w = ir_seen(a->w->fn, a->w->fn->code + a->ins);
-            bool t = w->way[i->mark / 64] >> i->mark % 64 & 1, f = w->way[(i->mark + 1) / 64] >> (i->mark + 1) % 64 & 1;
+            u64 *w = ir_seen(a->w->fn, a->w->fn->code + a->ins)->way;
+            bool t = w[i->mark / 64] >> i->mark % 64 & 1, f = w[(i->mark + 1) / 64] >> (i->mark + 1) % 64 & 1;
             if (g.now.spent) t = f = true;
+            if (ir_isk(c)) f = !(t = (N(c).k != 0) ^ flip);
+            if (i->op == I_SELECT) { // a choice that always went the same way is one no more
+                if (t != f && !ir_isk(c)) { ir_eff((Eff){.op = E_GUARD, .a = c, .want = (u8)(t ^ flip), .at = a->first}); ir_test(c, t ^ flip); }
+                a->e[i->out] = t != f ? ir_as(x[t ? 1 : 2], i->flag & REAL) : (int)ir_pure(i, (u64[]){(u64)x[0], (u64)x[1], (u64)x[2]}, ir_make);
+                continue;
+            }
+            u32 yes = (u32)i->a[1].k, no = (u32)i->a[2].k;
+            if (ir_isk(c)) { ir_way(0, t ? yes : no); break; }
             if (t && !f) f = ir_outside(a, no); else if (f && !t) t = ir_outside(a, yes);
             if (!t && !f) { ir_eff((Eff){.op = E_EXIT, .at = a->first}); break; }
             if (t != f) {

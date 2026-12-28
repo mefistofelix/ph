@@ -30,7 +30,7 @@ typedef uint8_t u8;
 enum { T_NULL, T_BOOL, T_INT, T_FLT, T_UNDEF, T_STR, T_ARR, T_FN, T_MEM };
 
 typedef struct Vm Vm;
-typedef struct Str { u32 rc, len, cap, hash; char s[]; } Str;
+typedef struct Str { u32 rc, len, cap, hash; char s[16]; } Str; // or more. With [] clang does not tell one field from another: see ir_cls
 typedef struct Arr Arr;
 typedef struct Clo Clo;
 typedef struct Mem Mem;
@@ -43,7 +43,7 @@ typedef struct Entry { Value v; i64 i; Str *k; } Entry; // k null: integer key i
 struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; }; // type: null for most
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
-struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[]; }; // shape: same number, same layout
+struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[1]; }; // shape: same number, same layout
 typedef struct { Str *name; struct Ctype *t; u32 off; } Field;
 typedef struct Ctype {
     const char *name; u8 kind; u32 size, align;
@@ -207,6 +207,7 @@ INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
 INL void release(Vm *vm, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(vm, (Value){.rc = rc, .t = t}); }
 INL void drop(Vm *vm, Value v) { release(vm, v.rc, v.t); }
+INL void leave(Vm *vm, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(vm, rc, t); } } // a register that is not used any more
 INL int set(Vm *vm, Value *a, Value v) {
     u32 *rc = a->rc, t = a->t;
     a->i = v.i; a->t = v.t;
@@ -327,8 +328,8 @@ INL bool temporary(Value *r, Value *v) {
         if (mix && mixed(b, c)) return number(b) sign number(c); \
         if (equality && b->t == T_STR && c->t == T_STR) { \
             bool d = differ(b->s, c->s); \
-            if (jump && temporary(r, b)) ph_clear(vm, b, 1); \
-            if (jump && temporary(r, c)) ph_clear(vm, c, 1); \
+            if (jump && temporary(r, b)) leave(vm, b); \
+            if (jump && temporary(r, c)) leave(vm, c); \
             return d sign 0; \
         } \
         return jump ? ph_branch(vm, b, c, O_##name) : ph_test(b, c, O_##name); } \
@@ -513,7 +514,6 @@ OP(CALL) { // everything unusual is in ph_call, so that the common case saves no
     if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn);
     return ph_call(vm, pc, a, c);
 }
-INL void leave(Vm *vm, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(vm, rc, t); } } // a register that is not used any more
 // The callee takes the place of the function that calls it, arguments become its first registers. What cannot do that is called
 // as usual: a RET follows.
 INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
