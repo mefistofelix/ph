@@ -1019,8 +1019,9 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     if (i->out >= 0) g.at->e[i->out] = out;
 }
 typedef struct { Fn *f; Ins *pc; } Return;
-static Return ir_back[64]; // where the calls that are left out return
+static Return ir_back[64]; // where calls return that are left out, or left halfway
 static u32 ir_nback;
+static void ir_returns(Fn *f, u32 ins) { if (ir_nback < 64) ir_back[ir_nback++] = (Return){f, f->code + ins}; }
 static void ir_tail(int r, int pc) { // the operation ends: the registers and the instruction that come after
     At *a = g.at, *from = a;
     Win *w = a->w, *to = NULL;
@@ -1045,7 +1046,8 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
         if (g.ok) ir_send(0, t, 0);
         return;
     }
-    if (!to && off > w->base && ir_nback < 64) ir_back[ir_nback++] = (Return){w->fn, w->fn->code + a->ins + 1};
+    if (!to && off > w->base) ir_returns(w->fn, a->ins + 1);
+    for (Win *p = w; p->up; p = p->up) ir_returns(p->up->fn, p->call->ins + 1);
     ir_flush(false);
     ir_eff((Eff){.op = to && !to->up ? E_LEAVE : E_DYN, .a = r, .b = pc, .pc = in, .at = a});
 }
