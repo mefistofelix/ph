@@ -59,7 +59,7 @@ static void ir_init(void) {
         else if (ir_is(n, "Str\"") && off) ir_cls[i] = C_STR;
         else if (ir_is(n, "Ins\"") && !off) ir_cls[i] = C_INS;
         else if ((arr || mem || ((ir_is(n, "Str\"") || ir_is(n, "Clo\"")))) && !off) ir_cls[i] = C_RC;
-        else if ((arr && off == offsetof(Arr, type)) || (mem && off < 16) || (ir_is(n, "Clo\"") && off == 8)) ir_cls[i] = C_KNOWN;
+        else if ((arr && off == offsetof(Arr, type)) || (mem && off < 16) || ((ir_is(n, "Clo\"") || ir_is(n, "Cfn\"")) && off == 8)) ir_cls[i] = C_KNOWN;
         else if (arr && off == offsetof(Arr, v)) ir_cls[i] = C_ARRV;
         else {
             u32 j = 0;
@@ -266,6 +266,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
                 u32 from = ir_type(&q);
                 VAL(from == 65 ? 64 : from);
                 u32 to = ir_eat(&q, "to ") ? ir_type(&q) : from;
+                if ((from == 33 && to == 32) || (from == 32 && to == 33 && i->op == I_COPY)) { what = "a float as an integer"; break; } // here a float is a double
                 i->bits = (u8)(i->op == IR_AND ? to : from);
                 if (from != to && (from == 65 || to == 65) && i->op == I_COPY && from + to > 128) i->op = to == 65 ? IR_DBL : IR_INT;
                 if (i->op == IR_AND) { args[na++] = (Arg){.k = to == 1 ? 1 : (1ll << to) - 1, .id = -1}; i->n = 2; i->bits = 64; }
@@ -374,7 +375,7 @@ static u64 ir_pure(const Inst *i, const u64 *x, Mk mk) {
 static i64 ir_hole(const Ins *in, u8 hole) { return hole == 'A' ? in->a * 16 : hole == 'B' ? in->b * 16 : hole == 'C' ? in->c * 16 : hole == 'J' ? (int16_t)in->a * 16 : 0; }
 static void ir_guess(Vm *vm, Fn *f, Ways *ways);
 static Vm *ir_guessing; // nothing was seen: see ir_guess
-static Past **ir_past; // of the version that is being made
+static Past *ir_guesses, **ir_past = &ir_guesses; // of the version that is being made
 static Ways *ir_seen(Fn *f, const Ins *pc) {
     Past *s = *ir_past;
     while (s && s->f != f) s = s->next;
@@ -385,7 +386,6 @@ static u32 ir_news; // how many things were seen for the first time
 static void ir_went(Ways *w, int way) { u64 bit = 1ull << way % 64; ir_news += !(w->way[way / 64] & bit); w->way[way / 64] |= bit; }
 // Without having seen it run, what an instruction may do: what the C says is likely, and what does not have to call; and a variable that is always given
 // the same type has it.
-static Past *ir_guesses;
 static u32 ir_type_of(Vm *vm, const Fn *f, const Ins *in, const u8 *t) { // of what it puts in register a. T_UNDEF: who knows; 255: that depends on what is not known yet
     u32 op = base_op[in->op];
     bool k = op != in->op;
@@ -562,7 +562,7 @@ static bool ir_isk(int v) { return N(v).op == IR_K; }
 static bool ir_isn(int v) { return ir_isk(v) && !N(v).a; } // a number, and not an address
 // The C it writes runs in another process, where nothing is at the same address: there a number that is an address has a name (its `a`), how to
 // find it when the program begins. All of them come from a function or a type, or are read from where another one points to.
-enum { AT_FN, AT_K, AT_CODE, AT_TYPE, AT_LOADED };
+enum { AT_FN, AT_K, AT_CODE, AT_SIG, AT_TYPE, AT_LOADED };
 typedef struct { u8 what; bool values; u32 id; i64 off; u64 at; } Name; // values: a list of Value
 static struct { bool on; Name *n; u32 nn, cn, fns, types; } ir_names; // fns, types: how many there are when the program begins
 static int ir_named(Name x, u64 k) { // address k, inside what is called x
@@ -580,12 +580,15 @@ static int ir_of_fn(int what, const Fn *f, u32 ins) { // the function, its const
     if (ir_names.on && f->id >= ir_names.fns) ir_fail("a function that is not there yet");
     return ir_named((Name){.what = (u8)what, .values = what == AT_K, .id = f->id, .at = (u64)(uintptr_t)p}, (u64)(uintptr_t)p + ins * sizeof(Ins));
 }
-static int ir_guessed(u64 k) { // a function or a type
+static int ir_guessed(u64 k) { // a function, a type, how a function of C is called. 0: something that is not there yet
     if (!ir_names.on || !(k >> 16)) return ir_num((i64)k);
-    for (u32 i = 0; i < ir_names.fns; i++) if ((u64)(uintptr_t)g.vm->fns[i] == k) return ir_of_fn(AT_FN, g.vm->fns[i], 0);
+    for (u32 i = 0; i < ir_names.fns; i++) {
+        const Fn *f = g.vm->fns[i];
+        if ((u64)(uintptr_t)f == k) return ir_of_fn(AT_FN, f, 0);
+        if (f->c && (u64)(uintptr_t)f->c->sig == k) return ir_named((Name){.what = AT_SIG, .id = i, .at = k}, k);
+    }
     for (u32 i = 0; i < ir_names.types; i++) if ((u64)(uintptr_t)g.vm->types[i] == k) return ir_named((Name){.what = AT_TYPE, .id = i, .at = k}, k);
-    ir_fail("something that is not there yet");
-    return ir_num(0);
+    return 0;
 }
 static int ir_constant(int base, int off, int size, int cls) { // what is read from there
     u64 z = 0, from = (u64)N(base).k + (u64)(i64)off;
@@ -1000,8 +1003,8 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
         Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
-        if (w->set >> i->mark & 1 && !(w->many >> i->mark & 1)) { // always the same: checked once, then it is a number
-            int k = ir_guessed(w->val[i->mark]);
+        int k = w->set >> i->mark & 1 && !(w->many >> i->mark & 1) ? ir_guessed(w->val[i->mark]) : 0;
+        if (k) { // always the same: checked once, then it is a number
             ir_eff((Eff){.op = E_GUARD, .a = MK(IR_EQ, v, k), .want = 1, .at = g.at->first});
             ir_know(s, v, k);
             v = k;
@@ -1077,18 +1080,20 @@ static void ir_way(u32 side, u32 bi) { // to another block of the same operation
 }
 static void ir_call(const Inst *i, const int *x, u32 n) {
     State *s = &g.now;
-    bool frees = !strcmp(i->fn, "ph_free"), named = !strcmp(i->fn, "ph_named"), mild = frees || named;
+    bool c = !strcmp(i->fn, "ph_jump"), frees = !strcmp(i->fn, "ph_free"), named = !strcmp(i->fn, "ph_named"), mild = frees || named;
     static const char *const milds[] = {"ph_arith", "ph_concat", "ph_get", "ph_test", "ph_branch", "ph_compare", "ph_truth", "ph_same_c", "ph_is", "ph_isa", "ph_echo", "ph_clear"};
     for (u32 j = 0; j < sizeof milds / sizeof *milds; j++) mild |= !strcmp(i->fn, milds[j]);
     ir_late(false);
-    ir_flush(frees); // what is freed releases what it holds
+    if (c) { // of what is ours it looks only at the arguments
+        for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op == IR_VM && f->off >= (int)offsetof(Vm, regs) && f->off < (int)(offsetof(Vm, regs) + sizeof(Regs))) ir_put(f); }
+    } else ir_flush(frees); // what is freed releases what it holds
     int out = i->out >= 0 ? ir_node(IR_OUT, false, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
     ir_eff((Eff){.op = E_CALL, .out = out, .in = i, .args = memcpy(ir_room(i->n * sizeof(int)), x, i->n * sizeof(int))});
     s->spent = true;
     for (int j = 0; j < s->nm; j++) {
         Fact *f = s->m + j;
-        bool keep = mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
-        if (ir_own(f->base) && !frees && !named) {
+        bool keep = c ? f->cls != C_ELEM && f->cls != C_STR : mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
+        if (ir_own(f->base) && !frees && !named && !c) {
             keep = mild && N(f->base).op == IR_R;
             for (u32 q = 0; q < i->n && keep; q++) { // the registers it is given
                 int b, o, len = 16;
@@ -1991,7 +1996,7 @@ static Op ir_install(void) { // copies the stencils
     u8 **at = ir_room((m.no + 1) * sizeof *at), *p = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15), *start = p;
     u8 *how = ir_room(m.no);
     size_t size = 0;
-    for (u32 i = 0; i < m.no; i++) { size += jit.micro[m.o[i].id].size; if (m.o[i].fn) jit_stub(m.o[i].fn); }
+    for (u32 i = 0; i < m.no; i++) size += jit.micro[m.o[i].id].size;
     p = start = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15);
     if (p + size >= jit.mem + JIT_SIZE) { ir_fail("no room"); return NULL; }
     for (u32 i = 0; i < m.no; i++) {

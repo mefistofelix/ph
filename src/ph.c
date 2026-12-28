@@ -636,7 +636,7 @@ API int ph_method(Vm *vm, Ins *pc, Value *base, Value *name) {
     if (!f && base[2].t == T_ARR && ((f = named(base + 2, name)) || (f = arr_at(base[2].a, str_hash(name->s), name->s))) && f->t == T_FN && f->f->fn->c) { // $lib.f(): no $this
         *known = (Found){any, name->s, NULL, base[2].t}; // no such method
         adopt(vm, base[2].a, f, name->s);
-        base[0] = copy(*f);
+        base[0] = *f; // not counted, see below
         set(vm, base + 2, (Value){.t = T_UNDEF});
         return 1;
     }
@@ -1095,7 +1095,6 @@ NATIVE(ob_get_clean) {
 // No generated code: one call with room for every argument fits all signatures, because the caller cleans up and a
 // function reads only the arguments it knows. Windows: a variadic call passes the first four both as integers and as
 // doubles, the others in order. Elsewhere integers and doubles have their own registers, the others follow in order.
-typedef struct Cfn { void *at; Ctype *ret, **arg; u32 n; bool more; } Cfn;
 typedef struct { u64 a, b; } Rii; typedef struct { double a, b; } Rff; typedef struct { u64 a; double b; } Rif; typedef struct { double a; u64 b; } Rfi;
 static void c_jump(void *at, Regs *q, int kind, u8 *out) { // kind: two bits, set where a double comes back
 #ifdef _WIN32
@@ -1106,6 +1105,13 @@ static void c_jump(void *at, Regs *q, int kind, u8 *out) { // kind: two bits, se
     if (kind == 2) { Rif x = C_CALL(Rif, q->ns <= C_FEW); memcpy(out, &x, 16); }
     if (kind == 3) { Rff x = C_CALL(Rff, q->ns <= C_FEW); memcpy(out, &x, 16); }
 #endif
+}
+API u64 ph_jump(void *at, Regs *q, u32 ret, bool more) { // ret: the kind of the result. A float comes back as a double. more: there are arguments on the stack
+    if (ret != C_F32 && ret != C_F64) return C_CALL(u64, !more);
+    double x = ret == C_F64 ? C_CALL(double, !more) : (double)(C_CALL(float, !more));
+    u64 bits;
+    memcpy(&bits, &x, 8);
+    return bits;
 }
 static void *c_place(Regs *q, bool f) { // where the next argument goes; null: too many
     if (f && q->nf < C_FLTS) return q->f + q->nf++;
@@ -1225,8 +1231,9 @@ static Value c_result(Vm *vm, Ctype *t, u8 *p) {
 static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     Value *v = a + 2;
     u32 n = pc->b;
-    Cfn *c = f->c;
-    if (n && v->t == T_UNDEF) { v++; n--; refs >>= 1; } // called as a field: see ph_method
+    if (c_easy(vm, a, f->c, n, refs)) return 0;
+    Csig *c = f->c->sig;
+    if (n && v->t == T_UNDEF) { v++; n--; refs >>= 1; a->t = T_NULL; } // called as a field: see METHOD
     Regs q; // the registers that no argument uses may hold anything
     q.ni = q.nf = q.ns = 0;
     Loan loan[32];
@@ -1234,7 +1241,7 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     Mem *back = NULL;
     bool ok = true;
     #define FAILS(...) (set(vm, &vm->err, error_new(vm, __VA_ARGS__)), ok = false)
-    if (!c->at) FAILS("Error", "%s() is only described: lib(\"name\", File).%s() calls it", f->name, f->name);
+    if (!f->c->at) FAILS("Error", "%s() is only described: lib(\"name\", File).%s() calls it", f->name, f->name);
     else if (n < c->n || (n > c->n && !c->more) || n > 32) FAILS("ArgumentCountError", "%s(): %u arguments, expected %u", f->name, n, c->n);
     if (ok && c->ret->kind > C_ANY && c->ret->kind != C_VOID) {
         back = mem_new(vm, c->ret->type);
@@ -1247,7 +1254,7 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     for (u32 i = 0; ok && i <= c->n; i++) if ((i < c->n ? c->arg[i] : c->ret)->kind == C_STRUCT) FAILS("Error", "%s(): structs by value are not supported here yet", f->name);
 #endif
     #undef FAILS
-    if (ok) c_jump(c->at, &q, back ? C_KIND(c->ret) : c->ret->kind == C_F32 || c->ret->kind == C_F64 ? 1 : 0, (u8 *)out);
+    if (ok) c_jump(f->c->at, &q, back ? C_KIND(c->ret) : c->ret->kind == C_F32 || c->ret->kind == C_F64 ? 1 : 0, (u8 *)out);
     for (u32 i = 0; i < done; i++) {
         Loan *l = loan + i;
         if (l->text) v[i].s->len = (u32)strnlen(v[i].s->s, v[i].s->cap); // char * is text up to its zero, void * is all bytes
@@ -2137,9 +2144,9 @@ static Ctype *c_tagged(Parser *p) { // after struct, union or enum: Name, { ... 
     t->ct->type = t;
     return t->ct;
 }
-static Cfn *signature(Parser *p, Ctype *ret) { // from the open parenthesis
+static Csig *signature(Parser *p, Ctype *ret) { // from the open parenthesis
     enum { MAX = 32 };
-    Cfn *c = keep(p->vm, sizeof *c);
+    Csig *c = keep(p->vm, sizeof *c);
     Ctype *arg[MAX];
     c->ret = ret;
     expect(p, '(');
@@ -2159,6 +2166,8 @@ static Cfn *signature(Parser *p, Ctype *ret) { // from the open parenthesis
     }
     expect(p, ')');
     c->arg = memcpy(keep(p->vm, (c->n + 1) * sizeof *arg), arg, c->n * sizeof *arg);
+    c->easy = !c->more && c->n <= C_SLOTS && !ret->any && (ret->kind < C_ANY || ret->kind == C_VOID) && !(ret->of && ret->of->size == 1); // that may be text
+    for (u32 i = 0; i < c->n; i++) c->easy &= arg[i]->kind < C_ANY && !arg[i]->any;
     return c;
 }
 static Value c_native(Vm *vm, int n, Value *v) { (void)vm; (void)n; (void)v; return NIL; } // never called: see c_call
@@ -2186,11 +2195,11 @@ static void c_declaration(Parser *p) {
         Ctype *t = declarator(p, base, &id);
         if (!id) unexpected(p, "a name");
         char *name = strcpy(keep(vm, id->len + 1), id->s);
-        Cfn *c = p->tok == '(' ? signature(p, t) : NULL;
+        Csig *c = p->tok == '(' ? signature(p, t) : NULL;
         if (p->tok != ';' && p->tok != ',') unexpected(p, ";");
         if (c && !def) {
             Fn *f = fn_new(vm, name, p->file);
-            f->native = c_native; f->c = c;
+            f->native = c_native; f->c = keep(vm, sizeof(Cfn)); f->c->sig = c;
             define(vm, p->unit->names, name, f);
         } else if (def) {
             static Ctype function = {"function", C_VOID};
@@ -3740,6 +3749,9 @@ static void jit_init(void) {
     jit_load(jit.elf, jit_elf);
     jit_load(jit.elf + 1, jit_micro_elf);
     jit_stub("ir_left");
+#define H(ret, fn, args) jit_stub(#fn);
+    HELPERS(H)
+#undef H
     jit.go = jit.at;
     jit.at += 16;
     jit_put(jit.go, jit.micro + ir_first(U_DYN) + 9, &(Holes){0});
@@ -3852,14 +3864,7 @@ static void jit_fn(Fn *f) {
     for (u32 i = 0; i < f->ncode; i++) size += jit.st[f->code[i].op].size;
     if (jit.at + size + 2048 > jit.mem + JIT_SIZE) return; // full: stay with the interpreter
     u8 **at = malloc((f->ncode + 1) * sizeof *at), *p;
-    for (u32 i = 0; i < f->ncode; i++) { // helpers first, then the contiguous code
-        Stencil *t = jit.st + f->code[i].op;
-        if (!t->code) jit_broken("missing", op_names[f->code[i].op]);
-        for (u32 j = 0; j < t->nrel; j++) {
-            const char *name = t->elf->str + t->elf->sym[t->rel[j].sym].name;
-            if (t->rel[j].off - t->off < t->size && !strncmp(name, "ph_", 3)) jit_stub(name);
-        }
-    }
+    for (u32 i = 0; i < f->ncode; i++) if (!jit.st[f->code[i].op].code) jit_broken("missing", op_names[f->code[i].op]);
     p = jit.at;
     for (u32 i = 0; i < f->ncode; i++) { at[i] = p; p += jit.st[f->code[i].op].size; }
     at[f->ncode] = p;
@@ -3935,7 +3940,7 @@ static void aot_name(int at) { // how to find an address when the program begins
     const Name *n = ir_names.n + at;
     fprintf(w.o, "    at[%d] = ", at);
     if (n->what == AT_LOADED) fprintf(w.o, "*(u8_ *)(at[%u] + %lld);\n", n->id, (long long)n->off);
-    else fprintf(w.o, "(u64)vm->%s[%u]%s;\n", n->what == AT_TYPE ? "types" : "fns", n->id, n->what == AT_K ? "->k" : n->what == AT_CODE ? "->code" : "");
+    else fprintf(w.o, "(u64)vm->%s[%u]%s;\n", n->what == AT_TYPE ? "types" : "fns", n->id, n->what == AT_K ? "->k" : n->what == AT_CODE ? "->code" : n->what == AT_SIG ? "->c->sig" : "");
 }
 static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and types there were before it ran
     u32 num[nfns + 1], n = 0;

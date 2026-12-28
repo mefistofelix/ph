@@ -70,10 +70,12 @@ typedef struct Ins { Op fn; u16 op, a, b, c; } Ins;
 typedef Value (*Native)(Vm *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
 typedef struct { u32 start, end, target, reg; } Try;
+typedef struct { Ctype *ret, **arg; u32 n; bool more, easy; } Csig; // more: ... at the end. easy: see c_easy
+typedef struct { void *at; Csig *sig; } Cfn;
 typedef struct Fn {
     const char *name, *file;
     Native native;
-    struct Cfn *c; // a function of a C library
+    Cfn *c;       // a function of a C library
     Type *ret;     // fn f(): T
     Ins *code; u32 ncode, *line;
     Value *k; u32 nk;
@@ -171,6 +173,7 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_closure, (Vm *, Value *, Value *)) \
     H(int, ph_grow, (Vm *, Ins *, u32)) \
     H(int, ph_call, (Vm *, Ins *, Value *, Value *)) \
+    H(u64, ph_jump, (void *, Regs *, u32, bool)) \
     H(void, ph_clear, (Vm *, Value *, u32)) \
     H(Value *, ph_named, (Value *, Value *)) \
     H(int, ph_isa, (Vm *, Value *, Value *, Value *)) \
@@ -358,6 +361,49 @@ INL bool c_put(u8 *p, int kind, Value *v) { // v: a number or a bool. False if i
     return true;
 }
 
+// A call to C with numbers, addresses and layouts where they are, which is what nearly all are; c_call does the others. False: this is not
+// one, and nothing has happened. C sees its arguments and what they point to, never registers or arrays: see ir_call.
+INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
+    Csig *s = c->sig;
+    Regs *q = &vm->regs;
+    Value *v = a + 2;
+    bool field = n && v->t == T_UNDEF; // called as a field: see METHOD
+    if (field) { v++; n--; refs >>= 1; }
+    if (!s->easy || n != s->n || !c->at) return false;
+    u32 ni = 0, nf = 0, ns = 0;
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (u32 i = 0; i < n; i++) {
+        Value *x = v + i;
+        Ctype *t = s->arg[i];
+        u32 tag = x->t, kind = t->kind;
+        bool ref = refs >> i & 1;
+        bool real = kind == C_F32 || kind == C_F64;
+        u64 bits, *to = real && nf < C_FLTS ? (u64 *)(q->f + nf++) : !real && ni < C_INTS ? q->i + ni++ : q->s + ns++;
+        if (t->of) {
+            if (tag == T_MEM) {
+                Ctype *m = x->m->type->ct;
+                if (m->any || (m != t->of && m->of != t->of && t->of->kind != C_VOID) || (ref ? x->m->rc != 1 : !t->fixed)) return false;
+                bits = (u64)(uintptr_t)x->m->data;
+            } else if (tag == T_INT && !ref) bits = (u64)x->i;
+            else if (tag == T_STR && !ref && t->fixed && t->of->size == 1) bits = (u64)(uintptr_t)x->s->s;
+            else return false;
+        } else {
+            if (ref || tag < T_BOOL || tag > T_FLT || !c_put(real ? (u8 *)to : (u8 *)&bits, (int)kind, x)) return false;
+            if (real) continue;
+            bits = kind == C_BOOL ? x->i != 0 : (u64)x->i;
+        }
+        *to = bits;
+    }
+    u32 kind = s->ret->kind;
+    u64 out = ph_jump(c->at, q, kind, ns > C_FEW);
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) leave(vm, v + i);
+    if (field) a->t = T_NULL;
+    Value x = kind == C_VOID || (s->ret->of && !out) ? (Value){0} : kind == C_F32 || kind == C_F64 ? c_get((u8 *)&out, C_F64) : c_get((u8 *)&out, (int)kind);
+    set(vm, a, x);
+    return true;
+}
+
 INL bool field(u8 **p, Ctype **t, Value *key) { // of a layout, by the usual keys: a literal, which exists only once like the names of fields, or an index
     Ctype *all = *t;
     if (key->t == T_INT) {
@@ -494,8 +540,14 @@ INL int enter(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
     vm->pc = f->code;
     return 2;
 }
+#ifdef PH_IR // elsewhere ph_call does it
+#define C_EASY(refs) if (c->t == T_FN && c->f->fn->c && c_easy(vm, a, c->f->fn->c, pc->b, refs)) return 0;
+#else
+#define C_EASY(refs)
+#endif
 OP(CALL) { // everything unusual is in ph_call, so that the common case saves no registers
     if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn);
+    C_EASY(0)
     return ph_call(vm, pc, a, c);
 }
 // The callee takes the place of the function that calls it, arguments become its first registers. What cannot do that is called
@@ -543,6 +595,7 @@ OP(RET) {
 enum { REFS = 0x8000 };
 OP(CALLR) {
     if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(vm, r, pc, a, c->f->fn);
+    C_EASY((u64)a[1].i)
     return ph_call(vm, pc, a, c);
 }
 #define IS_REF(f, i) ((i) < 64 && (f)->refs >> (i) & 1)
@@ -564,7 +617,15 @@ OP(RETR) { // like RET, but the ref parameters stay where the caller put them
 OP(METHOD) {
     Type *own = type_of(b + 2), *t = own ? own : vm->base[b[2].t];
     Found *k = found(vm, t, c->s, b[2].t);
-    if (UNLIKELY(k->type != t || k->name != c->s || k->kind != b[2].t || !k->f)) return ph_method(vm, pc, b, c);
+    if (UNLIKELY(k->type != t || k->name != c->s || k->kind != b[2].t)) return ph_method(vm, pc, b, c);
+    if (!k->f) { // $lib.f(): no $this
+        Value *f = named(b + 2, c);
+        if (!f || f->t != T_FN || !f->f->fn->c) return ph_method(vm, pc, b, c);
+        i64 i = f->i;
+        b[0].i = i; b[0].t = T_FN; // not counted either
+        set(vm, b + 2, (Value){.t = T_UNDEF});
+        return 1;
+    }
     i64 i = k->f->i;
     u32 tag = k->f->t;
     b[0].i = i; b[0].t = tag; // not counted: methods are never freed
@@ -576,7 +637,7 @@ OP(LAND) {
     return ph_throw(vm, pc, v);
 }
 OP(AS) { // b as a type. It moves to a, or it is already there
-    if (UNLIKELY(b->t + 1 != c->x)) return ph_as(vm, pc, a, b, c);
+    if (UNLIKELY(b->t + 1 != c->x && (b->t != T_MEM || b->m->type != vm->types[c->i]))) return ph_as(vm, pc, a, b, c);
     if (a == b) return 0;
     i64 i = b->i; // in two parts, as it has just been written: read whole it would wait for both to reach memory
     u32 t = b->t;
