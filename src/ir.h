@@ -63,6 +63,7 @@ static void ir_init(void) {
         else if (ir_is(n, "Str\"") && off) ir_cls[i] = C_STR;
         else if (ir_is(n, "Ins\"") && !off) ir_cls[i] = C_INS;
         else if (ir_is(n, "Room\"")) ir_cls[i] = C_ROOM;
+        else if (ir_is(n, "Word\"")) ir_cls[i] = C_STR;
         else if ((arr || mem || ir_is(n, "Str\"") || ir_is(n, "Clo\"") || ir_is(n, "Names\"")) && !off) ir_cls[i] = C_RC;
         else if ((arr && (off == offsetof(Arr, type) || off == offsetof(Arr, room))) || (mem && off < 16) || ((ir_is(n, "Clo\"") || ir_is(n, "Cfn\"")) && off == 8)) ir_cls[i] = C_KNOWN;
         else if (arr && off == offsetof(Arr, names)) ir_cls[i] = C_NAMES;
@@ -202,7 +203,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         else if (ir_eat(&q, "unreachable")) i->op = I_RET;
         else if (ir_eat(&q, "getelementptr ")) {
             while (ir_eat(&q, "inbounds ") || ir_eat(&q, "nuw ") || ir_eat(&q, "nusw ")) {}
-            u32 z = ir_eat(&q, "%struct.Value") ? 4 : ir_eat(&q, "%struct.Entry") || ir_eat(&q, "%struct.Found") ? 5 : ir_eat(&q, "i8") ? 0 : ir_eat(&q, "i32") ? 2 : ir_eat(&q, "i64") || ir_eat(&q, "ptr") ? 3 : 99;
+            u32 z = ir_eat(&q, "%struct.Value") ? 4 : ir_eat(&q, "%struct.Entry") || ir_eat(&q, "%struct.Found") ? 5 : ir_eat(&q, "i8") ? 0 : ir_eat(&q, "i32") ? 2 : ir_eat(&q, "i64") || ir_eat(&q, "%struct.Word") || ir_eat(&q, "ptr") ? 3 : 99;
             if (z == 99) { what = "pointer"; break; }
             i->op = I_GEP; i->bits = (u8)z; q++;
             VAL(64); q++; VAL(64);
@@ -639,7 +640,7 @@ static u64 ir_mk(int op, u64 x, u64 y) {
         if (na || nb) { // an address: it can only be moved or compared
             if (op == IR_ADD && na && nb) return (u64)ir_num(k); // we are where it never goes
             if (op == IR_ADD || (op == IR_SUB && !nb)) return (u64)ir_node(IR_K, false, na ? na : nb, 0, k, 64, 0);
-            if (op != IR_EQ && !(op == IR_SUB && na == nb)) return (u64)ir_node(op, real, a, b, 0, 64, 0);
+            if (op != IR_EQ && !((op == IR_SUB || op == IR_ULT) && na == nb)) return (u64)ir_node(op, real, a, b, 0, 64, 0);
         }
         return (u64)(real ? ir_node(IR_K, true, 0, 0, k, 64, 0) : ir_num(k));
     }

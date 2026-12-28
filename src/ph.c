@@ -497,7 +497,6 @@ static bool same_layout(Ctype *a, Ctype *b) {
     return a->kind == C_STRUCT ? a->f == b->f : a->kind != C_ARRAY || same_layout(a->of, b->of);
 }
 
-#define MEM_SIZE(t) ((offsetof(Mem, data) + (t)->size + 15) & ~(size_t)15)
 static Mem *mem_new(Vm *vm, Type *type) {
     size_t size = MEM_SIZE(type->ct);
     Mem *m = memset(take(vm, size), 0, size);
@@ -968,7 +967,7 @@ API int ph_find(Vm *vm, Value *key, bool del) {
     if (del) arr_del(vm, a, i, s); else vm->ref = arr_at(a, i, s);
     return 0;
 }
-API int ph_lit(Vm *vm, Value *a, Value *c) { return set(vm, a, ARR(arr_dup(vm, c->a, c->a->n))); }
+API int ph_lit(Vm *vm, Value *a, Value *c) { return set(vm, a, c->t == T_MEM ? MEM(mem_copy(vm, c->m->data, c->m->type, NIL)) : ARR(arr_dup(vm, c->a, c->a->n))); }
 API int ph_newarr(Vm *vm, Value *a) { return set(vm, a, ARR(arr_new(vm))); }
 API int ph_closure(Vm *vm, Value *a, Value *proto) {
     Fn *f = proto->f->fn;
@@ -3024,7 +3023,7 @@ static int record(Gen *g, Node *n, Ctype *t, Type *type, u32 d, int dst) { // wh
     if (whole) d = (u32)dst; // the variable takes the new one when all the values are there
     whole |= t != NULL; // a layout converts what it is given, and that may fail: only after all the values
     for (int fill = !whole; fill < 2; fill++) {
-        if (fill) emit(g, small ? O_LIT_K : O_MOV_K, d, 0, constant(g, made));
+        if (fill) emit(g, small || (t && PLAIN(t)) ? O_LIT_K : O_MOV_K, d, 0, constant(g, made));
         at = items = 0;
         for (Node *it = n->a; it; it = it->next, items++) {
             Value v, key = it->a ? it->a->v : t && t->kind == C_STRUCT ? STR(t->f[items].name) : INT(items);

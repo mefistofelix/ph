@@ -48,8 +48,12 @@ struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; Name
 #define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))
 #define FIRST(a) ((Value *)((u8 *)(a) + offsetof(Arr, in))) // not a->in: the compiler would believe there is only one
 typedef struct Room { struct Room *next; } Room; // of memory, free
+typedef struct Word { i64 i; } Word; // of a constant layout: numbers, never an address
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[1]; }; // shape: same number, same layout
+#define DATA(m) ((u8 *)(m) + offsetof(Mem, data))
+#define MEM_SIZE(t) ((offsetof(Mem, data) + (t)->size + 15) & ~(size_t)15)
+#define PLAIN(t) (!(t)->any && (t)->size <= 128) // small, and nothing to release in it
 typedef struct { Str *name; struct Ctype *t; u32 off; } Field;
 typedef struct Ctype {
     const char *name; u8 kind; u32 size, align;
@@ -207,11 +211,16 @@ INL void dispose(Vm *vm, u32 *rc, u32 t) { // the same, where records often end
     if (t < T_STR || --*rc) return;
 #ifdef PH_IR // the optimizer sees the end of what it saw the beginning of, and may need neither
     Arr *a = (Arr *)rc;
+    Mem *m = (Mem *)rc;
+    size_t size = 0;
     if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || a->names->rc > 1)) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
         for (u32 i = 0; i < a->n; i++) release(vm, a->v[i].rc, a->v[i].t);
         if (a->names) a->names->rc--;
-        Room *b = (Room *)a, **spare = vm->spare + ARR_SIZE(a->room) / 16;
+        size = ARR_SIZE(a->room);
+    } else if (t == T_MEM && m->extra.t == T_NULL && PLAIN(m->type->ct)) size = MEM_SIZE(m->type->ct);
+    if (size) {
+        Room *b = (Room *)rc, **spare = vm->spare + size / 16;
         b->next = *spare;
         *spare = b;
         vm->live--;
@@ -497,13 +506,24 @@ OP(GET) {
     return ph_get(vm, pc, a, b, c);
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
-OP(LIT) { // a copy of a constant, a record or a short list, that nobody else has: FILL then puts the values that are not constant
+OP(LIT) { // a copy of a constant, a record, a short list or a small layout, that nobody else has: FILL then puts the values that are not constant
     op_FREE(vm, r, pc, a, b, c); // first, so what was there may be used again
     Arr *k = c->a;
-    Room **spare = vm->spare + ARR_SIZE(k->n) / 16, *block = *spare;
+    Mem *l = c->m;
+    Room **spare = vm->spare + (c->t == T_MEM ? MEM_SIZE(l->type->ct) : ARR_SIZE(k->n)) / 16, *block = *spare;
     if (UNLIKELY(!block)) return ph_lit(vm, a, c);
     *spare = block->next;
     vm->live++;
+    if (c->t == T_MEM) {
+        Mem *m = (Mem *)block;
+        m->rc = 1; m->shape = l->shape; m->type = l->type; m->extra.t = T_NULL;
+        i64 *to = (i64 *)DATA(m);
+        Word *from = (Word *)DATA(l);
+        _Pragma("clang loop unroll(disable) vectorize(disable)")
+        for (u32 i = 0; i < (l->type->ct->size + 7) / 8; i++) to[i] = from[i].i;
+        a->m = m; a->t = T_MEM;
+        return 0;
+    }
     Arr *x = (Arr *)block;
     Names *names = k->names;
     x->rc = 1; x->n = x->count = x->cap = x->room = k->n; x->next = k->next; x->h = NULL; x->type = NULL; x->keyed = k->keyed;
