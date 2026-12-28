@@ -302,6 +302,9 @@ How something of a library makes our descriptor ready. There are four ways, and 
 **One function for all: `ph_done(ticket, value)` [decided].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does
 not know who rang. It puts the value in the queue and calls `uv_async_send`, from any thread: no layers in between, no code for each system.
 
+libuv alone has nothing the same. One `uv_async_t` for each wait, with the value in it, would need no queue, but many calls on a handle become one (of 100,000 the loop saw 4,297 on
+Windows and 124 on Linux), so it is no good for a callback that is called again and again; and on Linux each ring looks at all the handles: 340 µs with 50,000 waiting, against 44 with the queue.
+
 The handle of that bell must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
 
 Six libraries at once on Windows and in GTK (a socket, timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool), 110,091 events:
