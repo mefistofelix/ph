@@ -70,8 +70,13 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
 - **What it compiles for** is what it sees. When a region is hot, its operations run once step by step, in the IR, noting which ways they
   take. Up to 4 versions are kept, one for each kind of data met on the way in.
 - **An exit** puts registers back in the frame and goes on in the plain code, at the same instruction. One used often gets its code.
-- **There are no hidden classes.** A constant key remembers where it was found last; that memory is a number for the optimizer, so records made
-  in the same way cost one comparison.
+- **A field costs one comparison.** Records made in the same way share the list of their names (section 5). That address, and the place where
+  a constant key was found last, are numbers for the optimizer: checked once, all the fields are in known places.
+- **A record that does not outlive its turn is not made.** A block just taken from the free ones is known to nobody else until its address is
+  written where others look: until then its writes wait like those of a variable, and if it is free again before, they are dropped. There is no
+  analysis for this: taking and giving back are written in the operations (`LIT`, `dispose`), and rule 1 does the rest.
+- **Values help.** No array holds itself, so the counters of a record and of what is in it are never the same memory, and those that go up
+  and down in the same turn are not written.
 - **Machine code**: `src/micro.h` is a table of about 80 small operations in C. Clang compiles each one for every choice of registers, so
   there is no encoder: allocating registers is choosing which one to copy. Nothing there is about x86 except a few shifts.
 - **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, the guess comes
@@ -79,15 +84,16 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
   never the result: the same tests are there, and the plain code runs.
 - What is an address in this process is written as how to find it, and is found at startup.
 
-Known limits: a record created and dropped in the same turn is still created; a small call to C costs 2 to 3 ns more than in LuaJIT, for it
-goes through one common function; methods and layouts on parameters without a type are slow in executables built without `--run`.
+Known limits: a record kept in a variable and replaced at every turn by one made from it is still created (two blocks that take turns); a small
+call to C costs 2 to 3 ns more than in LuaJIT, for it goes through one common function; methods and layouts on parameters without a type are
+slow in executables built without `--run`.
 
 Random programs, compared with the plain interpreter, found errors that the tests written by hand had missed.
 
 ### Constants and types [done, all three forms]
 
 - What is known when parsing is computed there, by the same `op_X`. If it is an error it stays for the program to run.
-- A record written as a literal is a constant with holes: it is copied, then the holes are filled.
+- A record, a short list or a small layout written as a literal is a constant with holes: it is copied in line, then the holes are filled.
 - Declared types are not needed for speed in the JIT, which sees the values. In executables they do the work of `--run` where they are written.
   In the interpreter the operation and the conversion are one instruction each. A declared Float costs nothing; a declared Int still
   has to check for overflow.
@@ -167,9 +173,15 @@ $v: Vec2 = ["x" => 3, "y" => 4]
 **Reference counting [done]**, not atomic. It is also what makes copy-on-write cheap: count 1 means modify in place.
 Temporaries are released by instructions the compiler emits, and every test fails if one block is left at exit.
 
-**Arrays [done]**. Packed while keys are 0..n-1; otherwise entries in insertion order plus an index of chains, as in PHP 7.
+**Arrays [done]** have three forms, and change by themselves. A **list** while keys are 0..n-1: only values. A **record** while keys are up to 15
+strings: the same values, and a pointer to the names, which all the records made in the same way share; a new name is the next one
+of that list, or the list is copied. Anything else is a **hash**: entries in insertion order plus an index of chains, as in PHP 7. Small lists and records are one
+block, values included.
 Integer keys are mixed before indexing, or multiples of a power of two would share a chain. Literal strings exist once,
 so a literal key is found by comparing addresses; a key found by content takes the address it was looked up with.
+
+**Small blocks** are taken from the system 16 KB at a time and kept by size: free ones are lists that the operations use directly. They go back
+to the system when the VM ends.
 
 **Free registers never own memory**, and the stack starts zeroed: a call only clears variables, not temporaries.
 

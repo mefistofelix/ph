@@ -10,82 +10,80 @@ Ratios are over LuaJIT, less than 1 is faster: its interpreter (`-joff`) for the
 
 | geometric mean | programs | JIT | JIT, first run | AOT, `--run` | AOT | interpreter |
 |---|---:|---:|---:|---:|---:|---:|
-| the language | 40 | 0.90 | 1.00 | 0.72 | 1.42 | 1.09 |
-| calls to C | 8 | 1.37 | 1.49 | 1.23 | 3.40 | 0.54 |
-| all | 48 | 0.97 | 1.07 | 0.79 | 1.64 | 0.97 |
+| the language | 40 | 0.93 | 1.02 | 0.69 | 1.29 | 1.07 |
+| calls to C | 8 | 1.54 | 1.77 | 1.35 | 3.54 | 0.52 |
+| all | 48 | 1.01 | 1.12 | 0.77 | 1.53 | 0.95 |
 
 The first run costs about 1 ms more than the others, in both engines. Repeating everything moves a mean by 0.03 and a single
 small program by up to 40%.
 
 | | LuaJIT, ms | ph JIT, ms | JIT | first run | AOT, `--run` | AOT | interpreter |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| ffi.int | 2.81 | 7.42 | 2.64 | 1.87 | 2.17 | 13.21 | 0.40 |
-| mix.sieve | 19.38 | 48.20 | 2.49 | 2.35 | 1.89 | 1.85 | 0.75 |
-| mix.text | 9.84 | 24.05 | 2.44 | 2.41 | 2.28 | 2.36 | 0.53 |
-| array.matrix | 5.42 | 12.99 | 2.40 | 3.40 | 1.83 | 5.05 | 1.56 |
-| array.append | 13.01 | 30.27 | 2.33 | 2.51 | 1.43 | 1.04 | 0.37 |
-| ffi.handle | 3.28 | 7.04 | 2.15 | 2.20 | 1.35 | 9.41 | 0.36 |
-| array.write | 2.23 | 4.71 | 2.11 | 2.04 | 1.17 | 1.98 | 2.26 |
-| array.sieve | 21.25 | 43.51 | 2.05 | 2.35 | 1.99 | 2.26 | 0.77 |
-| types.writer | 1.87 | 3.59 | 1.92 | 2.18 | 1.54 | 16.40 | 1.29 |
-| ffi.many | 4.30 | 7.82 | 1.82 | 3.25 | 2.02 | 14.74 | 0.33 |
-| branch.largest | 4.57 | 7.83 | 1.71 | 1.82 | 0.83 | 1.62 | 1.29 |
-| array.strings | 4.04 | 6.74 | 1.67 | 2.05 | 1.80 | 6.92 | 2.47 |
-| types.grid_array | 4.46 | 7.38 | 1.65 | 2.10 | 1.32 | 3.71 | 1.74 |
-| mix.hash | 19.41 | 30.45 | 1.57 | 1.50 | 1.35 | 1.64 | 0.75 |
-| ffi.string_out | 17.61 | 25.24 | 1.43 | 1.30 | 1.31 | 1.44 | 0.61 |
-| arith.mandel | 2.70 | 3.55 | 1.32 | 2.12 | 0.94 | 1.31 | 1.56 |
-| array.both_keys | 16.05 | 19.43 | 1.21 | 1.12 | 1.38 | 1.32 | 1.28 |
-| ffi.struct_ref | 3.02 | 3.64 | 1.21 | 2.03 | 1.17 | 11.24 | 0.41 |
-| ffi.list_array | 26.54 | 28.41 | 1.07 | 1.13 | 1.05 | 1.07 | 1.10 |
-| arith.divide | 4.39 | 4.55 | 1.04 | 1.37 | 1.15 | 1.20 | 1.96 |
-| ffi.list | 8.35 | 8.54 | 1.02 | 1.11 | 0.99 | 1.05 | 0.94 |
-| array.small_sieve | 14.69 | 14.91 | 1.02 | 0.97 | 1.88 | 1.85 | 0.56 |
-| branch.bits | 5.08 | 4.96 | 0.98 | 0.99 | 0.91 | 0.98 | 0.52 |
-| types.call | 1.86 | 1.79 | 0.97 | 0.89 | 1.00 | 4.29 | 1.43 |
-| types.method | 1.88 | 1.81 | 0.96 | 1.31 | 1.00 | 13.54 | 1.09 |
-| strings.choose | 17.34 | 16.44 | 0.95 | 1.04 | 0.51 | 2.13 | 1.18 |
-| fib.fib | 13.82 | 12.58 | 0.91 | 1.21 | 0.72 | 1.78 | 0.95 |
-| arith.exact | 4.98 | 4.41 | 0.89 | 0.56 | 1.05 | 0.98 | 1.99 |
-| branch.insertion | 3.63 | 3.21 | 0.88 | 1.12 | 0.38 | 0.81 | 1.28 |
-| array.sparse | 1.17 | 1.03 | 0.88 | 1.12 | 0.70 | 0.98 | 0.86 |
-| array.read | 4.75 | 4.06 | 0.86 | 0.78 | 0.61 | 1.23 | 2.46 |
-| mix.loop | 35.03 | 26.45 | 0.75 | 0.79 | 0.62 | 0.75 | 1.48 |
-| array.each | 4.40 | 3.04 | 0.69 | 0.76 | 0.52 | 0.82 | 0.89 |
-| branch.collatz | 14.13 | 9.82 | 0.69 | 0.46 | 0.46 | 0.51 | 0.65 |
-| array.random | 26.33 | 16.80 | 0.64 | 0.64 | 0.56 | 0.68 | 0.19 |
-| ffi.struct_value | 76.27 | 48.00 | 0.63 | 0.56 | 0.55 | 0.53 | 0.61 |
-| strings.same | 5.60 | 3.24 | 0.58 | 1.94 | 0.31 | 4.42 | 2.13 |
-| branch.floats | 15.49 | 9.02 | 0.58 | 0.59 | 0.51 | 0.51 | 0.85 |
-| arith.cube | 83.57 | 45.82 | 0.55 | 0.49 | 0.55 | 0.54 | 0.55 |
-| arith.square | 8.75 | 4.63 | 0.53 | 0.56 | 0.51 | 0.52 | 0.31 |
-| arith.scale | 8.76 | 4.55 | 0.52 | 0.52 | 0.55 | 0.50 | 2.04 |
-| branch.strings | 4.37 | 2.23 | 0.51 | 0.52 | 0.24 | 0.80 | 1.68 |
-| strings.element | 4.46 | 2.21 | 0.50 | 0.55 | 0.25 | 3.65 | 1.65 |
-| types.fields_array | 4.01 | 1.86 | 0.46 | 0.75 | 0.52 | 2.12 | 1.48 |
-| array.record | 3.59 | 1.58 | 0.44 | 0.55 | 0.30 | 1.66 | 1.57 |
-| branch.ints | 26.36 | 7.93 | 0.30 | 0.34 | 0.23 | 0.31 | 1.16 |
-| branch.mixed | 25.64 | 7.38 | 0.29 | 0.28 | 0.22 | 0.27 | 1.58 |
-| branch.logic | 40.36 | 8.67 | 0.21 | 0.23 | 0.15 | 0.21 | 1.16 |
+| ffi.int | 2.74 | 9.11 | 3.32 | 2.90 | 2.15 | 12.66 | 0.38 |
+| mix.sieve | 23.31 | 69.42 | 2.98 | 2.59 | 2.20 | 2.60 | 0.88 |
+| array.strings | 2.68 | 7.68 | 2.86 | 3.07 | 1.72 | 8.23 | 2.29 |
+| array.matrix | 5.60 | 14.92 | 2.66 | 3.35 | 1.91 | 4.65 | 1.54 |
+| ffi.handle | 3.27 | 8.46 | 2.59 | 2.70 | 1.35 | 9.25 | 0.33 |
+| ffi.many | 3.46 | 8.15 | 2.35 | 4.66 | 2.17 | 16.05 | 0.33 |
+| array.sieve | 24.38 | 54.30 | 2.23 | 2.59 | 1.82 | 1.99 | 0.86 |
+| branch.largest | 4.64 | 9.93 | 2.14 | 1.82 | 0.83 | 1.76 | 1.28 |
+| mix.text | 11.63 | 24.79 | 2.13 | 2.03 | 2.23 | 2.38 | 0.48 |
+| ffi.struct_ref | 2.02 | 4.27 | 2.12 | 2.35 | 1.60 | 10.95 | 0.35 |
+| types.writer | 1.79 | 3.62 | 2.02 | 2.33 | 1.00 | 12.98 | 1.21 |
+| array.write | 2.36 | 4.60 | 1.95 | 1.85 | 1.17 | 1.96 | 1.75 |
+| ffi.string_out | 17.69 | 27.94 | 1.58 | 1.63 | 1.77 | 1.62 | 0.62 |
+| mix.hash | 20.11 | 30.28 | 1.51 | 1.49 | 1.42 | 1.62 | 0.72 |
+| array.append | 16.46 | 23.16 | 1.41 | 2.35 | 1.03 | 0.81 | 0.34 |
+| arith.mandel | 2.75 | 3.77 | 1.37 | 2.72 | 0.85 | 0.84 | 1.23 |
+| arith.divide | 4.42 | 5.42 | 1.23 | 1.18 | 0.97 | 1.03 | 1.89 |
+| branch.bits | 5.14 | 5.99 | 1.17 | 1.02 | 0.85 | 0.97 | 0.53 |
+| array.both_keys | 20.20 | 23.00 | 1.14 | 0.95 | 1.22 | 1.31 | 1.22 |
+| ffi.list | 9.18 | 9.93 | 1.08 | 1.10 | 1.01 | 1.05 | 0.95 |
+| arith.exact | 4.52 | 4.61 | 1.02 | 1.04 | 1.03 | 0.95 | 1.82 |
+| types.call | 1.84 | 1.84 | 1.00 | 1.04 | 1.15 | 3.36 | 1.64 |
+| types.grid_array | 4.40 | 4.29 | 0.98 | 1.28 | 0.85 | 2.12 | 1.61 |
+| array.small_sieve | 15.33 | 14.50 | 0.95 | 0.76 | 0.85 | 1.01 | 0.51 |
+| array.read | 4.50 | 4.22 | 0.94 | 1.42 | 0.55 | 0.99 | 1.68 |
+| array.sparse | 1.22 | 1.14 | 0.94 | 1.41 | 0.84 | 0.93 | 0.84 |
+| strings.choose | 19.24 | 17.64 | 0.92 | 0.63 | 0.53 | 2.35 | 1.11 |
+| array.each | 4.47 | 4.04 | 0.90 | 1.23 | 0.53 | 0.82 | 0.81 |
+| types.method | 2.09 | 1.85 | 0.89 | 0.73 | 1.01 | 11.35 | 1.21 |
+| branch.insertion | 3.66 | 3.16 | 0.87 | 1.14 | 0.48 | 1.23 | 1.33 |
+| fib.fib | 15.29 | 13.31 | 0.87 | 1.09 | 0.79 | 1.69 | 1.03 |
+| ffi.list_array | 41.98 | 31.96 | 0.76 | 0.87 | 1.13 | 1.13 | 0.96 |
+| branch.collatz | 13.42 | 10.11 | 0.75 | 0.76 | 0.53 | 0.49 | 0.66 |
+| strings.same | 4.50 | 3.08 | 0.69 | 1.16 | 0.26 | 0.89 | 2.58 |
+| mix.loop | 50.91 | 31.85 | 0.63 | 0.55 | 0.40 | 0.48 | 1.47 |
+| branch.strings | 4.45 | 2.58 | 0.58 | 0.75 | 0.26 | 0.94 | 1.61 |
+| arith.cube | 86.53 | 49.81 | 0.58 | 0.66 | 0.48 | 0.54 | 0.50 |
+| strings.element | 4.58 | 2.60 | 0.57 | 0.56 | 0.32 | 3.53 | 1.79 |
+| branch.floats | 16.09 | 9.11 | 0.57 | 0.58 | 0.55 | 0.77 | 0.88 |
+| array.random | 37.29 | 20.81 | 0.56 | 0.66 | 0.75 | 0.68 | 0.24 |
+| ffi.struct_value | 83.26 | 46.62 | 0.56 | 0.71 | 0.54 | 0.62 | 0.66 |
+| arith.scale | 8.91 | 4.69 | 0.53 | 0.51 | 0.47 | 0.47 | 1.62 |
+| types.fields_array | 3.55 | 1.88 | 0.53 | 0.80 | 0.39 | 1.62 | 1.73 |
+| arith.square | 8.93 | 4.54 | 0.51 | 0.53 | 0.47 | 0.48 | 0.29 |
+| array.record | 3.61 | 1.62 | 0.45 | 0.54 | 0.33 | 2.06 | 1.56 |
+| branch.ints | 25.36 | 8.74 | 0.34 | 0.35 | 0.18 | 0.33 | 1.19 |
+| branch.mixed | 28.78 | 8.62 | 0.30 | 0.27 | 0.22 | 0.28 | 1.52 |
+| branch.logic | 43.66 | 10.25 | 0.23 | 0.23 | 0.18 | 0.24 | 1.12 |
 
 - These are small programs. They compare engines, they do not predict applications.
 - **Where it is slower**: `sieve`, `append`, `hash` move values of 16 bytes where LuaJIT moves 8; `text` builds strings. A small call to C goes
   through one common function. Without `--run`, methods and layouts on parameters with no type stay in the plain code.
 - PHP 8.6-dev without opcache, on the programs of `mix` and `fib`: 1.7 to 2.6 times the time of our interpreter.
 
-**Records**, 1000 of them, 2 million turns (`bench/layout.ph`), in ms. LuaJIT has two ways, tables and `ffi` structs:
+**Records**, 1000 of them, 2 million turns (`bench/layout.ph`), in ms, mean of 10 as above. LuaJIT has two ways, tables and `ffi` structs; so has
+ph, arrays and layouts:
 
-| | LuaJIT table | LuaJIT `ffi` | ph array, JIT | ph layout, JIT |
-|---|---:|---:|---:|---:|
-| particles: position += velocity, a test | 6.0 | 1.0 | 26.7 | 5.2 |
-| bodies: nested structs | 8.0 | 1.0 | 31.8 | 4.5 |
-| pixels: bytes | 6.0 | 4.0 | 19.7 | 5.9 |
-| numbers: `double v[1000]`, 3 million | 1.0 | 1.0 | 3.2 | 3.0 |
-| create: 2 million temporary records | 5.0 | 5.0 | 66.2 | 60.0 |
-| keep: 300,000 records kept | 20.0 | 8.0 | 55.7 | 28.4 |
-
-A layout is as fast as the tables of LuaJIT, except on plain numbers. Large lists of ordinary records are 3 to 4.5 times slower than its tables, and
-temporary records are the widest gap: LuaJIT removes the allocation, we make it.
+| | LuaJIT table | ph array, JIT | AOT, `--run` | LuaJIT `ffi` | ph layout, JIT | AOT, `--run` |
+|---|---:|---:|---:|---:|---:|---:|
+| particles: position += velocity, a test | 7.2 | 7.4 | 5.9 | 1.8 | 3.0 | 1.9 |
+| bodies: records in records | 9.4 | 9.8 | 8.2 | 1.8 | 2.8 | 1.8 |
+| pixels: small integers, bytes in a layout | 8.2 | 6.9 | 5.0 | 5.6 | 4.2 | 2.3 |
+| numbers: a list, `double v[1000]`, 3 million | 1.6 | 2.4 | 1.6 | 1.4 | 2.4 | 1.0 |
+| create: 2 million temporary records | 5.4 | 1.8 | 1.2 | 5.4 | 3.2 | 2.7 |
+| keep: 300,000 records kept | 34.3 | 13.0 | 12.2 | 11.3 | 16.0 | 14.9 |
 
 Two rules of PHP were dropped for clarity and speed (DESIGN.md, section 4), 5 million operations in the JIT:
 
@@ -94,7 +92,7 @@ Two rules of PHP were dropped for clarity and speed (DESIGN.md, section 4), 5 mi
 | `$i / 3`, was an int or a float depending on the values | 24 | 5 |
 | `"123" == "1234"`, was a comparison of numbers | 205 | 8 |
 
-Parsing plus code generation: about 2 µs per line. The executable is 1.7 MB: 0.6 are the IR of the operations, as text.
+Parsing plus code generation: about 2 µs per line. The executable is 1.8 MB: 0.6 are the IR of the operations, as text.
 An empty program takes about 27 ms from bash on Windows, mostly process creation.
 
 ## Why C
@@ -146,7 +144,7 @@ Zig as a language stays an option for new parts, since the compiler is already h
   runtime: it compiles the objects, gcc links them with its own.
 - Linux x86-64, Ubuntu under WSL, compiled from Windows: the tests and 275 random programs pass, interpreter and JIT. Executables and musl were
   tried only before the new optimizer; with musl the allocator makes `append` twice as slow.
-- The optimizer: 1,500 random programs of 12 kinds, JIT against interpreter, and over 100 as executables, with and without `--run`.
+- The optimizer: over 7,000 random programs of 14 kinds, JIT against interpreter, and about 200 as executables, with and without `--run`.
 - C headers: 180 garbled copies of a test header and of `sqlite3.h`, without crashes or hangs. SQLite, through its own
   header, runs queries. `tests/ffi.ph` also passes on Linux with AddressSanitizer.
 - **Missing**: a real fuzzer.
