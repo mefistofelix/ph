@@ -4777,8 +4777,15 @@ static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
 static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { // runs a little to see what happens, then the loop is compiled for that
     Ins *head = f->code + l->start;
     Value *at = *r;
+#ifdef PH_IRDEBUG
+    u64 tr = __builtin_ia32_rdtsc();
+#endif
     ir_past = &v->past;
-    for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
+    u32 n = 0;
+    for (; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
+#ifdef PH_IRDEBUG
+    tr = __builtin_ia32_rdtsc() - tr;
+#endif
     Op made = NULL;
     for (int peel = 1; peel >= 0 && !made; peel--) {
 #ifdef PH_IRDEBUG
@@ -4794,7 +4801,7 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
         if (ok) made = ir_code_of(v);
 #ifdef PH_IRDEBUG
-        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s version %u try %u, %u blocks, %u stencils, %u spots, %u steps, optimizer %u code %u kcycles\n", f->name, l->start, made ? "made" : g.why, (u32)(v - l->ver), v->tries, m.nb, m.no, g.ns, g.steps, (u32)((t1 - t0) / 1000), (u32)((__builtin_ia32_rdtsc() - t1) / 1000));
+        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s version %u try %u, %u blocks, %u stencils, %u spots, %u steps, ran %u, %u optimizer %u code %u kcycles\n", f->name, l->start, made ? "made" : g.why, (u32)(v - l->ver), v->tries, m.nb, m.no, g.ns, g.steps, n, (u32)(tr / 1000), (u32)((t1 - t0) / 1000), (u32)((__builtin_ia32_rdtsc() - t1) / 1000));
 #endif
         ir_free();
     }
