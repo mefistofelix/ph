@@ -436,7 +436,7 @@ enum { FACTS = 512, KNOWS = 512, LATE = 12, PATH = 28, MAX_AT = 1500, MAX_SPOT =
 typedef struct { Fact *m; Know *k; Fact late[LATE]; u16 nm, nk, nlate; bool spent; } State; // late: writes to the heap wait for the end of the operation. spent: something has been done, it cannot begin again
 typedef struct Win { Fn *fn; struct Win *up; struct At *call; int base; u32 depth; } Win; // a function of the region: base is the distance of its registers in bytes
 typedef struct At { Win *w; u32 ins; u16 path[PATH]; u8 np; int *e, id; struct At *first, *next; Win *callee; State *st; Code *code; } At; // an instruction in one of its copies: which turn of each loop it is in, which call. first: where the operation begins
-typedef struct Phi { int node; u8 kind, size; int base, off; } Phi; // kind 0: number off of the block; 1: memory
+typedef struct Phi { int node; u8 kind, size, undone; bool idle; int base, off; } Phi; // kind 0: number off of the block; 1: memory. idle: it turned out to be one value, undone: how many times
 typedef struct Edge { struct Spot *from, *to; State *st; int *phi; u8 side; bool on; } Edge;
 enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN, E_END };
 typedef struct { u8 op, size, cls, real, want; int out, a, b, off; At *at; Ins *pc; const Inst *in; int *args; } Eff;
@@ -703,6 +703,10 @@ static void ir_unlink(Edge *e) {
     t->todo = true;
     e->to = NULL;
 }
+static bool ir_after(const Spot *a, const Spot *b) { // or the same: then a way from a to b goes back
+    int c = ir_order(a->at, b->at);
+    return (c ? c : (int)a->b->order - (int)b->b->order) >= 0;
+}
 static void ir_send(u32 side, At *to, u32 bi) { // the way out of the current spot, with what is known now
     Spot *t = ir_spot(to, bi), *from = g.spot;
     if (!g.ok) return;
@@ -723,9 +727,7 @@ static void ir_send(u32 side, At *to, u32 bi) { // the way out of the current sp
     }
     e->from = from; e->to = t; e->side = (u8)side; e->st = ir_freeze(); e->phi = phi;
     t->todo = true;
-    int c = ir_order(from->at, to);
-    if (!c) c = (int)from->b->order - (int)t->b->order;
-    if (c >= 0) t->head = true;
+    if (ir_after(from, t)) t->head = true;
 }
 
 // Where ways meet.
@@ -735,16 +737,30 @@ static int ir_phi_arg(const Edge *e, const Phi *p) { // what a way brings
     else { int i = ir_fact(e->st, p->base, p->off, p->size); v = e->st->m[i < 0 ? 0 : i].val; }
     return ir_as(v, N(p->node).real);
 }
-static int ir_join(Spot *s, Phi p, int *v) { // the value itself if it is the same from everywhere
-    bool same = true, real = false;
-    for (u32 i = 0; i < s->nin; i++) { same &= v[i] == v[0]; real |= N(v[i]).real && !ir_isk(v[i]); }
+static int ir_join(Spot *s, Phi p, int *v, int was) { // the value itself if it is the same from everywhere. was: what there was here the last time
+    Phi *q = s->phi, *end = q + s->nphi;
+    while (q < end && (q->kind != p.kind || q->base != p.base || q->off != p.off || q->size != p.size)) q++;
+    bool found = q < end, same = true, real = false, guess = false, sure = found && q->undone >= 2; // sure: it changed its mind too often
+    int one = 0;
+    for (u32 i = 0; i < s->nin; i++) { // what comes back from the end of the loop as it was, or is the meeting itself, the loop does not change
+        real |= N(v[i]).real && !ir_isk(v[i]);
+        if (found && v[i] == q->node) continue;
+        if (!sure && v[i] == was && s->in[i]->from && ir_after(s->in[i]->from, s)) { guess = true; continue; }
+        if (!one) one = v[i];
+        same &= v[i] == one;
+    }
+    guess &= was != one;
     for (u32 i = 0; i < s->nin; i++) real &= N(v[i]).real || ir_isk(v[i]);
-    for (u32 i = 0; i < s->nphi; i++) { Phi *q = s->phi + i; if (q->kind == p.kind && q->base == p.base && q->off == p.off && q->size == p.size) return q->node; }
-    if (same) return v[0];
-    p.node = ir_node(IR_PHI, real, (int)s->id, p.kind, (i64)((u64)p.base << 36 ^ (u64)(u32)p.off << 4 ^ p.size), p.kind && p.size < 8 ? p.size * 8 : 64, 0);
-    if (s->nphi == s->cphi) { Phi *old = s->phi; s->phi = ir_room((s->cphi = s->cphi ? s->cphi * 2 : 8) * sizeof *old); if (old) memcpy(s->phi, old, s->nphi * sizeof *old); }
-    s->phi[s->nphi++] = p;
-    return p.node;
+    if (!found) {
+        if (same && !guess) return one;
+        if (s->nphi == s->cphi) { Phi *old = s->phi; s->phi = ir_room((s->cphi = s->cphi ? s->cphi * 2 : 8) * sizeof *old); if (old) memcpy(s->phi, old, s->nphi * sizeof *old); }
+        q = s->phi + s->nphi++;
+        *q = p; q->idle = true;
+    }
+    if (same && one && !sure) { q->undone += !q->idle; q->idle = true; return one; }
+    if (q->idle) q->node = ir_node(IR_PHI, real, (int)s->id, p.kind, (i64)((u64)p.base << 36 ^ (u64)(u32)p.off << 4 ^ p.size), p.kind && p.size < 8 ? p.size * 8 : 64, 0);
+    q->idle = false;
+    return q->node;
 }
 static bool ir_changed(const At *a, const Fact *f) { // since the operation began. If not, it can still begin again after f is written
     const State *was = a->first->st;
@@ -769,7 +785,8 @@ static void ir_meet(Spot *s) {
             int q = ir_fact(s->in[j]->st, f->base, f->off, f->size);
             if ((all = q >= 0 && s->in[j]->st->m[q].cls == f->cls)) { const Fact *h = s->in[j]->st->m + q; v[j] = h->val; dirty |= h->dirty; if (mem != (h->dirty ? h->mem : h->val)) mem = 0; }
         }
-        if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm].mem = dirty ? mem : 0; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v); }
+        int was = old ? ir_fact(s->met, f->base, f->off, f->size) : -1;
+        if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm].mem = dirty ? mem : 0; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v, was < 0 ? 0 : s->met->m[was].val); }
     }
     for (u32 i = 0; i < a->nk; i++) {
         bool all = !old || ir_known(old->k, old->nk, a->k[i].node) >= 0;
@@ -1054,7 +1071,7 @@ static void ir_block(Spot *s) {
         if (i->op == I_PHI) {
             int v[s->nin];
             for (u32 j = 0; j < s->nin; j++) v[j] = s->in[j]->phi[n];
-            a->e[i->out] = ir_look(ir_join(s, (Phi){.off = (int)n}, v));
+            a->e[i->out] = ir_look(ir_join(s, (Phi){.off = (int)n}, v, 0));
             continue;
         }
         for (u32 j = 0; j < i->n && j < 8; j++) x[j] = i->op == I_JMP || (i->op == I_BR && j) ? 0 : ir_arg_of(a, i->a + j);
@@ -1139,9 +1156,15 @@ static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
             Spot *x = g.s[i];
             x->todo = false; more = true;
             ir_block(x);
-            if (++g.steps > 40000) ir_fail("it never settles");
+            if (++g.steps > 1000 + 20 * g.ns) ir_fail("it never settles");
             while (i < g.ns && g.s[i] != x) i++;
         }
+    }
+    for (u32 i = 0; i < g.ns; i++) { // only those that are
+        Spot *x = g.s[i];
+        u32 n = 0;
+        for (u32 j = 0; j < x->nphi; j++) if (!x->phi[j].idle) x->phi[n++] = x->phi[j];
+        x->nphi = n;
     }
     return g.ok;
 }

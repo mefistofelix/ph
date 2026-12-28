@@ -4817,6 +4817,7 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
         ir_free();
     }
+    if (!made) v->tries = 12; // not again
     if (made) {
         v->made = made;
         for (u32 i = 0; i < ir_nback; i++) { // calls it does not contain: when they return
