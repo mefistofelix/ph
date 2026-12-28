@@ -1,0 +1,30 @@
+ffi 1.2
+8 2147483656 97 0.5 -1 32 1 5 13
+184 819 -56 9.223372036854776e+18 true 5 11
+{"x":2,"y":4}{"x":3,"y":-4}{"r":254,"g":253,"b":252,"a":4}{"id":10,"w":3,"d":3.75}{"v":[11,12,13,14,15]}1001
+{"x":11,"y":22}{"x":1,"y":2}605 Spot
+256 6.5 [[1,2],{"x":3.5,"y":4.5}][2,4,6][1,2,3]
+3 2
+9 null 9 ????????????????
+hello you null
+filled 16 9
+fill(): argument 1: a pointer cannot be made from null
+9 {"value":5,"next":0,"name":"four","text":0,"call":0}
+42 43
+249538
+tiny(): 0 arguments, expected 1
+move(): argument 1 must be passed with ref: C may write there
+double cannot be made from string
+1e+30 does not fit in int
+tiny(): argument 1 is not ref
+with_callback(): argument 1: C cannot call ph functions yet
+char[16] cannot be made from int
+array has no method absent
+tiny() is only described: lib("name", File).tiny() calls it
+Vec cannot be made from string
+cannot load the library nowhere
+build/ffi has no function nothing
+lib:1: Unknown is not a known type
+greet(): argument 1: a pointer cannot be made from float
+7
+[108870,{"x":100,"y":4950},{"x":0,"y":0}][462909.5,{"x":300,"y":44850},{"x":0,"y":0}]25250 128 does not fit in int8_t 128 34112 90900 100800

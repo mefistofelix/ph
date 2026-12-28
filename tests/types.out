@@ -1,0 +1,26 @@
+abababab 42 6
+B only C, B is C array B
+121 {"k":[{"n":1},{"n":6}]}{"k":[{"n":1},{"n":1}]}
+after {"k":[{"n":100},{"n":6}]}
+114 13 101 12
+8 A
+2[0,1,2,2][0,1,2,2][0]
+[0,1,2,2,3,3]
+{"a":{"b":["deep"]}}
+2
+{closure}(): argument 1 must be passed with ref
+strlen(): argument 1 is not ref
+int has no method nothing
+cannot write an element into int
+200010000
+13 {"x":[0,13],"y":[12]}{"x":[11,13],"y":[12]} 14
+{"x":[0,13],"y":[12,9]}
+{"c":0,"in":[{"a":1,"b":42},{"a":-7,"b":4}],"v":{"list":["1!",2]},"d":2.5,"u":16909060,"bytes":[4,3,2,1],"cb":0}
+{"c":0,"in":[{"a":1,"b":2},{"a":0,"b":4}],"v":{"list":[1]},"d":2.5,"u":0,"bytes":[0,0,0,0],"cb":0}
+ne eq 4 7 0
+null[{"a":0,"b":42},{"a":-7,"b":4}]
+49 In
+{"a":-7,"b":9,"extra":{"deep":1}}{"a":-7,"b":9,"extra":{"deep":2}}
+extra fields cannot be stored inside another layout
+{"a":0,"b":1} In cannot be made from string 40000 does not fit in short {"a":1,"b":2,"q":1}
+a=1 b=2 q=1 620{"a":2,"b":3,"q":1}

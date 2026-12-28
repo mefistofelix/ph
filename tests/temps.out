@@ -1,0 +1,26 @@
+0 8 -1 0 0 0 0 0 0 0
+1 9 -2 2 0 -9223372036854775808 0 0 0 0
+3 -1 0 -2 -1 -9223372036854775808 -1 0 -1 -1
+1 13 -6 10 2 -9223372036854775808 0 0 0 0
+0 -9223372036854775800 9223372036854775807 0 -4611686018427387904 0 -1 0 -1 -1
+2 14 -7 12 3 0 0 0 0 0
+3 11 -4 6 1 -9223372036854775808 0 0 0 0
+1 9 -2 2 0 -9223372036854775808 0 0 0 0
+0 8 -1 0 0 0 0 0 0 0
+ArithmeticError: negative shift
+ArithmeticError: negative shift
+TypeError: the string "x" is not a number
+TypeError: arithmetic on array
+TypeError: number out of integer range
+0101100101 [false,true,false,true,true,false]
+1100010101 [true,true,false,false,false,true]
+0011010110 [false,false,true,true,false,true]
+0101100101 [false,true,false,true,true,false]
+0101100101 [false,true,false,true,true,false]
+1100010101 [true,true,false,false,false,true]
+0000010100 [false,false,false,false,false,true]
+53269 53269 53269 deep arr missing str1x 1 str1y str11str12 str1 str1! deep1 [1,[2]] both
+m1! none 5
+[1,[2]]{"n":["deep1"]}str1zstr1
+[-1,1.5,2,2.5,3,9]["apple","apple","figs","pear"]
+!-0 !-1 !<-1 !<-1 !-0 !-0 !-0 !-0 !<-1 !<-1 !-1 !-1 !-1 =-0 

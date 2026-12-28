@@ -1,0 +1,25 @@
+[86400]
+[3.5]
+[3]
+[-1]
+[-4]
+[true]
+[12.5]
+["12x0.5"]
+[9.223372036854776e+18]
+[19]
+[true]
+[false]
+[4]
+["yes"]
+[-1]
+[false]
+DivisionByZeroError: division by zero
+DivisionByZeroError: modulo by zero
+ArithmeticError: negative shift
+TypeError: the string "a" is not a number
+TypeError: the string "b" is not a number
+65aba6
+5a10.51once1
+the string "a" is not a number
+10

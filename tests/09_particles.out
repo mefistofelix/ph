@@ -1,0 +1,13 @@
+5 Vec2
+(4, 5)
+20
+p0 (0, 0) -> (2, 0)
+p1 (1, 2) -> (3, 2)
+p2 (2, 4) -> (4, 4)
+{"pos":{"x":4,"y":4},"vel":{"x":0.5,"y":0},"mass":0,"color":[0,0,255],"tag":"p2","bits":{"i":0,"f":0}}
+1065353216
+{"x":4,"y":5,"label":"home"}
+300 does not fit in uint8_t
+Vec2 has no field z
+Particle[3] has no element 9
+"too long a tag" does not fit in char[8]

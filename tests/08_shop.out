@@ -1,0 +1,9 @@
+cart of 5, total 31
+  2 x Book (12.5 EUR)
+  3 x Pen (2 EUR)
+31 231
+order 1, now 0 items
+the cart is empty; still a Cart
+quantity must be positive; still 5 items
+printable not a cart
+{"product":{"id":"p1","name":"Pen","price":2},"qty":103}

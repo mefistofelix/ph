@@ -1,0 +1,3 @@
+<? require "model.ph" as Blog ?>
+<h1><?= $title ?></h1>
+<? $title = "changed only here"; foreach (Blog.all() as $p) include "row.phtml" ?>
