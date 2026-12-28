@@ -4771,14 +4771,20 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
     for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *pc == head && *r <= at;
     Op made = NULL;
     for (int peel = 1; peel >= 0 && !made; peel--) {
+#ifdef PH_IRDEBUG
+        u64 t0 = __builtin_ia32_rdtsc();
+#endif
         bool ok = ir_analyze(vm, f, l, peel);
+#ifdef PH_IRDEBUG
+        u64 t1 = __builtin_ia32_rdtsc();
+#endif
 #ifdef PH_IRDEBUG
         if (ok && getenv("PH_IRLOG")) { printf("%s:%u\n", f->name, l->start); ir_show(); }
         static int count; if (getenv("PH_IRMAX") && ++count > atoi(getenv("PH_IRMAX"))) ok = false;
 #endif
         if (ok) made = ir_code_of(v);
 #ifdef PH_IRDEBUG
-        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s version %u try %u, %u blocks, %u stencils\n", f->name, l->start, made ? "made" : g.why, (u32)(v - l->ver), v->tries, m.nb, m.no);
+        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s version %u try %u, %u blocks, %u stencils, %u spots, %u steps, optimizer %u code %u kcycles\n", f->name, l->start, made ? "made" : g.why, (u32)(v - l->ver), v->tries, m.nb, m.no, g.ns, g.steps, (u32)((t1 - t0) / 1000), (u32)((__builtin_ia32_rdtsc() - t1) / 1000));
 #endif
         ir_free();
     }

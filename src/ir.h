@@ -438,24 +438,31 @@ enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN, E_
 typedef struct { u8 op, size, cls, real, want; int out, a, b, off; At *at; Ins *pc; const Inst *in; int *args; } Eff;
 typedef struct Spot { At *at; Block *b; u32 bi, id, n; bool todo, head, live; Edge out[2], **in; u32 nin, cin; State *st, *met; Phi *phi; u32 nphi, cphi; Eff *eff; u32 neff; struct Blk *blk; } Spot; // a block in one copy of its operation
 static struct {
-    Vm *vm; Fn *f; Loop *l; void *mem; u8 *room; size_t left;
+    Vm *vm; Fn *f; Loop *l; void **mem, **big; u8 *room; size_t left;
     Nod *n; int nn, cn; int hash[8192];
     At *ats[1024]; int nat; Spot **s; u32 ns, cs, nid;
     bool ok, peel; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
+    u32 steps;
+    State *last;
     State now; Fact m[FACTS + 8]; Know k[KNOWS + 8];
 } g;
 static bool ir_fail(const char *why) { if (g.ok) g.why = why; return g.ok = false; }
-static void *ir_room(size_t n) {
+enum { ROOM = 1 << 18 };
+static struct { void **mem; u32 n; } ir_kept; // memory of the last time: new pages cost more than the work done in them
+static void *ir_raw(size_t n) {
     n = (n + 15) & ~(size_t)15;
     if (n > g.left) {
-        size_t z = n > 1 << 18 ? n : 1 << 18;
-        void **p = calloc(1, z + 16);
-        *p = g.mem; g.mem = p; g.room = (u8 *)(p + 2); g.left = z;
+        void **p = n <= ROOM ? ir_kept.mem : NULL;
+        if (p) { ir_kept.mem = *p; ir_kept.n--; } else p = malloc((n > ROOM ? n : ROOM) + 16);
+        void ***list = n > ROOM ? &g.big : &g.mem;
+        *p = *list; *list = p;
+        g.room = (u8 *)(p + 2); g.left = n > ROOM ? n : ROOM;
     }
     void *r = g.room;
     g.room += n; g.left -= n;
     return r;
 }
+static void *ir_room(size_t n) { return memset(ir_raw(n), 0, n); }
 static int ir_node(int op, bool real, int a, int b, i64 k, int bits, int cls) {
     u32 h = (u32)(((u64)k * 0x9E3779B97F4A7C15ull ^ (u64)a * 0xC2B2AE3D27D4EB4Full ^ (u64)b * 0x165667B19E3779F9ull ^ (u64)(op * 2 + real) * 0x27D4EB2F165667C5ull) >> 51);
     for (int i = g.hash[h]; i; i = g.n[i].next) { Nod *n = g.n + i; if (n->op == op && n->a == a && n->b == b && n->k == k && n->real == real) return i; }
@@ -592,20 +599,29 @@ static void ir_test(int c, int val) { // a condition is now known, and what foll
     ir_know(&g.now, c, ir_num(val));
     if (N(c).op == IR_EQ && val && ir_isk(N(c).b) && !ir_isk(N(c).a)) ir_know(&g.now, N(c).a, N(c).b);
 }
+static bool ir_same(const State *a, const State *b);
 static State *ir_freeze(void) {
-    State *s = ir_room(sizeof *s);
+    if (g.last && ir_same(g.last, &g.now)) return g.last;
+    State *s = g.last = ir_raw(sizeof *s);
     *s = g.now;
-    s->m = memcpy(ir_room(s->nm * sizeof(Fact)), g.now.m, s->nm * sizeof(Fact));
-    s->k = memcpy(ir_room(s->nk * sizeof(Know)), g.now.k, s->nk * sizeof(Know));
+    s->m = memcpy(ir_raw(s->nm * sizeof(Fact)), g.now.m, s->nm * sizeof(Fact));
+    s->k = memcpy(ir_raw(s->nk * sizeof(Know)), g.now.k, s->nk * sizeof(Know));
     return s;
 }
-static void ir_thaw(const State *s) {
+static void ir_thaw(State *s) {
+    g.last = s;
     memcpy(g.m, s->m, s->nm * sizeof(Fact)); memcpy(g.k, s->k, s->nk * sizeof(Know));
     g.now = *s; g.now.m = g.m; g.now.k = g.k;
 }
+static bool ir_equal(const void *a, const void *b, size_t n) { // zig's memcmp goes byte by byte
+    const u32 *p = a, *q = b, *end = p + n / 4;
+    for (; p + 8 <= end; p += 8, q += 8) { u32 d = 0; for (int i = 0; i < 8; i++) d |= p[i] ^ q[i]; if (d) return false; }
+    for (; p < end; p++, q++) if (*p != *q) return false;
+    return true;
+}
 static bool ir_same(const State *a, const State *b) {
-    return a->nm == b->nm && a->nk == b->nk && a->nlate == b->nlate && a->spent == b->spent && !memcmp(a->m, b->m, a->nm * sizeof(Fact)) && !memcmp(a->k, b->k, a->nk * sizeof(Know))
-        && !memcmp(a->late, b->late, a->nlate * sizeof(Fact));
+    return a == b || (a->nm == b->nm && a->nk == b->nk && a->nlate == b->nlate && a->spent == b->spent && ir_equal(a->k, b->k, a->nk * sizeof(Know))
+        && ir_equal(a->m, b->m, a->nm * sizeof(Fact)) && ir_equal(a->late, b->late, a->nlate * sizeof(Fact)));
 }
 
 // Copies of instructions, and the ways between them.
@@ -695,7 +711,7 @@ static void ir_send(u32 side, At *to, u32 bi) { // the way out of the current sp
         for (u32 q = 0; q < i->n; q += 2) if ((u32)i->a[q + 1].k == from->b->text) { phi[j] = ir_as(ir_arg_of(g.at, i->a + q), i->flag & REAL && i->a[q].id < 0); break; }
     }
     e->on = true;
-    if (e->to == t && ir_same(e->st, &g.now) && (!n || !memcmp(e->phi, phi, (size_t)n * sizeof(int)))) return;
+    if (e->to == t && ir_same(e->st, &g.now) && (!n || ir_equal(e->phi, phi, (size_t)n * sizeof(int)))) return;
     if (e->to && e->to != t) ir_unlink(e);
     if (!e->to) {
         if (t->nin == t->cin) { Edge **old = t->in; t->in = ir_room((t->cin = t->cin ? t->cin * 2 : 4) * sizeof *t->in); if (old) memcpy(t->in, old, t->nin * sizeof *old); }
@@ -1084,7 +1100,8 @@ end:
     s->neff = g.neff;
 }
 static void ir_free(void) {
-    for (void **p = g.mem, **q; p; p = q) { q = *p; free(p); }
+    for (void **p = g.mem, **q; p; p = q) { q = *p; if (ir_kept.n < 32) { *p = ir_kept.mem; ir_kept.mem = p; ir_kept.n++; } else free(p); }
+    for (void **p = g.big, **q; p; p = q) { q = *p; free(p); }
     free(g.n); free(g.s);
 }
 static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
@@ -1100,14 +1117,13 @@ static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
     Spot *s = ir_spot(ir_go(NULL, w, l->start), 0);
     s->in = ir_room(4 * sizeof *s->in); s->cin = 4; s->nin = 1; s->in[0] = &in;
     s->todo = true;
-    u32 steps = 0;
     for (bool more = true; more && g.ok; ) {
         more = false;
         for (u32 i = 0; i < g.ns && g.ok; i++) if (g.s[i]->todo) {
             Spot *x = g.s[i];
             x->todo = false; more = true;
             ir_block(x);
-            if (++steps > 40000) ir_fail("it never settles");
+            if (++g.steps > 40000) ir_fail("it never settles");
             while (i < g.ns && g.s[i] != x) i++;
         }
     }
