@@ -297,6 +297,18 @@ Without an active loop a function that would suspend, like `sleep` or reading a 
 | Descriptors **and** callbacks | With a descriptor the kernel wakes us, with no thread; a callback is the general case, because most libraries show no descriptor. Both end in the queue | Only one of the two |
 | A synchronous call stops everybody | `MessageBox`, a file dialog, any C function that returns only when it is over: one uses the asynchronous form, or `blocking` | A trick for each kind of dialog |
 
+**In reserve: a macro on the one place where libuv waits.** libuv sleeps in a single call on each system, so when it is compiled that call can be given another name, and it is our function that waits,
+for libuv and for all the rest:
+
+| | The call (libuv 1.52.1) | |
+|---|---|---|
+| Windows | `GetQueuedCompletionStatusEx`, `win/core.c:476` | tried with `-DGetQueuedCompletionStatusEx=ph_uv_take`: timers, processes, DNS, directories, window messages in one wait |
+| Linux | `epoll_pwait`, `unix/linux.c:1451` | not tried |
+| macOS, BSD | `kevent`, `unix/kqueue.c:270` | not tried. The other six calls of `kevent` only register: the macro must leave them alone (they ask for no events) |
+
+It is not used because libuv as it is does the same, also one that is already in the system, and is only 1 or 2 µs slower. It would be the way out if on Windows waiting on the queue
+in `uv_loop_t` stopped working, since that is not documented. Where the system loops it does not help: there nobody but the system may wait.
+
 ### Who loops, on each system
 
 A loop gets into another with three things: a descriptor to watch, a deadline, and a function that goes on without waiting (for libuv `uv_backend_fd`, `uv_backend_timeout`, `uv_run` with
@@ -347,15 +359,15 @@ wants all its calls from the same thread gets one for itself.
 ### Tried
 
 Six libraries at once: a socket, the timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool; 110,091 events. On Windows with a
-window, on Linux in GTK 3, on macOS 26 and in the iOS simulator in `CFRunLoop`: none lost, twice, or out of order, all on the main thread. The GUI waited 11 ms at most in GTK, 19 on iOS, 32 on
-Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK also three downloads of curl, and a dialog of a coroutine while the others go on. Nothing runs in 500 ms with nothing to do.
+window, on Linux in GTK 3, on macOS 26 and in the iOS simulator in `CFRunLoop`: none lost, twice, or out of order, all on the main thread. The GUI waited 11 ms at most in GTK, 12 on iOS, 32 on
+Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK and on macOS also three downloads of curl; there and on iOS a dialog of a coroutine while the others go on. Nothing runs in 500 ms with nothing to do.
 
-| Times in µs | Windows | Linux (WSL) |
-|---|---:|---:|
-| one byte back and forth, libuv alone | 35 to 36 | 43 to 44 |
-| the same, in the loop of the GUI | 38 to 39 | 44 to 47 |
-| `ph_done` from another thread and back, `wake` is `uv_async_send` | 6 to 9 | 42 |
-| the same, `wake` is `PostMessage` or `g_idle_add` | 11 to 12 | 43 |
+| Times in µs | Windows | Linux (WSL) | macOS (virtual) | iOS (simulator) |
+|---|---:|---:|---:|---:|
+| one byte back and forth, libuv alone | 35 to 36 | 43 to 44 | | |
+| the same, in the loop of the GUI | 38 to 39 | 44 to 47 | | |
+| `ph_done` from another thread and back, `wake` is `uv_async_send` | 6 to 9 | 42 | 7 | 12 |
+| the same, `wake` is the one of the GUI | 11 to 12 | 43 | 9 | 5 |
 
 Not tried: Android, Qt, a window moved with the mouse (only with the keyboard), Turso (there was a thread in its place), a real iPhone.
 
