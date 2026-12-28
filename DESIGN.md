@@ -284,20 +284,59 @@ ours (an epoll or kqueue inside another, `timerfd` or `EVFILT_TIMER`); on Window
 |---|---|
 | Nobody else | We do |
 | Win32 | We do, with `MsgWaitForMultipleObjectsEx`: messages and handles together |
-| macOS, iOS | Its run loop: our kqueue in a `CFFileDescriptor`, in the common modes |
+| macOS, iOS | Its run loop: `CFFileDescriptor` in the common modes. **Not working yet**: with a kqueue inside ours it woke twice, then never again |
 | Android | Its looper: our epoll with `ALooper_addFd` |
 | GLib, Qt, any loop that takes a descriptor | That loop |
 
 One adapter for each row, a few lines. Any other host calls `ph_run` when our descriptor is ready.
 
+How something of a library makes our descriptor ready. There are four ways, and in all of them the main thread is only woken by something that happened.
+
+| The library | What we put in our descriptor | Example |
+|---|---|---|
+| has a loop, and shows its descriptor | that descriptor | libuv, any epoll or kqueue |
+| has no loop: it says which sockets to look at, and when to call it | its sockets, through `uv_poll`, and its deadline | curl (`curl_multi_socket_action`), libpq, c-ares |
+| shows nothing: it has threads of its own, or it blocks | the bell, that `ph_done` rings from any thread | tokio, Turso, audio, a `blocking` call |
+| never tells: no descriptor, no callback, no call that waits | the same bell: a thread of the pool calls it every few ms, and rings when there is something [decided] | few, and old |
+
+**Layers [proposed].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does not know who rang.
+
+| Layer | What it knows |
+|---|---|
+| a library, through its callback or its `.ph` file | only `ph_done(ticket, value)`, from any thread |
+| the core of ph | tickets, the queue, and one function `ring()` it was given. It does not know libuv |
+| the loop | libuv: `ring` is `uv_async_send`, sockets are `uv_poll`, then timers and processes |
+| the host | watch this descriptor, and call me at that time |
+
+`uv_async_send` cannot take the place of `ph_done`: it carries no value, and many calls may become one. As a bell it is as fast as the ones of the system, and there is no code for
+each of them. Its handle must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
+
+Six libraries at once on Windows and in GTK (a socket, timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool), 110,091 events:
+none lost, twice, or out of order, all on the main thread; the GUI waited 11 ms at most in GTK, 32 on Windows, where its own timer takes 16.
+
+**A callback of ours, given to any library [proposed].** The function that C receives is always the same, and does one of three things:
+
+| Who calls it | What it does |
+|---|---|
+| the main thread, during a call of ours (`qsort`) | runs the ph function at once; it cannot suspend |
+| another thread, and nobody wants a result | copies the arguments, puts them in a queue, rings, returns. No ph code on that thread |
+| another thread, and the library wants a result, or passes a pointer that is only good now | the same, then that thread waits for the answer of the main one |
+
+- One ring for all that is in the queue. The main thread takes 512 of them, then the GUI has its turn: without this limit threads that never stop kept it for hundreds of ms.
+- A ticket has a number that changes each time it is used: completed twice, or when nobody waits any more, it is ignored.
+- **It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `blocking`.
+- A library that wants all its calls from the same thread gets one of the pool for itself.
+
 1. **What a source calls never runs ph code**: it only marks a coroutine as ready, and it runs when all sources are done. `uv_run` cannot be inside itself,
-   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on (GLib needs a second source as long as that lasts).
+   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on (on GLib with `g_source_set_can_recurse`).
 2. The next deadline is set *before* running coroutines, for the same reason.
 3. After a few turns it goes back to the GUI even if there is more to do, and leaves our descriptor ready, to be called again.
 4. While a window is moved, or a menu or a dialog is open, Windows is in a loop of its own, that hands over to the window: `WM_ENTERIDLE` when a menu or a dialog has nothing
    to do, `WM_ENTERSIZEMOVE` and `WM_WINDOWPOSCHANGED` when a window is moved. There we do the same wait as always, until there is a message for that loop.
 5. **A synchronous call stops everybody [decided]**: `MessageBox`, a file dialog, any C function that returns only when it is over. Use the asynchronous form, or `blocking`.
-6. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
+6. Every call from the GUI into ph, such as the handler of a click, ends with `ph_run`: libuv tells the kernel about a new socket only when it runs, so without it nobody
+   would ever be woken. And `uv_update_time` comes before starting a timer, or a `sleep` counts from the last time libuv has run.
+7. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
 
 **Threads only for what blocks**: a C function called with `blocking`, and the ones of libuv for files and DNS. They start when they are first used, never run ph
 code, and complete a ticket with `ph_done`. So does a library with threads of its own.
@@ -315,7 +354,7 @@ process, a coroutine that opens a dialog (a loop inside) while the others go on.
 | the same, with a thread that waits | 44 | 58 |
 
 Rule 4 on Windows: with a window being moved, a menu or a dialog, a wake-up from another thread is seen after 10 to 150 µs. Tried by moving with the keyboard, not with the mouse.
-macOS, iOS and Android were not tried.
+Android was not tried.
 
 ## 10. FFI [first version done]
 
