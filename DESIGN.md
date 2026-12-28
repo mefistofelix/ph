@@ -270,12 +270,13 @@ its state can be saved.
 **A loop is a source [proposed].** Whatever has something to wait for gives three things, the same on every system, and libuv is one like the others:
 
 ```c
-typedef struct { void *x; Handle (*handle)(void *); int (*timeout)(void *); void (*run)(void *); } Source;
+typedef struct { void *x; Handle (*handle)(void *); int (*deadline)(void *); void (*run)(void *); } Source;
 ```
 
-what it waits on (a descriptor, or a HANDLE), until when, and: go on without waiting.
+what it waits on (a descriptor, or a HANDLE), when its next timer ends if it has one, and: go on without waiting.
 
-**Everything is on the main thread [decided].** There is one wait, for all of them: who gets ready does its work, then we wait for any of them again. No
+**Everything is on the main thread [decided].** There is one wait, for all of them: who gets ready does its work, then we wait for any of them again.
+**Only events make them take turns**: no time slices, no timer that goes to look. A deadline is an event too, a `sleep` that ends, and with no timers there is none. No
 thread waits for us, because on macOS, iOS and Android the main one is all a GUI gives. On Unix the sources and the next deadline go in one descriptor of
 ours (an epoll or kqueue inside another, `timerfd` or `EVFILT_TIMER`); on Windows they are a list of handles, one of them a high resolution timer.
 
@@ -290,12 +291,13 @@ ours (an epoll or kqueue inside another, `timerfd` or `EVFILT_TIMER`); on Window
 One adapter for each row, a few lines. Any other host calls `ph_run` when our descriptor is ready.
 
 1. **What a source calls never runs ph code**: it only marks a coroutine as ready, and it runs when all sources are done. `uv_run` cannot be inside itself,
-   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on.
+   while a coroutine may open a dialog, that has a loop inside: there `ph_run` is called again, and the other coroutines go on (GLib needs a second source as long as that lasts).
 2. The next deadline is set *before* running coroutines, for the same reason.
-3. After a few turns it goes back to the GUI even if there is more to do.
-4. While Windows is in a loop of its own (a window that is dragged, a menu, a dialog) nobody waits for our handles: a window timer of 10 ms calls `ph_run`, and it is there only
-   as long as that lasts.
-5. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
+3. After a few turns it goes back to the GUI even if there is more to do, and leaves our descriptor ready, to be called again.
+4. While a window is moved, or a menu or a dialog is open, Windows is in a loop of its own, that hands over to the window: `WM_ENTERIDLE` when a menu or a dialog has nothing
+   to do, `WM_ENTERSIZEMOVE` and `WM_WINDOWPOSCHANGED` when a window is moved. There we do the same wait as always, until there is a message for that loop.
+5. **A synchronous call stops everybody [decided]**: `MessageBox`, a file dialog, any C function that returns only when it is over. Use the asynchronous form, or `blocking`.
+6. When nobody waits for anything it returns; libuv with nothing to do says 0 and not "for ever", so it has to be asked first.
 
 **Threads only for what blocks**: a C function called with `blocking`, and the ones of libuv for files and DNS. They start when they are first used, never run ph
 code, and complete a ticket with `ph_done`. So does a library with threads of its own.
@@ -312,6 +314,7 @@ process, a coroutine that opens a dialog (a loop inside) while the others go on.
 | everything in the loop of the GUI | 38 to 39 | 44 to 47 |
 | the same, with a thread that waits | 44 | 58 |
 
+Rule 4 on Windows: with a window being moved, a menu or a dialog, a wake-up from another thread is seen after 10 to 150 µs. Tried by moving with the keyboard, not with the mouse.
 macOS, iOS and Android were not tried.
 
 ## 10. FFI [first version done]
