@@ -67,9 +67,15 @@ enum { SMALL = 0 }; // leave every block to the sanitizer
 enum { SMALL = 320 }; // up to a list of 16 elements
 #endif
 static void *take(Vm *vm, size_t size) { // size is a multiple of 16
-    Room *p = size <= SMALL ? vm->spare[size / 16] : NULL;
-    if (!p) return mem(vm, NULL, size);
-    vm->spare[size / 16] = p->next;
+    if (size > SMALL) return mem(vm, NULL, size);
+    Room **spare = vm->spare + size / 16, *p = *spare;
+    if (!p) { // many at once: they are near each other, in order, and the next ones are taken without coming here
+        enum { MANY = 1 << 14 };
+        GROW(vm, vm->own, vm->nown);
+        u8 *all = vm->own[vm->nown++] = mem(vm, NULL, MANY);
+        for (size_t i = MANY / size; i--;) { Room *b = (Room *)(all + i * size); b->next = p; p = b; }
+    }
+    *spare = p->next;
     vm->live++;
     return p;
 }
@@ -4301,9 +4307,9 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     drop(vm, vm->cell);
     for (u32 i = 0; i < vm->nstate; i++) drop(vm, vm->state[i]);
     unmem(vm, vm->state);
-    while (vm->nob) unmem(vm, vm->ob[--vm->nob]);
+    while (vm->nob) drop(vm, STR(vm->ob[--vm->nob]));
     unmem(vm, vm->ob);
-    unmem(vm, vm->out);
+    drop(vm, STR(vm->out));
     for (u32 i = 0; i < vm->nfns; i++) {
         Fn *f = vm->fns[i];
         for (u32 j = 0; j < f->nk; j++) drop(vm, f->k[j]);
@@ -4323,12 +4329,11 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     unmem(vm, vm->fns);
     unmem(vm, vm->stack);
     i64 live = vm->live;
-    for (u32 i = 0; i < 21; i++) for (Room *p = vm->spare[i], *nx; p; p = nx) { nx = p->next; free(p); }
     free(vm);
     return live;
 }
 static void finish(Vm *vm) { // flushes the buffers left open
-    while (vm->nob) { Str *s = vm->out; vm->out = str_add(vm, vm->ob[--vm->nob], s->s, s->len); unmem(vm, s); }
+    while (vm->nob) { Str *s = vm->out; vm->out = str_add(vm, vm->ob[--vm->nob], s->s, s->len); drop(vm, STR(s)); }
     flush(vm);
     fflush(stdout);
 }
