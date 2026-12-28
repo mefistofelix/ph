@@ -1984,8 +1984,7 @@ static Value c_unary(Parser *p) {
     return INT(0); // in an #if
 }
 static bool compute(Vm *vm, int op, Value *v, Value *a, Value *b) { // *v = a op b, by the operation the program would run. False: it is an error
-    Ins *volatile none = NULL; // not a piece of a loop: the slow paths are needed
-    Ins *pc = none;
+    Ins *pc = NULL;
     int e = 1;
     switch (op) {
 #define F(name) case O_##name: e = op_##name(vm, vm->r, pc, v, a, b); break;

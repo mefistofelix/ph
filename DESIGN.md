@@ -27,106 +27,70 @@ Native functions that call back into ph (`array_map`, `usort`) are written in ph
 calling a ph callback that suspends. It needs a separate native stack (fcontext), and that coroutine cannot be saved
 until the C call returns.
 
-## 3. One source, three forms [done on Windows x64]
+## 3. One source, three forms [done on x86-64, Windows and Linux]
 
-Each operation is one inline C function in `ph.h`.
+Each operation is one inline C function in `ph.h`, `op_X`. Nothing else says what an operation does: clang compiles it in three
+ways, and every form of the program comes from one of them.
 
-- **Interpreter**: one handler per operation, chained by tail calls. `Ins` holds the handler's address.
-- **JIT**: `ph.c` is compiled a second time with `-DPH_STENCIL` to an ELF object, embedded with `#embed`. At startup a
-  small reader finds the stencils; to compile a function, their bytes are copied and the operands filled in. The only
-  effect is that `Ins.fn` now points to native code, so interpreted and native code mix freely.
-- **AOT**: `ph build` writes C that calls the same functions with constant operands. The program's source is embedded
-  and parsed again at startup to get constants and tables.
-  Loops in registers are the same lists of pieces the JIT uses, written as C.
+| `op_X` compiled as | gives |
+|---|---|
+| C, chained by tail calls | the **interpreter**: `Ins` holds the address of its handler |
+| machine code to be copied (`build/stencil.o`) | the **plain JIT**: the bytes of each operation, with the operands filled in |
+| clang's own IR, as text (`build/ir.ll`) | the **optimizer** (`src/ir.h`), whose result becomes machine code in the JIT and C in an executable |
 
-The JIT is x86-64 only for now; elsewhere the interpreter runs. iOS does not allow a JIT in distributed apps.
-AOT needs Zig on the machine that builds, never on the one that runs.
+- All of them do `pc->fn(vm, r, pc)`, so interpreted, copied and optimized code call each other without knowing it.
+- `ph build` writes C: every function as calls to `op_X` with constant operands, and its hot parts as the optimizer left them. The
+  source of the program is embedded and parsed again at startup, to get constants and tables.
+- The JIT is x86-64 only for now; elsewhere the interpreter runs. iOS does not allow a JIT in distributed apps.
+  AOT needs Zig on the machine that builds, never on the one that runs.
 
-### Loops in registers [done in the JIT and in AOT]
+LuaJIT 3.0 plans the same principle, one definition for interpreter and compiler (LuaJIT issue 1092). There the common definition is a new
+IR; ours is C, and clang makes the IR.
 
-LuaJIT 3.0 plans the same principle: one definition for interpreter and compiler, to avoid semantic mismatches, through
-a single executable IR (LuaJIT issue 1092). Ours is `op_X`.
+### The optimizer [done, JIT and AOT]
 
-- A hot loop gets a second version while it runs, for the types it has at that moment. It is made of **pieces**: the same
-  `op_X`, compiled on local values of a known type. 6 integers or bools and 8 doubles stay in machine registers.
-- The slow path of an operation means "leave": registers go back to the frame and the normal version runs the same
-  instruction again. A piece writes nothing before leaving, so no state has to be rebuilt and no rule is written twice.
-- The loop is entered only from its jump back, through `Ins.fn` of its first instruction. No machine code is patched.
-- A loop that leaves too often, or changes types too often, goes back to the normal version for good.
-- Inside: numbers and bools, conditions, `foreach`, `==` between strings, and **accesses**: a variable followed by up to 8
-  keys that ends on a number or a string, whether it goes through arrays, layouts or both.
-- **What is found along the path is a view**, made from the one before it: `$l`, `$l[$i]`, `$l[$i].pos`. It points to an element
-  and to what is inside it: the elements of an array, a record, or the memory of a layout. All the accesses that begin with
-  the same keys share it, so `$l[$i]` is checked once, however many fields are used.
-- If its keys do not change in the loop, a view is made on the way in. Otherwise it is made where it is first needed, and
-  again after one of its keys is written. Where a jump arrives, all of them are made again when needed. There is no
-  limit on how many paths a loop mixes, except 24 views.
-- A field of a record is looked for where the record seen when compiling had it, then by name.
-- **A variable can be a name.** `$p = $l[$i]` and `foreach ($l as $p)` copy nothing in the loop: `$p` is a view that moves to the
-  element. It is not counted, and becomes a value again on the way out, like a borrowed string. This holds only if the loop
-  writes neither to `$p` nor to where it comes from; otherwise a real copy is needed and the loop stays out of the registers.
-- A view cannot go stale, by construction: a piece never allocates, frees or separates an array. What needs that leaves
-  the loop and comes back through the way in, which makes the views again. No rule about aliasing is needed.
-- **Strings are borrowed**: since nothing is released inside a loop, a register holds the pointer without counting it. On
-  the way out the strings are counted first, then what the variables held before is released.
-- `foreach` on a packed array is a view plus a position in a register.
-- **Small functions are copied into the loop**, methods and `ref` arguments included. The registers of a call are already a
-  window above those of the caller, so instructions only shift and arguments are in place. Frames are made only when the loop is
-  left inside a function. Not copied: functions that call themselves, more than 4 levels of calls, more than 64 instructions, `try`, closures with captures.
-- **Calls to C** (`$lib.f()`) stay in the loop when arguments are numbers, handles, constant text or layouts. Everything that can
-  fail is checked before the call, because a call cannot be repeated.
-  The piece calls C directly, with the registers in use kept above the frame. In AOT this needs `--run`. A result of type `size_t`, `uint64_t` or pointer is not done yet.
-- Not yet: concatenation, new arrays, native functions such as `count`, `state` variables, loops that contain a `foreach`,
-  more variables than registers. One such operation excludes the whole loop, but not the loops inside it.
-- **One list, two forms.** The compiler of loops makes a list of pieces: which one, on which registers, where it jumps. A piece is
-  written once, in `ph.h`, and calls the same `op_X`. The JIT copies the machine code of the pieces; AOT writes the list as C, where
-  they are inline functions on local variables, and clang optimizes the loop as a whole. What improves the list improves both.
-  One function, `loop_ins`, knows for each instruction both the type of its result and its pieces; tables pair the operations with
-  the pieces. Loops and whole functions share one allocator of registers, by the span in which a variable is needed.
-- **AOT has no values to look at.** `ph build --run` runs the program first, with the JIT, and takes the lists it made. Without
-  `--run` types come from what is declared and from what is assigned before the loop. A wrong guess costs speed, never the result:
-  the way in checks, as in the JIT, and the normal code runs.
-- What a list knows only for today (addresses, types, functions) is written as where to find it, and is filled in at startup.
-- **A loop keeps up to 4 versions, in a chain**, one for each way the data was. Where the last cannot get in, the one before it
-  tries, and in the end the normal code.
+It knows almost nothing about ph: which kinds of memory never overlap, and which registers an instruction reads. It sees loads,
+stores, tests and calls of C, and follows six rules:
 
-### Constants and shapes [done, all three forms]
+1. Variables, arrays and fields are memory. What is known of memory is not read again, and what is written waits until somebody can look.
+2. What is known follows the ways through the code. Where two meet, only what both know stays.
+3. A loop has one turn of its own before it. What does not change is found there, and the loop begins knowing it.
+4. A way never seen is an exit. It is added when it turns out to be used.
+5. What is not understood is called as it is, after writing everything back; what it may have changed is forgotten.
+6. A value without a register stays in memory.
 
-- What is known when compiling is computed there, by the same `op_X`. If it is an error it stays for the program to run. A number
-  on the left of a commutative operation or of a comparison moves to the right, where instructions have room for it.
+What other engines do with a pass each follows from these: checks made once, headers of arrays read once, fields without a search,
+counters of copies that cancel out, small functions copied into the loop, strings that are not counted.
+
+**To make something fast, its common path is written inside `op_X`** and the rare one is a call. The optimizer is not touched.
+Calls to C are an example: the simple ones are a few lines of the operation (`c_easy`), and all three forms got them at once.
+
+- **A region** is what is compiled as a whole: a loop, or a function, or what comes after a call up to the next loop. Functions
+  that call themselves or each other need no case of their own.
+- **What it compiles for** is what it sees. When a region is hot, its operations run once step by step, in the IR, noting which ways they
+  take. Up to 4 versions are kept, one for each kind of data met on the way in.
+- **An exit** puts registers back in the frame and goes on in the plain code, at the same instruction. One used often gets its code.
+- **There are no hidden classes.** A constant key remembers where it was found last; that memory is a number for the optimizer, so records made
+  in the same way cost one comparison.
+- **Machine code**: `src/micro.h` is a table of about 80 small operations in C. Clang compiles each one for every choice of registers, so
+  there is no encoder: allocating registers is choosing which one to copy. Nothing there is about x86 except a few shifts.
+- **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, the guess comes
+  from what clang calls likely in the C and from the types that are declared, or always the same where they are assigned. A wrong guess costs speed,
+  never the result: the same tests are there, and the plain code runs.
+- What is an address in this process is written as how to find it, and is found at startup.
+
+Known limits: a record created and dropped in the same turn is still created; a small call to C costs 2 to 3 ns more than in LuaJIT, for it
+goes through one common function; methods and layouts on parameters without a type are slow in executables built without `--run`.
+
+Random programs, compared with the plain interpreter, found errors that the tests written by hand had missed.
+
+### Constants and types [done, all three forms]
+
+- What is known when parsing is computed there, by the same `op_X`. If it is an error it stays for the program to run.
 - A record written as a literal is a constant with holes: it is copied, then the holes are filled.
-- There are no hidden classes. A constant key remembers where it was found last: records made in the same way have it in the same
-  place, so one comparison replaces the search. A wrong guess costs the usual search and nothing has to be undone.
-
-Random programs, compared with the plain interpreter, found errors that the hand-written tests had missed.
-
-### Specialization by types and shapes [done]
-
-A loop is compiled for the types it finds, or that are declared. A function copied into a loop is specialized at each place that calls
-it. Arrays with keys in a different order cost nothing. 2 million turns in the JIT:
-
-| the same loop receives | always one | two in turn | before the chain | interpreter |
-|---|---:|---:|---:|---:|
-| int, float | 2 ms | 2 | 5 to 6 | 9 |
-| two layouts | 1.8 ms | 1.8 | 32 | 30 |
-
-Declared types are not needed for speed in the JIT, which sees the values. In AOT they do the work of `--run` where they are written.
-In the interpreter the operation and the conversion are one instruction each, on the same register, and no conversion is made when
-the result is already known to have the type. A declared Float costs nothing; a declared Int still has to check for overflow.
-
-### Functions that call themselves [done, JIT and AOT]
-
-- A function that calls itself, with parameters and variables that are only numbers or bools, is one list like a loop, from its
-  first instruction to every `return`. Arguments go straight to the frame of the call, results come back in a register, and
-  registers are shared by variables that are not needed at the same time.
-- It uses the machine stack, but nothing outside ever sees it: when an instruction has to leave, every native call returns, each one
-  writing the frame of the function it had called, and the normal version goes on from a complete stack. So errors, `try` in the
-  callers and, later, coroutines need no special case.
-- Depth is limited, and the end of the stack is the usual error.
-- A call to itself in `return` starts the function again, as a loop.
-- Not yet: arrays, strings, `ref`, `try` and captures inside such functions; two functions that call each other.
-
-Not proposed: hidden classes, or versions for every combination of types.
+- Declared types are not needed for speed in the JIT, which sees the values. In executables they do the work of `--run` where they are written.
+  In the interpreter the operation and the conversion are one instruction each. A declared Float costs nothing; a declared Int still
+  has to check for overflow.
 
 ## 4. Language
 
@@ -160,8 +124,8 @@ has no depth. What follows from it:
 
 Try it: `examples/08_shop.ph`, `09_particles.ph`, `10_site.ph`, `tests/types.ph`. Not written yet: `persist`,
 `include` of a path computed at run time, states with a type, flexible arrays and bit fields in layouts, calling a ph
-function kept in a field with `$x.f()` (use `$x["f"]()`), reading bytes as a layout. In loops in registers a field is at a
-known offset; elsewhere it is looked up by name, at twice the cost of an array (STACK.md).
+function kept in a field with `$x.f()` (use `$x["f"]()`), reading bytes as a layout. In code that is optimized a field is
+at a known offset; elsewhere it is looked up by name, at twice the cost of an array.
 
 There are no classes. Four words, each with one job; none requires the others.
 
@@ -347,7 +311,7 @@ Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are ch
 A step is finished when its examples run in all three forms.
 
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
-2. ARM64 stencils. Linux x64 is done.
+2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
 4. Async on libuv, HTTP client and server (`04`, `05`).
 5. Version table, watcher, reload (`05`).
