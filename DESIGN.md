@@ -300,12 +300,31 @@ How something of a library makes our descriptor ready. There are four ways, and 
 | never tells: no descriptor, no callback, no call that waits | the same bell: a thread of the pool calls it every few ms, and rings when there is something [decided] | few, and old |
 
 **One function for all: `ph_done(ticket, value)` [decided].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does
-not know who rang. It puts the value in the queue and calls `uv_async_send`, from any thread: no layers in between, no code for each system.
+not know who rang. It puts the value in the queue and calls `wake`, the function that was given to `ph_new`, from any thread.
 
-libuv alone has nothing the same. One `uv_async_t` for each wait, with the value in it, would need no queue, but many calls on a handle become one (of 100,000 the loop saw 4,297 on
+**ph does not depend on libuv, nor on having an event loop [decided].** This is all that ph and who uses it say to each other:
+
+```c
+typedef struct { void (*wake)(void *x); void *x; } PhHost;  // called from any thread: make the main one call ph_run
+Ph  *ph_new(const PhHost *host);                            // NULL: there is no loop
+void ph_run(Ph *);                                          // the main thread: goes on with the coroutines that can
+void ph_done(Ph *, PhTicket, PhValue);                      // any thread: this happened
+```
+
+| Who uses ph | `wake` | There and back, µs: Windows, Linux |
+|---|---|---:|
+| the `ph` command, with its library over libuv | `uv_async_send` | 6 to 9, 42 |
+| a GUI, without libuv | `PostMessage`, `g_idle_add`, `CFRunLoopSourceSignal` | 11 to 12, 43 |
+| a program with a loop of its own (a game) | none: it calls `ph_run` once in each turn | its turn |
+| who only runs scripts | none, and never calls `ph_run` | |
+
+libuv is a library like the others: it calls `ph_done`, and only the `ph` command links it. Without a loop a function that would suspend, like `sleep` or reading a socket, just blocks [proposed]:
+the same script runs in both. The queue is a list with one atomic pointer: no lock, no code for each system, 19 lines that were compiled without libuv.
+
+libuv alone has nothing the same as `ph_done`. One `uv_async_t` for each wait, with the value in it, would need no queue, but many calls on a handle become one (of 100,000 the loop saw 4,297 on
 Windows and 124 on Linux), so it is no good for a callback that is called again and again; and on Linux each ring looks at all the handles: 340 µs with 50,000 waiting, against 44 with the queue.
 
-The handle of that bell must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
+With libuv, the handle of `uv_async_send` must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
 
 Six libraries at once on Windows and in GTK (a socket, timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool), 110,091 events:
 none lost, twice, or out of order, all on the main thread; the GUI waited 11 ms at most in GTK, 32 on Windows, where its own timer takes 16.
@@ -383,8 +402,8 @@ ARM64, `blocking` calls on a thread pool.
 
 No global state except the JIT's code area, to be moved into a shared context before threads arrive.
 **One VM per thread, no shared memory [proposed]**: counters stay non-atomic, with no locks and no global collector. VMs
-exchange messages through the serializer. The host keeps its own loop, and that
-calls `ph_run(ph)` when our descriptor is ready. See section 9.
+exchange messages through the serializer. The host keeps its own loop, if it
+has one, and gives `wake` to `ph_new`. See section 9.
 
 ## 12. Batteries
 
