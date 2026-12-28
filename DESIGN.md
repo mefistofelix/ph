@@ -84,9 +84,8 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
   never the result: the same tests are there, and the plain code runs.
 - What is an address in this process is written as how to find it, and is found at startup.
 
-Known limits: a record kept in a variable and replaced at every turn by one made from it is still created (two blocks that take turns); a small
-call to C costs 2 to 3 ns more than in LuaJIT, for it goes through one common function; methods and layouts on parameters without a type are
-slow in executables built without `--run`.
+Known limits: a record kept in a variable and replaced at every turn by one made from it is still created (two blocks that take turns); methods
+and layouts on parameters without a type are slow in executables built without `--run`.
 
 Random programs, compared with the plain interpreter, found errors that the tests written by hand had missed.
 
@@ -282,8 +281,11 @@ if ($s.sqlite3_step($q) == Sql.SQLITE_ROW) echo $s.sqlite3_column_text($q, 1)
 - Arguments convert as everywhere: an array becomes a struct by name or in order, a list becomes a C array, text goes to
   `char *`. Structs pass by value too. A pointer that comes back is an address, an int; `char *` is copied into a string,
   and `cstr($address)` does the same by hand. A string given with `ref` must be as long as what C writes in it.
-- **No libffi and no generated code.** One C call with room for every register and 16 words of stack fits all signatures,
-  because a function only reads the arguments it knows and the caller cleans up. The same code serves the three forms.
+- **No libffi and no code for each signature.** One C call with room for every register and 16 words of stack fits all signatures,
+  because a function only reads the arguments it knows and the caller cleans up. On Windows the call is that of Linux too: what Windows wants
+  is only a matter of which registers. `C_CALL` in `ph.h` is that call, for the three forms: the interpreter fills the registers from memory;
+  the optimizer has the arguments already, puts each where it goes and copies the same call in place, so a small function costs what it
+  costs in C, plus the checks on what it is given.
 - **Headers**: our own preprocessor and declaration reader. No system headers: a missing `<file>` is ignored and the usual
   types are built in. A declaration it cannot read is skipped, and using what it defines is an error: never a wrong layout.
 - An executable contains the headers it read, and reads them again for the machine it runs on.

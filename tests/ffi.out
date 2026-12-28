@@ -27,4 +27,4 @@ build/ffi has no function nothing
 lib:1: Unknown is not a known type
 greet(): argument 1: a pointer cannot be made from float
 7
-[108870,{"x":100,"y":4950},{"x":0,"y":0}][462909.5,{"x":300,"y":44850},{"x":0,"y":0}]25250 128 does not fit in int8_t 128 34112 90900 100800
+[108870,{"x":100,"y":4950},{"x":0,"y":0}][462909.5,{"x":300,"y":44850},{"x":0,"y":0}]25250 128 does not fit in int8_t 128 34112 90900 100800[45,3750]

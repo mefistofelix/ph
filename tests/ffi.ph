@@ -61,4 +61,5 @@ fn hot($c, $n) {
 fn narrow($c, $n) { $s = 0; try { for ($i = 0; $i < $n; $i++) $s += $c.sum_ints($i, 2, 3, 4, 5, 6, 7, 8) } catch (Error $e) { return $e.message ~ " " ~ $i ~ " " ~ $s } return $s }
 fn both($c, $n) { $p: C.Point = [1, 2]; $s = 0; for ($i = 0; $i < $n; $i++) { $old = $p; $c.move(ref $p, 1, 1); $s += $c.total($p, 1) - $c.total($old, 1) } return $s }
 fn other($c, $n) { $s = 0; for ($i = 0; $i < $n; $i++) { if ($i == 200) $c["tiny"] = fn($x) => 1000; $s += $c["tiny"](3); if ($i < 200) $s += $c.tiny(1) } return $s }
-echo hot($c, 100), hot($c, 300), narrow($c, 100), " ", narrow($c, 300), " ", both($c, 300), " ", other($c, 300), "\n"
+fn between($c, $n) { $s = 0; $l = 0; for ($i = 0; $i < $n; $i++) { $s += $c.half($i % 3 / 2, $i % 5 == 0); $l += strlen($c.greet($i % 2 ? "you" : "all of you")); if ($c.huge() < 0) $s++ } return [$s, $l] }
+echo hot($c, 100), hot($c, 300), narrow($c, 100), " ", narrow($c, 300), " ", both($c, 300), " ", other($c, 300), json(between($c, 300)), "\n"
