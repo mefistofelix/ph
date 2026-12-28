@@ -27,8 +27,12 @@ if [[ $# -ge 2 ]]; then
 fi
 jit=; win=; [[ $os == windows ]] && win=-DPH_WIN
 if [[ $arch == x86_64 ]]; then # the stencils: the same ph.c compiled on its own, always as ELF
-  "$ZIG" cc -target x86_64-freestanding-none $common -DPH_STENCIL $win -g0 -ffreestanding -fno-pic -fno-pie \
-    -mcmodel=small -mno-red-zone -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables -c src/ph.c -o build/stencil.o
+  stencil="-target x86_64-freestanding-none $common -DPH_STENCIL $win -g0 -ffreestanding -fno-pic -fno-pie \
+    -mcmodel=small -mno-red-zone -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables"
+  "$ZIG" cc $stencil -c src/ph.c -o build/stencil.o &
+  "$ZIG" cc $stencil -fno-vectorize -fno-slp-vectorize -DPH_IR -S -emit-llvm src/ph.c -o build/ir.txt
+  tr -d "\r" < build/ir.txt > build/ir.ll
+  wait $!
   jit=-DPH_JIT
 fi
 "$ZIG" cc $common $warn ${CFLAGS:-} $jit src/ph.c -o "out/ph$exe" -lm

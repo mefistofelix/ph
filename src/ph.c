@@ -96,8 +96,8 @@ API void ph_free(Vm *vm, Value v) {
     if (v.t == T_ARR) {
         Arr *a = v.a;
         for (u32 i = 0; i < a->n; i++) {
-            drop(vm, a->h ? a->e[i].v : a->v[i]);
-            if (a->h && a->e[i].k) drop(vm, STR(a->e[i].k));
+            drop(vm, a->h ? ENTRY(a)[i].v : a->v[i]);
+            if (a->h && ENTRY(a)[i].k) drop(vm, STR(ENTRY(a)[i].k));
         }
         if (a->cap) give(vm, a->v, a->cap * ARR_UNIT(a));
         give(vm, a, ARR_SIZE);
@@ -226,9 +226,9 @@ static Arr *arr_new(Vm *vm) { Arr *a = take(vm, ARR_SIZE); *a = (Arr){.rc = 1}; 
 static void arr_link(Arr *a) { // rebuilds the index
     memset(a->h, 0xFF, a->cap * 2 * sizeof(u32));
     for (u32 i = 0; i < a->n; i++) {
-        if (a->e[i].v.t == T_UNDEF) continue;
-        u32 *slot = chain_of(a, a->e[i].i);
-        a->e[i].v.x = *slot;
+        if (ENTRY(a)[i].v.t == T_UNDEF) continue;
+        u32 *slot = chain_of(a, ENTRY(a)[i].i);
+        ENTRY(a)[i].v.x = *slot;
         *slot = i;
     }
 }
@@ -236,7 +236,7 @@ static void arr_room(Vm *vm, Arr *a) { // room for one more entry
     if (a->n < a->cap) return;
     if (a->h && a->count < a->n - a->n / 4) { // many deletions: compact
         u32 n = 0;
-        for (u32 i = 0; i < a->n; i++) if (a->e[i].v.t != T_UNDEF) a->e[n++] = a->e[i];
+        for (u32 i = 0; i < a->n; i++) if (ENTRY(a)[i].v.t != T_UNDEF) ENTRY(a)[n++] = ENTRY(a)[i];
         a->n = n;
         arr_link(a);
         return;
@@ -249,15 +249,15 @@ static void arr_room(Vm *vm, Arr *a) { // room for one more entry
         if (old) memcpy(a->v, v, old), give(vm, v, old);
     }
     a->cap = a->cap ? a->cap * 2 : 4;
-    if (a->h) { a->h = (u32 *)(a->e + a->cap); arr_link(a); }
+    if (a->h) { a->h = (u32 *)(ENTRY(a) + a->cap); arr_link(a); }
 }
 static void arr_tohash(Vm *vm, Arr *a) {
     Value *v = a->v;
     u32 cap = a->cap;
     if (!cap) a->cap = 4;
-    a->e = take(vm, a->cap * (sizeof(Entry) + 2 * sizeof(u32)));
-    a->h = (u32 *)(a->e + a->cap);
-    for (u32 i = 0; i < a->n; i++) a->e[i] = (Entry){v[i], i, NULL};
+    a->v = take(vm, a->cap * (sizeof(Entry) + 2 * sizeof(u32)));
+    a->h = (u32 *)(ENTRY(a) + a->cap);
+    for (u32 i = 0; i < a->n; i++) ENTRY(a)[i] = (Entry){v[i], i, NULL};
     if (cap) give(vm, v, cap * sizeof(Value));
     arr_link(a);
 }
@@ -267,10 +267,10 @@ static Arr *arr_dup(Vm *vm, Arr *a) {
     b->rc = 1;
     size_t size = a->h ? sizeof(Entry) : sizeof(Value);
     if (a->cap) { b->v = take(vm, a->cap * ARR_UNIT(a)); memcpy(b->v, a->v, a->n * size); }
-    if (a->h) { b->h = (u32 *)(b->e + a->cap); memcpy(b->h, a->h, a->cap * 2 * sizeof(u32)); }
+    if (a->h) { b->h = (u32 *)(ENTRY(b) + a->cap); memcpy(b->h, a->h, a->cap * 2 * sizeof(u32)); }
     for (u32 i = 0; i < a->n; i++) {
-        copy(a->h ? a->e[i].v : a->v[i]);
-        if (a->h && a->e[i].k) a->e[i].k->rc++;
+        copy(a->h ? ENTRY(a)[i].v : a->v[i]);
+        if (a->h && ENTRY(a)[i].k) ENTRY(a)[i].k->rc++;
     }
     return b;
 }
@@ -299,8 +299,8 @@ static bool key_norm(Value *k, i64 *i, Str **s) {
     return false;
 }
 static Entry *hash_at(Arr *a, i64 i, Str *s) {
-    for (u32 at = *chain_of(a, i); at != UINT32_MAX; at = a->e[at].v.x) {
-        Entry *e = a->e + at;
+    for (u32 at = *chain_of(a, i); at != UINT32_MAX; at = ENTRY(a)[at].v.x) {
+        Entry *e = ENTRY(a) + at;
         if (e->i == i && (s ? e->k && str_eq(e->k, s) : !e->k)) return e;
     }
     return NULL;
@@ -320,15 +320,15 @@ static Value *arr_slot(Vm *vm, Arr *a, i64 i, Str *s) { // finds or creates
     if (s && s->rc == 1u << 30) s = str_new(vm, "", 0); // the key of null
     else if (s) s->rc++;
     u32 *slot = chain_of(a, i);
-    a->e[a->n] = (Entry){{.t = T_NULL, .x = *slot}, i, s};
+    ENTRY(a)[a->n] = (Entry){{.t = T_NULL, .x = *slot}, i, s};
     *slot = a->n;
-    return &a->e[a->n++].v;
+    return &ENTRY(a)[a->n++].v;
 }
 static Value *arr_get(Arr *a, const char *key) { // a can be null
     if (!a) return NULL;
     u32 len = (u32)strlen(key), hash = hash_bytes(key, len, false);
-    for (u32 at = a->h ? *chain_of(a, hash) : UINT32_MAX; at != UINT32_MAX; at = a->e[at].v.x) {
-        Entry *e = a->e + at;
+    for (u32 at = a->h ? *chain_of(a, hash) : UINT32_MAX; at != UINT32_MAX; at = ENTRY(a)[at].v.x) {
+        Entry *e = ENTRY(a) + at;
         if (e->k && e->i == hash && e->k->len == len && !memcmp(e->k->s, key, len)) return &e->v;
     }
     return NULL;
@@ -345,20 +345,20 @@ static void arr_del(Vm *vm, Arr *a, i64 i, Str *s) {
     Value old = *v; Str *k = NULL;
     if (a->h) {
         Entry *e = (Entry *)v;
-        u32 at = (u32)(e - a->e), *link = chain_of(a, i);
-        while (*link != at) link = &a->e[*link].v.x;
+        u32 at = (u32)(e - ENTRY(a)), *link = chain_of(a, i);
+        while (*link != at) link = &ENTRY(a)[*link].v.x;
         *link = v->x;
         k = e->k; e->k = NULL;
     }
     v->t = T_UNDEF;
     a->count--;
-    while (a->n && (a->h ? a->e[a->n - 1].v.t : a->v[a->n - 1].t) == T_UNDEF) a->n--;
+    while (a->n && (a->h ? ENTRY(a)[a->n - 1].v.t : a->v[a->n - 1].t) == T_UNDEF) a->n--;
     drop(vm, old);
     if (k) drop(vm, STR(k));
 }
 #define EACH(arr, i, val) for (u32 i = 0; i < (arr)->n; i++) \
-    for (Value *val = (arr)->h ? &(arr)->e[i].v : (arr)->v + i; val && val->t != T_UNDEF; val = NULL)
-static Value key_at(Arr *a, u32 i) { return !a->h ? INT(i) : a->e[i].k ? STR(a->e[i].k) : INT(a->e[i].i); }
+    for (Value *val = (arr)->h ? &ENTRY(arr)[i].v : (arr)->v + i; val && val->t != T_UNDEF; val = NULL)
+static Value key_at(Arr *a, u32 i) { return !a->h ? INT(i) : ENTRY(a)[i].k ? STR(ENTRY(a)[i].k) : INT(ENTRY(a)[i].i); }
 
 // --------------------------------------------------------------------------------------- errors
 
@@ -521,7 +521,7 @@ static Arr *mem_arr(Vm *vm, Mem *m) { // the same content as an ordinary array
         Str *s = t->kind == C_ARRAY ? NULL : t->f[i].name;
         set(vm, arr_slot(vm, a, s ? str_hash(s) : i, s), mem_load(vm, m->data + q.off, q.t));
     }
-    if (m->extra.t == T_ARR) EACH(m->extra.a, i, v) { Entry *e = m->extra.a->e + i; set(vm, arr_slot(vm, a, m->extra.a->h ? e->i : i, m->extra.a->h ? e->k : NULL), copy(*v)); }
+    if (m->extra.t == T_ARR) EACH(m->extra.a, i, v) { Entry *e = ENTRY(m->extra.a) + i; set(vm, arr_slot(vm, a, m->extra.a->h ? e->i : i, m->extra.a->h ? e->k : NULL), copy(*v)); }
     return a;
 }
 static bool to_num(Value *v, Value *out);
@@ -561,9 +561,9 @@ static int mem_store(Vm *vm, Ins *pc, u8 *p, Ctype *t, Value *v, Value *extra) {
         if (extra) set(vm, extra, copy(v->m->extra));
     }
     if (v->t == T_ARR) EACH(v->a, at, from) { // by name; a list fills the fields in order
-        Str *s = v->a->h ? v->a->e[at].k : NULL;
+        Str *s = v->a->h ? ENTRY(v->a)[at].k : NULL;
         u8 *q = p; Ctype *ft = t;
-        i = v->a->h ? v->a->e[at].i : at;
+        i = v->a->h ? ENTRY(v->a)[at].i : at;
         if (t->kind == C_STRUCT && !s && (u64)i < t->n) { q += t->f[i].off; ft = t->f[i].t; }
         else if (!mem_field(&q, &ft, i, s)) {
             if (extra && t->kind == C_STRUCT) { set(vm, arr_slot(vm, writable(vm, extra), i, s), copy(*from)); continue; }
@@ -702,7 +702,7 @@ static bool to_num(Value *v, Value *out) {
     return false;
 }
 static double dbl(Value v) { return v.t == T_INT ? (double)v.i : v.d; }
-static Value *twin(Arr *a, u32 i, Arr *in) { return a->h ? arr_at(in, a->e[i].i, a->e[i].k) : arr_at(in, i, NULL); } // the element of in with the key of element i of a
+static Value *twin(Arr *a, u32 i, Arr *in) { return a->h ? arr_at(in, ENTRY(a)[i].i, ENTRY(a)[i].k) : arr_at(in, i, NULL); } // the element of in with the key of element i of a
 static bool to_int(Value v, i64 *out) {
     if (v.t == T_INT) { *out = v.i; return true; }
     if (!(v.d >= -9223372036854775808.0 && v.d < 9223372036854775808.0)) return false;
@@ -763,9 +763,9 @@ static bool same(Value *b, Value *c) { // ===
         if (b->a->count != c->a->count) return false;
         u32 j = 0;
         EACH(b->a, i, v) {
-            while ((c->a->h ? c->a->e[j].v.t : c->a->v[j].t) == T_UNDEF) j++;
+            while ((c->a->h ? ENTRY(c->a)[j].v.t : c->a->v[j].t) == T_UNDEF) j++;
             Value k = key_at(b->a, i), l = key_at(c->a, j);
-            if (!same(&k, &l) || !same(v, c->a->h ? &c->a->e[j].v : c->a->v + j)) return false;
+            if (!same(&k, &l) || !same(v, c->a->h ? &ENTRY(c->a)[j].v : c->a->v + j)) return false;
             j++;
         }
         return true;
@@ -911,7 +911,7 @@ static Arr *writable(Vm *vm, Value *p) { // null becomes an array, a shared arra
 API int ph_next(Vm *vm, Value *b, Value *c) { // foreach over deleted elements
     Arr *s = b->a;
     while (b[1].i < s->n) {
-        Value *v = s->h ? &s->e[b[1].i].v : s->v + b[1].i;
+        Value *v = s->h ? &ENTRY(s)[b[1].i].v : s->v + b[1].i;
         b[1].i++;
         if (v->t != T_UNDEF) return set(vm, c, copy(*v));
     }
@@ -2336,7 +2336,7 @@ static bool header(Vm *vm, Unit *u, const char *src, size_t len) { // false: mes
     const char *at = c->out.s, *end = at + c->out.n;
     while (ok && at < end && !c_declarations(p, &at, end)) { if (strict) ok = false; else at = c_after(at, end); }
     Arr *all = c->macros.a;
-    for (u32 i = 0; ok && all->h && i < all->n; i++) if (all->e[i].v.t == T_INT) c_macro(c, all->e + i);
+    for (u32 i = 0; ok && all->h && i < all->n; i++) if (ENTRY(all)[i].v.t == T_INT) c_macro(c, ENTRY(all) + i);
     drop(vm, c->macros); drop(vm, c->once);
     for (Chunk *m = p->mem; m;) { Chunk *nx = m->next; unmem(vm, m); m = nx; }
     unmem(vm, s);
@@ -2358,7 +2358,7 @@ static Value n_lib(Vm *vm, int n, Value *v) {
     }
     Arr *a = arr_new(vm), *from = t->names.t == T_ARR ? t->names.a : NULL;
     for (u32 i = 0; from && i < from->n; i++) {
-        Value *x = &from->e[i].v;
+        Value *x = &ENTRY(from)[i].v;
         if (x->t != T_FN || !x->f->fn->c) continue;
         Fn *f = x->f->fn;
         void *at = lib_symbol(lib, f->name);
@@ -3733,6 +3733,8 @@ static void jit_put(u8 *to, const Stencil *t, const Holes *h) { // copies a sten
         memcpy(x, &v32, 4);
     }
 }
+#include "ir.h"
+static bool ir_all; // --ir: everything goes through ir_step
 #endif
 #ifndef PH_AOT
 
@@ -3967,7 +3969,7 @@ static bool held(u32 t) { return num(t) || t == T_BOOL || t == T_STR; } // in a 
 static Value *sample(Value *p) { // an element from the middle on: a guess, the pieces check
     if (!p || p->t != T_ARR) return NULL;
     Arr *a = p->a;
-    for (u32 i = a->n / 2; i < a->n; i++) { Value *v = a->h ? &a->e[i].v : a->v + i; if (v->t != T_UNDEF) return v; }
+    for (u32 i = a->n / 2; i < a->n; i++) { Value *v = a->h ? &ENTRY(a)[i].v : a->v + i; if (v->t != T_UNDEF) return v; }
     return NULL;
 }
 #define VIEW_AT(i) ((i64)(offsetof(Vm, view) + (i) * sizeof(View)))
@@ -4067,7 +4069,7 @@ static bool loop_step(Lc *c, Access *a, Walk *w, Ins *in, const bool *wr) { // o
     if (kv && !e) *kind = V_SLOT;
     else if (w->v->a->h) *kind = k && kv->t == T_STR ? V_HASH : V_SLOT;
     else *kind = !kv || (kv->t == T_INT && kv->i == (int32_t)kv->i) ? V_PACKED : V_SLOT;
-    *at = *kind == V_HASH ? (u32)((Entry *)e - w->v->a->e) : 0;
+    *at = *kind == V_HASH ? (u32)((Entry *)e - ENTRY(w->v->a)) : 0;
     w->v = e || kv ? e : sample(w->v);
     return w->v || a->write; // what is written may be new
 }
@@ -4586,7 +4588,7 @@ static int loop_ins(Lc *c, u32 i, u8 *s, u32 dst, bool emit) {
     }
     case O_FKEY: {
         Value *v = c->r + in->b;
-        if (!emit) return v->t != T_ARR ? -1 : v->a->h && v->a->n && v->a->e[v->a->n / 2].k ? T_STR : T_INT;
+        if (!emit) return v->t != T_ARR ? -1 : v->a->h && v->a->n && ENTRY(v->a)[v->a->n / 2].k ? T_STR : T_INT;
         d = loop_slot(c, in->a, t, true);
         if (!c->each) { check(c, P_FKEY + d, in->b * 16, 0, t); return t; }
         loop_mov(c, T_INT, d, loop_slot(c, in->b + 1, T_INT, true));
@@ -5035,7 +5037,7 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
         while (p->tok != T_END) if ((*tail = statement(p))) tail = &(*tail)->next;
         scope_end(p, &top, n);
         if (u->names->names.a) for (u32 i = 0; i < u->names->names.a->n; i++) {
-            Entry *e = u->names->names.a->e + i;
+            Entry *e = ENTRY(u->names->names.a) + i;
             if (e->k && e->k->s[0] != '$' && as_type(&e->v) && !as_type(&e->v)->known) fail(p, as_type(&e->v)->line, "type %s is never defined", e->k->s);
         }
         if (u->loose) {
@@ -5148,8 +5150,8 @@ static Node *include(Parser *p, bool loose) { // after the word: "path" as Name
         if (old && as_type(old) != u->names) fail(p, line, "%s already exists", name);
         arr_put(vm, writable(vm, &p->unit->names->names), name, TYPE(u->names));
     } else for (u32 i = 0; from && i < from->n; i++) {
-        const char *name = from->e[i].k->s;
-        Value *v = &from->e[i].v, *old = names_get(p->unit->names, name);
+        const char *name = ENTRY(from)[i].k->s;
+        Value *v = &ENTRY(from)[i].v, *old = names_get(p->unit->names, name);
         if (*name == '$') continue;
         if (old && (old->t != v->t || old->i != v->i)) fail(p, line, "%s already exists: use require \"...\" as Name", name);
         arr_put(vm, writable(vm, &p->unit->names->names), name, copy(*v));
@@ -5163,13 +5165,23 @@ static Node *include(Parser *p, bool loose) { // after the word: "path" as Name
     }
     return n;
 }
+#ifdef PH_IRDEBUG
+#define IRSHOW if (getenv("PH_IROP")) ir_print((u32)atoi(getenv("PH_IROP")));
+#else
+#define IRSHOW
+#endif
 static bool run(Vm *vm, Fn *f) { // false: unhandled error in vm->err
     Value *r = vm->stack + 2;
     for (u32 i = 0; i < f->nregs; i++) r[i].t = T_NULL;
     *FRAME(r) = (Frame){f, &vm->halt, f->k, 0, 0};
     vm->r = r;
     vm->failed = false;
+#if defined PH_JIT && !defined PH_AOT
+    IRSHOW
+    for (Ins *pc = f->code; ir_all; ) if (!ir_step(vm, &r, &pc)) { if (pc) { pc->fn = interp[pc->op]; fprintf(stderr, "cannot: %s\n", op_names[pc->op]); exit(70); } goto ran; }
+#endif
     f->code->fn(vm, r, f->code);
+ran:
     if (!vm->failed) { drop(vm, vm->stack[0]); return true; }
     vm->failed = false;
     return false;
@@ -5254,6 +5266,9 @@ int main(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--nojit")) use_jit = false;
+#ifdef PH_JIT
+        else if (!strcmp(argv[i], "--ir")) { ir_all = true; ir_init(); }
+#endif
         else if (!strcmp(argv[i], "--dump")) show = true;
         else if (!strcmp(argv[i], "build")) build = true;
         else if (!strcmp(argv[i], "--run")) try = true;

@@ -36,11 +36,12 @@ typedef struct Clo Clo;
 typedef struct Mem Mem;
 typedef struct Type Type;
 // x is not part of the value: arrays keep the hash chain there. That is why values are written with set().
-typedef struct { union { i64 i; double d; u8 *p; u32 *rc; Str *s; Arr *a; Clo *f; Mem *m; }; u32 t, x; } Value;
+typedef struct Value { union { i64 i; double d; u8 *p; u32 *rc; Str *s; Arr *a; Clo *f; Mem *m; }; u32 t, x; } Value;
 
 // Ordered array: packed (keys 0..n-1, h null) or hash with entries in insertion order.
-typedef struct { Value v; i64 i; Str *k; } Entry; // k null: integer key i; otherwise i is the hash
-struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; union { Value *v; Entry *e; }; Type *type; }; // type: null for most
+typedef struct Entry { Value v; i64 i; Str *k; } Entry; // k null: integer key i; otherwise i is the hash
+struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; }; // type: null for most
+#define ENTRY(a) ((Entry *)(a)->v) // of a hash
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[]; }; // shape: same number, same layout
 // Something a loop has checked: an element, and if it is an array or a layout what is inside.
@@ -70,6 +71,7 @@ typedef struct Fn {
     Cap *cap;
     Try *tries; u32 ntries;
     struct Loop *loops; u32 nloops; // private to the JIT
+    struct Ways *seen;
 } Fn;
 typedef struct { const char *name, *src; size_t len; } File; // AOT: the sources are inside the executable
 // Where a constant of a loop comes from: a number, constant b of function a, function a, type a with tag b, or a function of a C library,
@@ -363,8 +365,8 @@ INL u32 *chain_of(Arr *a, i64 i) { return a->h + ((u32)((u64)i * 0x9E3779B97F4A7
 INL Value *named(Value *b, Value *c) { // the element whose key is this very string, or NULL. Literals exist only once
     if (b->t != T_ARR || c->t != T_STR || !b->a->h) return NULL;
     Arr *a = b->a;
-    if (LIKELY(c->x < a->n && a->e[c->x].k == c->s)) return &a->e[c->x].v; // records made in the same way have it in the same place
-    for (u32 at = *chain_of(a, c->s->hash); at != UINT32_MAX; at = a->e[at].v.x) if (a->e[at].k == c->s) { c->x = at; return &a->e[at].v; }
+    if (LIKELY(c->x < a->n && ENTRY(a)[c->x].k == c->s)) return &ENTRY(a)[c->x].v; // records made in the same way have it in the same place
+    for (u32 at = *chain_of(a, c->s->hash); at != UINT32_MAX; at = ENTRY(a)[at].v.x) if (ENTRY(a)[at].k == c->s) { c->x = at; return &ENTRY(a)[at].v; }
     return NULL;
 }
 INL Value *fresh(Value *p, i64 i) { // appends to a packed array with room, or NULL
@@ -422,14 +424,14 @@ OP(FE) {
     Arr *s = b->a;
     i64 i = b[1].i;
     if (i >= s->n) return 1;
-    Value *v = s->h ? &s->e[i].v : s->v + i;
+    Value *v = s->h ? &ENTRY(s)[i].v : s->v + i;
     if (v->t == T_UNDEF) return SLOW(ph_next(vm, b, c));
     b[1].i = i + 1;
     return set(vm, c, copy(*v));
 }
 OP(FKEY) {
     if (!b->a->h) return set_int(vm, a, b[1].i - 1);
-    Entry *e = b->a->e + b[1].i - 1;
+    Entry *e = ENTRY(b->a) + b[1].i - 1;
     return set(vm, a, copy(e->k ? (Value){.s = e->k, .t = T_STR} : (Value){.i = e->i, .t = T_INT}));
 }
 
@@ -459,7 +461,7 @@ INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
     if (i < old) ph_clear(vm, r + i, old - i);
     a[0].t = a[1].t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (i = 0; i < nargs; i++) { Value v = a[2 + i]; a[2 + i].t = T_NULL; r[i] = v; }
+    for (i = 0; i < nargs; i++) { i64 v = a[2 + i].i; u32 t = a[2 + i].t; a[2 + i].t = T_NULL; r[i].i = v; r[i].t = t; }
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (; i < nlocals; i++) r[i].t = T_NULL;
     Frame *fr = FRAME(r);
@@ -546,7 +548,11 @@ typedef struct { i64 v, left; } Back; // what a function in registers returns: t
 // Pieces: the same operations on values that stay in machine registers. A loop is a list of them, and the list has two forms:
 // the JIT copies their stencils one after the other, the AOT writes them as C and they are inlined. Numbered in order of
 // definition, as the enum. The slow path of an operation is LEAVE: nothing has been written yet.
-#if defined PH_STENCIL
+#if defined PH_IR
+extern char HA[], HB[], HC[], HJ[];
+CC int NEXT(Vm *, Value *, Ins *);
+CC int JUMP(Vm *, Value *, Ins *);
+#elif defined PH_STENCIL
 extern char HA[], HB[], HC[], HJ[]; // operands: byte distances, filled in by the JIT
 CC int NEXT(Vm *, Value *, Ins *);
 CC int JUMP(Vm *, Value *, Ins *);
@@ -616,7 +622,7 @@ enum { FORTH, BACK, LEAVE, loop_head, loop_left, ONWARD, ENDED };
 #define DO_IN(n, a, b, c, j, next, jump, leave) switch (p_##n(vm, r, pc, &m, a, b, c, j)) { \
     case FORTH: goto next; case BACK: goto jump; case LEAVE: goto leave; case ENDED: return m.back; default: __builtin_unreachable(); }
 #endif
-#if defined PH_STENCIL || defined PH_PIECES
+#if (defined PH_STENCIL && !defined PH_IR) || defined PH_PIECES
 #define PIECE(...) PIECE_(__COUNTER__, __VA_ARGS__)
 #define PIECE_(n, ...) PIECE__(n, __VA_ARGS__)
 #define N6(F, ...) F(__VA_ARGS__, 0) F(__VA_ARGS__, 1) F(__VA_ARGS__, 2) F(__VA_ARGS__, 3) F(__VA_ARGS__, 4) F(__VA_ARGS__, 5)
@@ -735,7 +741,7 @@ PIECE(if (*VIEW->v->rc != 1) GO(LEAVE))
 PIECE(VIEW->v = vm->ref)
 PIECE(Value *b = VIEW->v; if (b->t != T_ARR || b->a->h || b->a->rc > MOST) GO(LEAVE); VIEW->p = b->a->v; VIEW->n = b->a->n)
 PIECE(Value *b = VIEW->v; if (b->t != T_MEM || b->m->shape != (u32)(uintptr_t)HC || b->m->rc > MOST) GO(LEAVE); VIEW->p = b->m->data)
-PIECE(Value *b = VIEW->v; if (b->t != T_ARR || !b->a->h || b->a->rc > MOST) GO(LEAVE); VIEW->p = b->a->e; VIEW->n = b->a->n * (i64)sizeof(Entry))
+PIECE(Value *b = VIEW->v; if (b->t != T_ARR || !b->a->h || b->a->rc > MOST) GO(LEAVE); VIEW->p = ENTRY(b->a); VIEW->n = b->a->n * (i64)sizeof(Entry))
 #define INDEX(_, c) PIECE(if ((u64)i##c >= (u64)(uintptr_t)HC) GO(LEAVE); \
     VIEW_OF(HA)->p = (u8 *)VIEW->p + i##c * (i64)(uintptr_t)HJ)
 N6(INDEX, )
