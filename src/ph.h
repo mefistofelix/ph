@@ -497,6 +497,7 @@ OP(GET) {
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
 OP(LIT) { // a copy of a constant, a record or a short list, that nobody else has: FILL then puts the values that are not constant
+    op_FREE(vm, r, pc, a, b, c); // first, so what was there may be used again
     Arr *k = c->a;
     Room **spare = vm->spare + ARR_SIZE(k->n) / 16, *block = *spare;
     if (UNLIKELY(!block)) return ph_lit(vm, a, c);
@@ -509,7 +510,8 @@ OP(LIT) { // a copy of a constant, a record or a short list, that nobody else ha
     Value *v = x->v = FIRST(x);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < k->n; i++) { Value y = share(k->v + i); v[i].i = y.i; v[i].t = y.t; }
-    return move(vm, a, (Value){.a = x, .t = T_ARR});
+    a->a = x; a->t = T_ARR;
+    return 0;
 }
 OP(FILL) { Value *v = a->a->v + pc->b, x = share(c); v->i = x.i; v->t = x.t; return 0; }
 OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, share(c)); }

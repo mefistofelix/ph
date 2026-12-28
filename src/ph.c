@@ -2991,14 +2991,14 @@ static void release_reg(Gen *g, Node *n, u32 reg) { if (reg >= g->nloc && heapy(
 static u32 operand(Gen *g, Node *n, int *k);
 static void free_operand(Gen *g, Node *n, u32 reg, int k);
 // A record, a short list, or a literal for a variable with a layout, is a constant with holes: it is copied, then the holes are
-// filled. False if this is not one, or if it could fail in another order than usual: nothing was emitted.
+// filled. Nothing if this is not one, or if it could fail in another order than usual: nothing was emitted.
 static bool calm(Node *n) { // it changes nothing
     if (!n || n->kind == N_LIT || n->kind == N_VAR) return true;
     return (n->kind == N_BIN || n->kind == N_IDX || n->kind == N_NOT) && calm(n->a) && calm(n->b);
 }
-static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
+static int record(Gen *g, Node *n, Ctype *t, Type *type, u32 d, int dst) { // where it is, or -1. dst: the variable it is for, or -1
     Vm *vm = g->vm;
-    if (n->kind != N_ARR || !n->a) return false;
+    if (n->kind != N_ARR || !n->a) return -1;
     Arr *a = arr_new(vm);
     u32 items = 0, holes = 0;
     bool ok = true;
@@ -3015,31 +3015,33 @@ static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
         ok = !mem_store(vm, NULL, m->data, t, &made, NULL);
         if (ok) { drop(vm, made); made = MEM(m); } else { drop(vm, MEM(m)); set(vm, &vm->err, NIL); }
     }
-    if (!ok) { drop(vm, made); return false; }
+    if (!ok) { drop(vm, made); return -1; }
     u32 top = g->top, reg[32], at = 0;
     int k[32];
-    bool small = !t && !a->h && a->n <= 16;
-    if (!t) emit(g, small ? O_LIT_K : O_MOV_K, d, 0, constant(g, made));
-    for (int fill = t ? 0 : 1; fill < 2; fill++) { // a layout converts what it is given, and that may fail: only after all the values
-        if (fill && t) emit(g, O_MOV_K, d, 0, constant(g, made));
+    bool small = !t && !a->h && a->n <= 16, whole = small && dst >= 0 && dst < (int)g->nloc;
+    for (Node *it = n->a; whole && it; it = it->next) whole = calm(it->b) && (it->b->kind != N_VAR || it->b->op != dst);
+    if (whole) d = (u32)dst; // the variable takes the new one when all the values are there
+    whole |= t != NULL; // a layout converts what it is given, and that may fail: only after all the values
+    for (int fill = !whole; fill < 2; fill++) {
+        if (fill) emit(g, small ? O_LIT_K : O_MOV_K, d, 0, constant(g, made));
         at = items = 0;
         for (Node *it = n->a; it; it = it->next, items++) {
             Value v, key = it->a ? it->a->v : t && t->kind == C_STRUCT ? STR(t->f[items].name) : INT(items);
             if (folded(g, it->b, &v)) { drop(vm, v); continue; }
-            if (!fill || !t) reg[at] = operand(g, it->b, k + at);
-            if (small) { emit(g, O_FILL + k[at], d, items, reg[at]); free_operand(g, it->b, reg[at], k[at]); }
+            if (!fill || !whole) reg[at] = operand(g, it->b, k + at);
+            if (small && fill) { emit(g, O_FILL + k[at], d, items, reg[at]); free_operand(g, it->b, reg[at], k[at]); }
             else if (fill) {
                 emit(g, O_LREF, d, 0, 0);
                 emit(g, O_LIDX_K, 0, 0, constant(g, copy(key)));
                 emit(g, O_LPUT + k[at], 0, 0, reg[at]);
                 free_operand(g, it->b, reg[at], k[at]);
             }
-            if (!t) g->top = top;
+            if (!whole) g->top = top;
             at++;
         }
     }
     g->top = top;
-    return true;
+    return (int)d;
 }
 static u32 operand(Gen *g, Node *n, int *k) { // a constant if possible: *k = 1
     Value v;
@@ -3113,7 +3115,7 @@ static void convert(Gen *g, Type *t, u32 reg, u32 to) {
 static void converted(Gen *g, Node *n, Type *t, u32 reg, u32 to) { // the value of n as a t. In reg until it is one
     Value v;
 
-    if (t->ct && record(g, n, t->ct, t, reg)) { if (to != reg) emit(g, O_TAKE, to, reg, 0); return; }
+    if (t->ct && record(g, n, t->ct, t, reg, -1) >= 0) { if (to != reg) emit(g, O_TAKE, to, reg, 0); return; }
     if (n->kind == N_LIT && base_of(g->vm, t) < T_MEM) { // now, if it can be
         v = copy(n->v);
         bool done = cast(g->vm, &v, base_of(g->vm, t));
@@ -3302,7 +3304,8 @@ static u32 ex(Gen *g, Node *n, int dst) {
     case N_ARR: {
         Value v;
         if (folded(g, n, &v)) { emit(g, O_MOV_K, d, 0, constant(g, v)); break; }
-        if (record(g, n, NULL, NULL, d)) break;
+        int in = record(g, n, NULL, NULL, d, dst);
+        if (in >= 0) { d = (u32)in; break; }
         emit(g, O_NEWARR, d, 0, 0);
         for (Node *it = n->a; it; it = it->next) {
             u32 top = g->top, key = it->a ? ex(g, it->a, -1) : 0, r = operand(g, it->b, &k);
