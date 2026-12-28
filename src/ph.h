@@ -45,7 +45,7 @@ struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; }; /
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[]; }; // shape: same number, same layout
 // Something a loop has checked: an element, and if it is an array or a layout what is inside.
-enum { VIEWS = 24 };
+enum { VIEWS = 24, SLOTS = 40 };
 typedef struct { Value *v; void *p; i64 n; } View;
 
 struct Ins;
@@ -71,7 +71,7 @@ typedef struct Fn {
     Cap *cap;
     Try *tries; u32 ntries;
     struct Loop *loops; u32 nloops; // private to the JIT
-    struct Ways *seen;
+    struct Ways *seen; bool *alive;
 } Fn;
 typedef struct { const char *name, *src; size_t len; } File; // AOT: the sources are inside the executable
 // Where a constant of a loop comes from: a number, constant b of function a, function a, type a with tag b, or a function of a C library,
@@ -116,6 +116,7 @@ struct Vm {
     Value *ref;             // cursor of write paths
     Value *stack, *top;
     Str *out;
+    i64 slot[SLOTS + 1];    // of the values of a loop that have no register
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
     Value *state;           // the state variables of all files
     View view[VIEWS + 1];   // of the loop in registers that is running; the last is a cursor inside a layout

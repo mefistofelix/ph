@@ -30,9 +30,11 @@ if [[ $arch == x86_64 ]]; then # the stencils: the same ph.c compiled on its own
   stencil="-target x86_64-freestanding-none $common -DPH_STENCIL $win -g0 -ffreestanding -fno-pic -fno-pie \
     -mcmodel=small -mno-red-zone -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables"
   "$ZIG" cc $stencil -c src/ph.c -o build/stencil.o &
+  first=$!
+  "$ZIG" cc $stencil -O1 -mcmodel=kernel -DPH_IR -c src/micro.c -o build/micro.o &
   "$ZIG" cc $stencil -fno-vectorize -fno-slp-vectorize -DPH_IR -S -emit-llvm src/ph.c -o build/ir.txt
   tr -d "\r" < build/ir.txt > build/ir.ll
-  wait $!
+  wait $first $!
   jit=-DPH_JIT
 fi
 "$ZIG" cc $common $warn ${CFLAGS:-} $jit src/ph.c -o "out/ph$exe" -lm

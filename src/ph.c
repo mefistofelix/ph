@@ -3596,7 +3596,7 @@ static const char *const op_names[] = {OPS(X, XK)};
 typedef struct { u16 id; bool swap; i64 a, b, c, j; u32 to, leave; } Rec; // a piece. a: register, c: constant, j: type or distance
 typedef struct { Rec *rec; u32 n, first, nk; Value *k; Known *how; u8 *types; Op made; } List; // the pieces of a loop: `first` is where they begin, the last is followed by 0. types: of the variables
 enum { VERSIONS = 4 };
-typedef struct Loop { u32 start, end; Op normal; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole; } Loop; // whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
+typedef struct Loop { u32 start, end; Op normal, made; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole; } Loop; // whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
 static void loop_forget(Loop *l) {
     while (l->nlist) { List *q = l->list + --l->nlist; free(q->rec); free(q->k); free(q->how); free(q->types); }
 }
@@ -3616,17 +3616,20 @@ static bool list_same(const List *a, const List *b) {
 #ifndef __x86_64__
 #error "JIT is only available on x86-64"
 #endif
-static const u8 elf[] = {
+static const u8 jit_elf[] = {
 #embed "../build/stencil.o"
+}, jit_micro_elf[] = {
+#embed "../build/micro.o"
 };
 typedef struct { u8 id[16]; u16 type, mach; u32 ver; u64 entry, ph, sh; u32 flags; u16 ehs, phs, phn, shs, shn, strx; } Ehdr;
 typedef struct { u32 name, type; u64 flags, addr, off, size; u32 link, info; u64 align, ent; } Shdr;
 typedef struct { u32 name; u8 info, other; u16 sec; u64 val, size; } Sym;
 typedef struct { u64 off; u32 type, sym; i64 add; } Rela;
-typedef struct { const u8 *code; u32 size, off, nrel; const Rela *rel; } Stencil;
-enum { R_ABS32 = 10, R_ABS32S = 11, R_PC32 = 2, R_PLT32 = 4 };
+typedef struct { const Sym *sym; const char *str; u64 *sec; } Elf;
+typedef struct { const u8 *code; u32 size, off, nrel; const Rela *rel; const Elf *elf; } Stencil;
+enum { R_ABS64 = 1, R_PC32 = 2, R_PLT32 = 4, R_ABS32 = 10, R_ABS32S = 11, R_ABS8 = 14 };
 
-static struct { u8 *mem, *at; Stencil st[O_COUNT], pieces[P_COUNT]; u8 *go; const Shdr *sh; const Sym *sym; const char *str; u64 *sec; } jit;
+static struct { u8 *mem, *at; Stencil st[O_COUNT], pieces[P_COUNT], micro[6000]; u8 *go; Elf elf[2]; } jit;
 enum { JIT_SIZE = 64 << 20 };
 
 static void jit_protect(bool write) {
@@ -3637,10 +3640,12 @@ static void jit_protect(bool write) {
     mprotect(jit.mem, JIT_SIZE, write ? PROT_READ | PROT_WRITE : PROT_READ | PROT_EXEC);
 #endif
 }
-static CC int loop_head(Vm *, Value *, Ins *), loop_left(Vm *, Value *, Ins *);
+static bool ir_all, ir_on; // --ir: everything goes through ir_step
+static CC int loop_head(Vm *, Value *, Ins *), loop_left(Vm *, Value *, Ins *), ir_left(Vm *, Value *, Ins *);
 static void *jit_helper(const char *name) {
     if (!strcmp(name, "loop_head")) return (void *)loop_head;
     if (!strcmp(name, "loop_left")) return (void *)loop_left;
+    if (!strcmp(name, "ir_left")) return (void *)ir_left;
 #define H(ret, fn, args) if (!strcmp(name, #fn)) return (void *)fn;
     HELPERS(H)
 #undef H
@@ -3650,38 +3655,30 @@ static _Noreturn void jit_broken(const char *what, const char *name) { fprintf(s
 
 // Read-only after jit_init except for the cursor: one VM per process until there are threads.
 static u8 *jit_stub(const char *name);
-typedef struct { i64 a, b, c, j; const u8 *next, *jump, *leave, *head; } Holes; // head: the version to try if this one cannot get in
+typedef struct { i64 a, b, c, j; const u8 *next, *jump, *leave, *head, *fn; } Holes; // head: the version to try if this one cannot get in
 static void jit_put(u8 *to, const Stencil *t, const Holes *h);
-static void jit_init(void) {
+static void jit_load(Elf *e, const u8 *elf) {
     const Ehdr *eh = (const Ehdr *)elf;
-    jit.sh = (const Shdr *)(elf + eh->sh);
-#ifdef _WIN32
-    jit.mem = VirtualAlloc(NULL, JIT_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    jit.mem = mmap(NULL, JIT_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (jit.mem == MAP_FAILED) jit.mem = NULL;
-#endif
-    if (!jit.mem) jit_broken("memory", "");
-    jit.at = jit.mem;
-    jit.sec = calloc(eh->shn, sizeof(u64));
+    const Shdr *sh = (const Shdr *)(elf + eh->sh);
+    e->sec = calloc(eh->shn, sizeof(u64));
     u32 nsym = 0;
     const Shdr **rela = calloc(eh->shn, sizeof *rela);
     for (u32 i = 0; i < eh->shn; i++) {
-        const Shdr *s = jit.sh + i;
+        const Shdr *s = sh + i;
         if (s->type == 4) rela[s->info] = s;
-        if (s->type == 2) { jit.sym = (const Sym *)(elf + s->off); nsym = (u32)(s->size / sizeof(Sym)); jit.str = (const char *)elf + jit.sh[s->link].off; }
+        if (s->type == 2) { e->sym = (const Sym *)(elf + s->off); nsym = (u32)(s->size / sizeof(Sym)); e->str = (const char *)elf + sh[s->link].off; }
         if (s->type == 1 && (s->flags & 7) == 2) { // constants used by the stencils
             jit.at = (u8 *)(((uintptr_t)jit.at + 63) & ~(uintptr_t)63);
             memcpy(jit.at, elf + s->off, s->size);
-            jit.sec[i] = (u64)jit.at;
+            e->sec[i] = (u64)jit.at;
             jit.at += s->size;
         }
     }
     for (u32 i = 0; i < nsym; i++) {
-        const Sym *s = jit.sym + i;
-        const char *name = jit.str + s->name;
+        const Sym *s = e->sym + i;
+        const char *name = e->str + s->name;
         if (!s->sec || name[1] != '_') continue;
-        Stencil t = {elf + jit.sh[s->sec].off + s->val, (u32)s->size, (u32)s->val};
+        Stencil t = {elf + sh[s->sec].off + s->val, (u32)s->size, (u32)s->val, .elf = e};
         const Shdr *rel = rela[s->sec];
         if (rel) { // sorted by position: those of this function
             const Rela *all = (const Rela *)(elf + rel->off);
@@ -3690,13 +3687,26 @@ static void jit_init(void) {
             t.rel = all + lo;
             while (lo + t.nrel < n && t.rel[t.nrel].off < t.off + t.size) t.nrel++;
         }
+        if (name[0] == 'u') { jit.micro[atoi(name + 2)] = t; continue; }
         if (name[0] == 'p') { jit.pieces[atoi(name + 2)] = t; continue; }
         for (u32 j = 0; j < t.nrel; j++) // the final jump to the next instruction just falls through
-            if (t.rel[j].off == t.off + t.size - 4 && !strcmp(jit.str + jit.sym[t.rel[j].sym].name, "NEXT") && t.code[t.size - 5] == 0xE9) t.size -= 5;
+            if (t.rel[j].off == t.off + t.size - 4 && !strcmp(e->str + e->sym[t.rel[j].sym].name, "NEXT") && t.code[t.size - 5] == 0xE9) t.size -= 5;
         for (u32 op = 0; op < O_COUNT; op++) if (!strcmp(name + 2, op_names[op])) jit.st[op] = t;
     }
     free(rela);
-    jit_stub("loop_head"); jit_stub("loop_left");
+}
+static void jit_init(void) {
+#ifdef _WIN32
+    jit.mem = VirtualAlloc(NULL, JIT_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    jit.mem = mmap(NULL, JIT_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (jit.mem == MAP_FAILED) jit.mem = NULL;
+#endif
+    if (!jit.mem) jit_broken("memory", "");
+    jit.at = jit.mem;
+    jit_load(jit.elf, jit_elf);
+    jit_load(jit.elf + 1, jit_micro_elf);
+    jit_stub("loop_head"); jit_stub("loop_left"); jit_stub("ir_left");
     jit.go = jit.at;
     jit.at += 16;
     jit_put(jit.go, jit.pieces + P_GO, &(Holes){0});
@@ -3719,13 +3729,15 @@ static void jit_put(u8 *to, const Stencil *t, const Holes *h) { // copies a sten
     for (u32 j = 0; j < t->nrel; j++) {
         const Rela *rel = t->rel + j;
         if (rel->off - t->off >= t->size) continue;
-        const Sym *sym = jit.sym + rel->sym;
-        const char *name = jit.str + sym->name;
+        const Sym *sym = t->elf->sym + rel->sym;
+        const char *name = t->elf->str + sym->name;
         u8 *x = to + (rel->off - t->off);
         i64 v = !strcmp(name, "HA") ? h->a : !strcmp(name, "HB") ? h->b : !strcmp(name, "HC") ? h->c : !strcmp(name, "HJ") ? h->j
-              : !strcmp(name, "NEXT") ? (i64)h->next : !strcmp(name, "JUMP") ? (i64)h->jump : !strcmp(name, "LEAVE") ? (i64)h->leave : h->head && !strcmp(name, "loop_head") ? (i64)h->head
-              : sym->sec && jit.sec[sym->sec] ? (i64)(jit.sec[sym->sec] + sym->val) : (i64)jit_stub(name);
+              : !strcmp(name, "NEXT") ? (i64)h->next : !strcmp(name, "JUMP") ? (i64)h->jump : !strcmp(name, "LEAVE") ? (i64)h->leave : !strcmp(name, "FN") ? (i64)h->fn : h->head && !strcmp(name, "loop_head") ? (i64)h->head
+              : sym->sec && t->elf->sec[sym->sec] ? (i64)(t->elf->sec[sym->sec] + sym->val) : (i64)jit_stub(name);
         v += rel->add;
+        if (rel->type == R_ABS64) { memcpy(x, &v, 8); continue; }
+        if (rel->type == R_ABS8) { *x = (u8)v; continue; }
         if (rel->type == R_PC32 || rel->type == R_PLT32) v -= (i64)x;
         else if (rel->type != R_ABS32 && rel->type != R_ABS32S) jit_broken("relocation", name);
         int32_t v32 = (int32_t)v;
@@ -3733,8 +3745,6 @@ static void jit_put(u8 *to, const Stencil *t, const Holes *h) { // copies a sten
         memcpy(x, &v32, 4);
     }
 }
-#include "ir.h"
-static bool ir_all; // --ir: everything goes through ir_step
 #endif
 #ifndef PH_AOT
 
@@ -3949,19 +3959,24 @@ static void loop_homes(Lc *c) { // arguments of a call of the function to itself
         c->same[key] = 0;
     }
 }
+#ifdef PH_JIT
+#define IR_ON ir_on
+#else
+#define IR_ON false
+#endif
 static void loops_find(Fn *f) { // from the end: the first jump back seen is the last of its loop
     for (u32 i = f->ncode; i--;) {
         int a = (int16_t)f->code[i].a;
         if (!jumps(f->code[i].op) || a >= 0 || loop_find(f, f->code + i + a)) continue;
         u32 s = i + a, j = s;
-        while (j <= i && loop_op(f->code[j].op)) j++;
+        while (j <= i && (IR_ON || loop_op(f->code[j].op))) j++;
         if (j <= i) continue;
         f->loops = realloc(f->loops, (f->nloops + 1) * sizeof(Loop));
         f->loops[f->nloops++] = (Loop){.start = s, .end = i};
     }
     bool own = false;
     for (u32 i = 0; i < f->ncode; i++) own |= (f->code[i].op == O_CALL_K || f->code[i].op == O_TCALL_K) && f->k[f->code[i].c].t == T_FN && f->k[f->code[i].c].f->fn == f && f->code[i].b == f->nparams;
-    if (!own || !f->nparams || f->exact != f->nparams || f->ntries || f->ncode > MORE || loop_find(f, f->code)) return;
+    if (IR_ON || !own || !f->nparams || f->exact != f->nparams || f->ntries || f->ncode > MORE || loop_find(f, f->code)) return;
     f->loops = realloc(f->loops, (f->nloops + 1) * sizeof(Loop));
     f->loops[f->nloops++] = (Loop){.end = f->ncode - 1, .plain = true, .whole = true};
 }
@@ -4606,7 +4621,7 @@ static void loop_emit(Lc *c, u32 i) {
 #ifdef PH_JIT
 static const char *jit_tail(const Stencil *t) { // where the last instruction jumps to
     for (u32 j = 0; j < t->nrel; j++)
-        if (t->rel[j].off == t->off + t->size - 4 && t->code[t->size - 5] == 0xE9) return jit.str + jit.sym[t->rel[j].sym].name;
+        if (t->rel[j].off == t->off + t->size - 4 && t->code[t->size - 5] == 0xE9) return t->elf->str + t->elf->sym[t->rel[j].sym].name;
     return "";
 }
 static Op loop_place(const Rec *rec, u32 n, u32 first, Op before) { // in memory, from `first` on; the last is followed by 0
@@ -4785,9 +4800,50 @@ end:
 }
 #endif
 #ifdef PH_JIT
+#include "ir.h"
+static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, int turns) { // runs a little to see what happens, then the loop is compiled for that
+    Ins *head = f->code + l->start;
+    Value *at = *r;
+    for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *pc == head && *r <= at;
+    Op made = NULL;
+    for (int peel = 1; peel >= 0 && !made; peel--) {
+        bool ok = ir_analyze(vm, f, l, peel);
+#ifdef PH_IRDEBUG
+        if (ok && getenv("PH_IRLOG")) { printf("%s:%u\n", f->name, l->start); ir_show(); }
+#endif
+        if (ok) made = ir_code_of();
+        if (!made && getenv("PH_IRLOG")) fprintf(stderr, "ir: %s:%u %s\n", f->name, l->start, g.why);
+        ir_free();
+    }
+    if (made) l->made = made;
+    head->fn = l->made ? l->made : l->normal;
+}
+static CC int ir_left(Vm *vm, Value *r, Ins *exit) { // the code of a loop leaves here: what comes now it had not seen
+    Exit *x = (Exit *)exit;
+    Ins *pc = x->pc;
+    r = (Value *)((char *)r + x->off);
+    if (++x->count >= 10u << x->l->tries && x->l->tries < 12) {
+        u32 news = ir_news;
+        x->count = 0;
+        x->l->tries++;
+        ir_loop(vm, &r, &pc, x->f, x->l, 1);
+        (void)news;
+        if (!pc) return 0;
+    }
+    Loop *h = pc >= FRAME(r)->fn->code && pc < FRAME(r)->fn->code + FRAME(r)->fn->ncode ? loop_find(FRAME(r)->fn, pc) : NULL;
+    TAIL (h ? h->normal : pc->fn)(vm, r, pc);
+}
 static CC int loop_head(Vm *vm, Value *r, Ins *pc) { // also reached when the types are not the ones compiled for
     Fn *f = FRAME(r)->fn;
     Loop *l = loop_find(f, pc);
+    if (ir_on) {
+        if (++l->heat == 50) {
+            ir_loop(vm, &r, &pc, f, l, 2);
+            if (!pc) return 0;
+            TAIL pc->fn(vm, r, pc);
+        }
+        TAIL l->normal(vm, r, pc);
+    }
     if (++l->heat >= 50u << l->late) {
         l->heat = 0;
         Op made = l->tries < VERSIONS ? l->tries++, loop_compile(vm, f, l, r) : l->nlist ? NULL : l->normal;
@@ -4814,7 +4870,7 @@ static void jit_fn(Fn *f) {
         Stencil *t = jit.st + f->code[i].op;
         if (!t->code) jit_broken("missing", op_names[f->code[i].op]);
         for (u32 j = 0; j < t->nrel; j++) {
-            const char *name = jit.str + jit.sym[t->rel[j].sym].name;
+            const char *name = t->elf->str + t->elf->sym[t->rel[j].sym].name;
             if (t->rel[j].off - t->off < t->size && !strncmp(name, "ph_", 3)) jit_stub(name);
         }
     }
@@ -5268,6 +5324,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--nojit")) use_jit = false;
 #ifdef PH_JIT
         else if (!strcmp(argv[i], "--ir")) { ir_all = true; ir_init(); }
+        else if (!strcmp(argv[i], "--new")) { ir_on = true; ir_init(); }
 #endif
         else if (!strcmp(argv[i], "--dump")) show = true;
         else if (!strcmp(argv[i], "build")) build = true;
