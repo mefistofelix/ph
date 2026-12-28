@@ -71,7 +71,7 @@ typedef Value (*Native)(Vm *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
 typedef struct { u32 start, end, target, reg; } Try;
 typedef struct { Ctype *ret, **arg; u32 n; bool more, easy; } Csig; // more: ... at the end. easy: see c_easy
-typedef struct { void *at; Csig *sig; } Cfn;
+typedef struct Cfn { void *at; Csig *sig; } Cfn;
 typedef struct Fn {
     const char *name, *file;
     Native native;

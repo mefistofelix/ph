@@ -21,7 +21,11 @@ typedef struct Ways { u64 way[3]; u32 set, many; u64 val[14]; } Ways; // of an i
 static const char *ir_fns[O_COUNT];
 static u8 ir_cls[4096], ir_rare[4096]; // by number of metadata: the class of a load, the unlikely sides of a branch
 
-static bool ir_is(const char *p, const char *w) { return !strncmp(p, w, strlen(w)); }
+static bool ir_is(const char *p, const char *w) { while (*w && *p == *w) { p++; w++; } return !*w; }
+static const char *ir_in(const char *p, const char *w) { // in what is left of the line
+    for (; *p != '\n'; p++) if (ir_is(p, w)) return p;
+    return NULL;
+}
 static void ir_init(void) {
     static struct { const char *at; int s; long long off; } meta[4096];
     static const char *names[4096];
@@ -54,7 +58,7 @@ static void ir_init(void) {
         const char *n = names[s < 0 ? ~s : s];
         if (!n) continue;
         bool value = s >= 0 && (ir_is(n, "Value\"") || ir_is(n, "Entry\"")), arr = s >= 0 && ir_is(n, "Arr\""), mem = s >= 0 && ir_is(n, "Mem\"");
-        if (s < 0) ir_cls[i] = ir_is(n, "int\"") ? C_RC : strstr(n, "_ZTS2Fn\"") == n + 3 || strstr(n, "_ZTS4Type\"") == n + 3 ? C_KNOWN : C_ELEM;
+        if (s < 0) ir_cls[i] = ir_is(n, "int\"") ? C_RC : ir_is(n + 3, "_ZTS2Fn\"") || ir_is(n + 3, "_ZTS4Type\"") ? C_KNOWN : C_ELEM;
         else if (value && off < 16) ir_cls[i] = off == 0 ? C_ELEM : off == 8 ? C_TAG : C_CHAIN;
         else if (ir_is(n, "Str\"") && off) ir_cls[i] = C_STR;
         else if (ir_is(n, "Ins\"") && !off) ir_cls[i] = C_INS;
@@ -103,7 +107,7 @@ static Arg ir_arg(const char **pp, u32 bits) { // skips type and attributes. End
         if (ir_is(p, "poison")) { p += 6; break; }
         if (*p == '@' && p[1] == 'H') { a.hole = (u8)p[2]; p += 3; break; }
         if (ir_is(p, "add ") || ir_is(p, "ptrtoint ")) { // a constant expression: one hole, maybe with a number added
-            const char *e = strchr(p, '('), *h = strstr(p, "@H");
+            const char *e = strchr(p, '('), *h = ir_in(p, "@H");
             u32 depth = 0;
             bool add = *p == 'a';
             for (;; e++) {
@@ -171,18 +175,18 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         } else if (ir_eat(&q, "br ")) {
             if (ir_eat(&q, "i1 ")) { i->op = I_BR; i->mark = (short)ways; ways += 2; VAL(1); }
             else i->op = I_JMP;
-            while ((q = strstr(q, "label %")) && q < strchr(line, '\n')) { q += 7; GOES(atoi(q)); }
-            if (i->op == I_BR && (q = strstr(line, "!prof !")) && q < strchr(line, '\n')) i->cls = ir_rare[atoi(q + 7)];
+            while ((q = ir_in(q, "label %"))) { q += 7; GOES(atoi(q)); }
+            if (i->op == I_BR && (q = ir_in(line, "!prof !"))) i->cls = ir_rare[atoi(q + 7)];
         } else if (ir_eat(&q, "switch ")) { // a chain of tests
             u32 bits = ir_type(&q), first = (u32)b->text;
             Arg v = ir_arg(&q, bits);
-            int other = atoi(strstr(q, "label %") + 7), last = -1;
+            int other = atoi(ir_in(q, "label %") + 7), last = -1;
             u16 count = 0;
             nv++;
             for (p = strchr(p, '\n') + 1; *(q = ir_word(p)) != ']'; p = strchr(p, '\n') + 1) {
                 if (last >= 0) { b->n = (u16)(in + ni - b->i); b = bl + nb; *b = (Block){.i = in + ni, .text = (u16)first}; }
                 Arg k = ir_arg(&q, bits);
-                last = atoi(strstr(q, "label %") + 7);
+                last = atoi(ir_in(q, "label %") + 7);
                 in[ni++] = (Inst){.op = IR_EQ, .bits = (u8)bits, .n = 2, .out = (short)(nv - 1), .mark = -1, .a = args + na}; args[na++] = v; args[na++] = k;
                 in[ni++] = (Inst){.op = I_BR, .n = 3, .out = -1, .mark = (short)ways, .a = args + na}; ways += 2;
                 args[na++] = (Arg){.id = (short)(nv - 1)}; args[na++] = (Arg){.k = block[last], .id = -1};
@@ -210,7 +214,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
             i->bits = (u8)(bits & ~1u ? bits & ~1u : 1); i->flag = bits & 1 && bits > 1 ? REAL : 0;
             VAL(i->bits); q++; VAL(i->bits);
         } else if (ir_eat(&q, "icmp ") || ir_eat(&q, "fcmp ")) {
-            bool f = *line != '%' ? false : strstr(line, "= fcmp") && strstr(line, "= fcmp") < strchr(line, '\n');
+            bool f = ir_in(line, "= fcmp");
             ir_eat(&q, "samesign ");
             what = "comparison";
             for (u32 j = 0; j < 10; j++) if (ir_eat(&q, f ? ftests[j].n : tests[j].n)) { i->op = f ? ftests[j].op : tests[j].op; i->flag = f ? ftests[j].flag : tests[j].flag; what = NULL; break; }
@@ -275,8 +279,8 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
             }
             if (what) break;
         }
-        const char *end = strchr(line, '\n'), *tb = strstr(line, "!tbaa !");
-        if (tb && tb < end) i->cls = ir_cls[atoi(tb + 7)];
+        const char *tb = ir_in(line, "!tbaa !");
+        if (tb) i->cls = ir_cls[atoi(tb + 7)];
         if (i->op == I_LOAD && (i->cls == C_TAG || i->cls == C_KNOWN) && vals < 14) i->mark = (short)vals++;
         ni++;
         b->n = (u16)(in + ni - b->i);
@@ -1181,7 +1185,7 @@ static void ir_block(Spot *s) {
             ir_split(x[1], &base, &off);
             ir_write(base, off, i->bits / 8, i->cls, i->flag & REAL ? ir_as(x[0], true) : x[0]);
             int at = ir_fact(&g.now, base, off, 4);
-            if (i->flag & REAL && i->bits == 32 && at >= 0) ir_unfact(&g.now, at); // rounded
+            if (i->flag & REAL && i->bits == 32 && at >= 0) { if (g.now.m[at].dirty) ir_put(g.now.m + at); ir_unfact(&g.now, at); } // rounded
         } else if (i->op == I_CALL) ir_call(i, x, n);
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
         else if (i->op == I_RET) { ir_flush(false); ir_eff((Eff){.op = E_END}); break; } // of the program

@@ -3769,11 +3769,14 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
     u32 n = 0;
     for (; n < 5000 && turns && ir_step(vm, r, pc); n++) {
         turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
-        Loop *x = turns && *r == at ? loop_find(f, *pc) : NULL;
-        if (!x || x->once || !x->nver || x->start <= l->start || x->end > l->end || ++x->met < 3) continue;
+        Fn *in = turns && *r >= at ? FRAME(*r)->fn : NULL;
+        Loop *x = in ? loop_find(in, *pc) : NULL;
+        if (!x || x->once || !x->nver || (*r == at && (x->start <= l->start || x->end > l->end)) || ++x->met < 3) continue;
         x->met = 0; // made already, and seen turning: there is no need to go through it all
+        Ins *then = in->code + x->end + 1;
+        for (Value *q = *r; q > at; q -= FRAME(q)->delta) then = FRAME(q)->ret; // or through what it calls
         ir_forget();
-        ir_until = (__typeof(ir_until)){f, l, v, at, f->code + x->end + 1, f->code[x->end + 1].fn};
+        ir_until = (__typeof(ir_until)){f, l, v, at, then, then->fn};
         ir_until.at->fn = ir_wake;
         return;
     }
