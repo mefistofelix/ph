@@ -188,7 +188,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         else if (ir_eat(&q, "unreachable")) i->op = I_RET;
         else if (ir_eat(&q, "getelementptr ")) {
             while (ir_eat(&q, "inbounds ") || ir_eat(&q, "nuw ") || ir_eat(&q, "nusw ")) {}
-            u32 z = ir_eat(&q, "%struct.Value") ? 4 : ir_eat(&q, "%struct.Entry") ? 5 : ir_eat(&q, "i8") ? 0 : ir_eat(&q, "i32") ? 2 : ir_eat(&q, "i64") || ir_eat(&q, "ptr") ? 3 : 99;
+            u32 z = ir_eat(&q, "%struct.Value") ? 4 : ir_eat(&q, "%struct.Entry") || ir_eat(&q, "%struct.Found") ? 5 : ir_eat(&q, "i8") ? 0 : ir_eat(&q, "i32") ? 2 : ir_eat(&q, "i64") || ir_eat(&q, "ptr") ? 3 : 99;
             if (z == 99) { what = "pointer"; break; }
             i->op = I_GEP; i->bits = (u8)z; q++;
             VAL(64); q++; VAL(64);
@@ -364,9 +364,12 @@ static u64 ir_pure(const Inst *i, const u64 *x, Mk mk) {
     return i->flag & NEGATE ? mk(IR_XOR, v, KK(1)) : v;
 }
 static i64 ir_hole(const Ins *in, u8 hole) { return hole == 'A' ? in->a * 16 : hole == 'B' ? in->b * 16 : hole == 'C' ? in->c * 16 : hole == 'J' ? (int16_t)in->a * 16 : 0; }
+static Past **ir_past; // of the version that is being made
 static Ways *ir_seen(Fn *f, const Ins *pc) {
-    if (!f->seen) f->seen = calloc(f->ncode, sizeof(Ways));
-    return f->seen + (pc - f->code);
+    Past *s = *ir_past;
+    while (s && s->f != f) s = s->next;
+    if (!s) { s = malloc(sizeof *s); *s = (Past){*ir_past, f, calloc(f->ncode, sizeof(Ways))}; *ir_past = s; }
+    return s->w + (pc - f->code);
 }
 static u32 ir_news; // how many things were seen for the first time
 static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and remembers what it saw. False: the program ends, or it cannot
@@ -438,7 +441,7 @@ static struct {
     Vm *vm; Fn *f; Loop *l; void *mem; u8 *room; size_t left;
     Nod *n; int nn, cn; int hash[8192];
     At *ats[1024]; int nat; Spot **s; u32 ns, cs, nid;
-    bool ok, peel; const char *why; struct Exit *exits; At *at; Spot *spot; Eff eff[512]; u32 neff;
+    bool ok, peel; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
     State now; Fact m[FACTS + 8]; Know k[KNOWS + 8];
 } g;
 static bool ir_fail(const char *why) { if (g.ok) g.why = why; return g.ok = false; }
@@ -726,7 +729,7 @@ static void ir_meet(Spot *s) {
     if (!s->head) s->nphi = 0; // only the beginning of a loop waits for what comes back
     u32 n = s->nin, before = s->nphi;
     if (n == 1 && !s->nphi) { ir_thaw(a); return; }
-    int v[n];
+    int v[n]; // what lies there may be another kind of thing, coming from there: then nothing is known
     g.now = (State){.m = g.m, .k = g.k, .spent = a->spent};
     for (u32 j = 1; j < n; j++) g.now.spent |= s->in[j]->st->spent;
     for (u32 i = 0; i < a->nm; i++) {
@@ -736,7 +739,7 @@ static void ir_meet(Spot *s) {
         v[0] = f->val;
         for (u32 j = 1; j < n && all; j++) {
             int q = ir_fact(s->in[j]->st, f->base, f->off, f->size);
-            if ((all = q >= 0)) { v[j] = s->in[j]->st->m[q].val; dirty |= s->in[j]->st->m[q].dirty; }
+            if ((all = q >= 0 && s->in[j]->st->m[q].cls == f->cls)) { v[j] = s->in[j]->st->m[q].val; dirty |= s->in[j]->st->m[q].dirty; }
         }
         if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v); }
     }
@@ -810,7 +813,8 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     }
     for (u32 j = 0; j < s->nlate; j++) if (s->late[j].cls == cls && (s->late[j].base != base || !(s->late[j].off >= off + size || s->late[j].off + s->late[j].size <= off))) { ir_late(false); break; }
     for (int j = 0; j < s->nm; j++) if (s->m[j].dirty && s->m[j].base == base && !(s->m[j].off >= off + size || s->m[j].off + s->m[j].size <= off)) { ir_fail("part of a value"); return ir_num(0); }
-    if (!ir_own(base) && (N(ir_root(base)).op == IR_R || N(ir_root(base)).op == IR_VM)) { ir_fail("a register chosen while running"); return ir_num(0); }
+    int root = N(ir_root(base)).op; // only C writes the tables of the machine
+    if (!ir_own(base) && (root == IR_R || (root == IR_VM && cls != C_KNOWN && cls < C_FIELD))) { ir_fail("a register chosen while running"); return ir_num(0); }
     int v = ir_node(IR_OUT, real, (int)g.spot->id, n, (i64)size, size == 4 && real ? 64 : size * 8, cls);
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
@@ -1104,8 +1108,9 @@ typedef struct { int at[PLACES]; } Places;
 typedef struct Blk { Spot *in, *out; Mop *op; u32 n, cap, depth, index; u64 *avail; u16 *next, most[2]; int label; Places *st; } Blk;
 typedef struct { int label, fix, reg, by; i64 k; Places st; At *at; Edge *e; } Cold; // code out of the way: something has to be put right before leaving, or before going on
 typedef struct { u32 id; i64 k; int next, away; const char *fn; } Out;
-typedef struct Exit { struct Loop *l; Fn *f; Ins *pc; int off; u32 count; } Exit;
+typedef struct { Loop *l; Version *v; Fn *f; Ins *pc; int off; u32 count; bool first; } Exit; // first: in the turn before the loop
 static struct {
+    Version *v;
     Blk **b; u32 nb, words; u64 *avail; int nv;
     Use use[300]; u32 nu;
     Places s; u16 *dist; int pin[32]; u32 npin; bool cold;
@@ -1412,7 +1417,7 @@ static void ir_exit(const At *a) { // writes what is still only in registers, an
     m.nu = 0;
     for (u32 i = 0; i < a->st->nm && g.ok; i++) { const Fact *f = a->st->m + i; if (f->dirty) ir_write_back(f->base, f->off, f->size, ir_part(f->val, f->size)); }
     Exit *x = calloc(1, sizeof *x);
-    *x = (Exit){g.l, g.f, a->w->fn->code + a->ins, a->w->base, 0};
+    *x = (Exit){g.l, m.v, g.f, a->w->fn->code + a->ins, a->w->base, 0, g.peel && a->path[1] == 1};
     ir_out(U_SETX, 0, 0, (i64)(uintptr_t)x);
     ir_out(U_LEFT, 0, 0, 0);
     m.cold = false;
@@ -1656,6 +1661,51 @@ static LONG CALLBACK ir_crash(EXCEPTION_POINTERS *e) {
     exit(99);
 }
 #endif
+#if defined PH_IRDEBUG && defined _WIN32
+#undef clock
+static struct { u32 made, base, cmade, cbase, hot[4000], where[4000][64]; HANDLE main, lock; } ir_prof; // where the time goes, by samples (PH_IRPROF=1): printed at every clock()
+static int ir_who(u8 *ip) { for (u32 i = 0; i < ir_nmade; i++) if (ip >= ir_made[i].at && ip < ir_made[i].end) return (int)i; return ip >= jit.mem && ip < jit.at ? -1 : -2; }
+static DWORD WINAPI ir_sampler(void *arg) {
+    (void)arg;
+    for (;;) {
+        LARGE_INTEGER a, b; QueryPerformanceCounter(&a); do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < 300);
+        WaitForSingleObject(ir_prof.lock, INFINITE); // taken for good at the end: nobody may be left suspended
+        SuspendThread(ir_prof.main);
+        CONTEXT c = {.ContextFlags = CONTEXT_CONTROL};
+        if (GetThreadContext(ir_prof.main, &c)) {
+            int w = ir_who((u8 *)c.Rip);
+            if (w >= 0) { ir_prof.made++; ir_prof.hot[w]++; }
+            else if (w == -1) ir_prof.base++;
+            else {
+                u8 **sp = (u8 **)c.Rsp;
+                for (int n = 0; n < 150 && w == -2; n++) w = ir_who(sp[n]);
+                if (w >= 0) { ir_prof.cmade++; ir_prof.hot[w]++; } else ir_prof.cbase++;
+            }
+        }
+        ResumeThread(ir_prof.main);
+        ReleaseMutex(ir_prof.lock);
+    }
+    return 0;
+}
+static void ir_quiet(void) { WaitForSingleObject(ir_prof.lock, INFINITE); }
+static void ir_mark(void) {
+    static int on = -1; static u32 last_made;
+    if (on < 0 && (on = getenv("PH_IRPROF") != NULL)) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &ir_prof.main, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        ir_prof.lock = CreateMutex(NULL, FALSE, NULL);
+        atexit(ir_quiet);
+        CreateThread(NULL, 0, ir_sampler, NULL, 0, NULL);
+    }
+    if (!on) return;
+    u32 all = ir_prof.made + ir_prof.base + ir_prof.cmade + ir_prof.cbase, best = 0;
+    for (u32 i = 0; i < ir_nmade; i++) if (ir_prof.hot[i] > ir_prof.hot[best]) best = i;
+    if (!all) all = 1;
+    fprintf(stderr, "prof new %u%% C-of-new %u%% base %u%% C-of-base %u%% (%u samples, %u compiled, hottest %u)\n", ir_prof.made * 100 / all, ir_prof.cmade * 100 / all, ir_prof.base * 100 / all, ir_prof.cbase * 100 / all, all, ir_nmade - last_made, best + 1);
+    last_made = ir_nmade;
+    ir_prof.made = ir_prof.base = ir_prof.cmade = ir_prof.cbase = 0;
+    memset(ir_prof.hot, 0, sizeof ir_prof.hot);
+}
+#endif
 static Op ir_install(void) { // copies the stencils
     u8 **at = ir_room((m.no + 1) * sizeof *at), *p = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15), *start = p;
     u8 *how = ir_room(m.no);
@@ -1699,8 +1749,9 @@ static Op ir_install(void) { // copies the stencils
 #endif
     return (Op)start;
 }
-static Op ir_code_of(void) {
+static Op ir_code_of(Version *v) {
     memset(&m, 0, sizeof m);
+    m.v = v;
     m.b = ir_room(g.ns * sizeof *m.b);
     for (u32 i = 0; i < g.ns; i++) {
         Spot *s = g.s[i], *p;

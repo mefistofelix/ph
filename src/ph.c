@@ -377,7 +377,6 @@ static Value error_new(Vm *vm, const char *type, const char *fmt, ...) {
 #define THROW(type, ...) ph_throw(vm, pc, error_new(vm, type, __VA_ARGS__))
 static const char *const type_names[] = {"null", "bool", "int", "float", "?", "string", "array", "function", "struct"};
 
-#define IS_REF(f, i) ((i) < 64 && (f)->refs >> (i) & 1)
 API int ph_throw(Vm *vm, Ins *pc, Value err) { // without pc it only leaves the error in vm->err
     if (!pc) { set(vm, &vm->err, err); return 3; }
     Fn *f = FRAME(vm->r)->fn;
@@ -424,25 +423,7 @@ enum { L_C = O_COUNT, L_SELF, L_AGAIN, L_CAST }; // only in loops: a call of a C
 static const u8 base_op[] = {OPS(X, XK) L_C, L_SELF, L_AGAIN, L_CAST}; // without _K
 #undef X
 #undef XK
-struct Type {
-    const char *name;
-    u8 kind; bool known; // known: something defined it, it was not only mentioned
-    u32 id, line;
-    Value names;         // methods, or for a file everything it defines: functions, types as TYPE(), states as "$name"
-    Type **list; u32 nlist;
-    struct Ctype *ct;    // null: no layout
-};
 #define TYPE(p) INT((i64)(intptr_t)(p))
-
-typedef struct { Str *name; struct Ctype *t; u32 off; } Field;
-typedef struct Ctype {
-    const char *name; u8 kind; u32 size, align;
-    bool any, text;      // holds ph values; char, whose arrays are text
-    bool fixed;          // a pointer to const. Pointers have `of`: what they point to
-    u32 shape;           // see Mem
-    u32 n; struct Ctype *of; Field *f; // n elements, or n fields
-    Type *type;          // of a struct or an array read as a value
-} Ctype;
 
 static Type *type_new(Vm *vm, const char *name, u8 kind) {
     Type *t = keep(vm, sizeof *t);
@@ -450,8 +431,6 @@ static Type *type_new(Vm *vm, const char *name, u8 kind) {
     GROW(vm, vm->types, vm->ntypes);
     return vm->types[vm->ntypes++] = t;
 }
-typedef struct Found Found;
-static Type *type_of(Value *v) { return v->t == T_ARR ? v->a->type : v->t == T_MEM ? v->m->type : NULL; }
 static Value *type_method(Type *t, Str *name, int depth) { // the type itself, then its list in order
     if (!t || depth > 32) return NULL;
     Value *v = t->names.t == T_ARR ? arr_at(t->names.a, str_hash(name), name) : NULL;
@@ -499,12 +478,6 @@ static bool mem_field(u8 **p, Ctype **t, i64 i, Str *s) { // from a struct or an
     if ((*t)->kind == C_ARRAY && !s && (u64)i < (*t)->n) { *t = (*t)->of; *p += i * (*t)->size; return true; }
     if ((*t)->kind == C_STRUCT && s) for (Field *f = (*t)->f, *end = f + (*t)->n; f < end; f++)
         if (f->name == s || str_eq(f->name, s)) { *p += f->off; *t = f->t; return true; }
-    return false;
-}
-static bool mem_known(u8 **p, Ctype **t, Value *key) { // the usual keys: a literal, which exists only once like the names of fields, or an index
-    if (key->t == T_INT) return (*t)->kind == C_ARRAY && mem_field(p, t, key->i, NULL);
-    if (key->t == T_STR && (*t)->kind == C_STRUCT) for (Field *f = (*t)->f, *end = f + (*t)->n; f < end; f++)
-        if (f->name == key->s) { *p += f->off; *t = f->t; return true; }
     return false;
 }
 static Value mem_load(Vm *vm, u8 *p, Ctype *t) { // new reference
@@ -593,7 +566,7 @@ static bool mem_enter(Vm *vm, Value *key, i64 i, Str *s, Mem **whole) {
         *whole = v->m;
         vm->at.p = v->m->data; vm->at.t = v->m->type->ct;
     }
-    return mem_known(&vm->at.p, &vm->at.t, key) || mem_field(&vm->at.p, &vm->at.t, i, s);
+    return field(&vm->at.p, &vm->at.t, key) || mem_field(&vm->at.p, &vm->at.t, i, s);
 }
 static int mem_point(Vm *vm, bool load) { // vm->ref becomes the field at vm->at
     if (vm->at.t->kind == C_ANY) { vm->ref = (Value *)vm->at.p; return 0; }
@@ -608,10 +581,7 @@ static int mem_point(Vm *vm, bool load) { // vm->ref becomes the field at vm->at
     }
     return set(vm, &vm->cell, v);
 }
-API int ph_store(Vm *vm, Ins *pc, Value *v) {
-    if (vm->at.t->kind < C_ANY && v->t >= T_BOOL && v->t <= T_FLT && vm->at.t->kind != C_BOOL && c_put(vm->at.p, vm->at.t->kind, v)) return 0;
-    return mem_store(vm, pc, vm->at.p, vm->at.t, v, NULL);
-}
+API int ph_store(Vm *vm, Ins *pc, Value *v) { return mem_store(vm, pc, vm->at.p, vm->at.t, v, NULL); }
 static u32 base_of(Vm *vm, Type *t) { u32 i = 0; while (i < T_MEM && vm->base[i] != t) i++; return i; } // T_MEM: not a base type
 static bool cast(Vm *vm, Value *a, u32 to) { // to a base type, by the rules of the fields of a layout
     Value x;
@@ -659,23 +629,19 @@ static Value *method_of(Vm *vm, Value *self, Str *name) {
     return f ? f : type_method(vm->base[self->t], name, 0);
 }
 API int ph_method(Vm *vm, Ins *pc, Value *base, Value *name) {
-    Type *t = type_of(base + 2), *b = vm->base[base[2].t];
-    Found *known = vm->found + ((((uintptr_t)t ^ (uintptr_t)name->s) >> 4) + base[2].t) % 32;
-    bool hit = known->type == (t ? t : b) && known->name == name->s && known->kind == base[2].t;
-    if (hit && known->f) {
-        base[0] = *known->f;
-        return !(base[0].f->fn->refs & 1);
-    }
+    Type *t = type_of(base + 2), *any = t ? t : vm->base[base[2].t];
+    Found *known = found(vm, any, name->s, base[2].t);
+    bool hit = known->type == any && known->name == name->s && known->kind == base[2].t;
     Value *f = hit ? NULL : method_of(vm, base + 2, name->s);
     if (!f && base[2].t == T_ARR && ((f = named(base + 2, name)) || (f = arr_at(base[2].a, str_hash(name->s), name->s))) && f->t == T_FN && f->f->fn->c) { // $lib.f(): no $this
-        *known = (Found){t ? t : b, name->s, NULL, base[2].t}; // no such method
+        *known = (Found){any, name->s, NULL, base[2].t}; // no such method
         adopt(vm, base[2].a, f, name->s);
         base[0] = copy(*f);
         set(vm, base + 2, (Value){.t = T_UNDEF});
         return 1;
     }
     if (!f || f->t != T_FN) return THROW("Error", "%s has no method %s", t ? t->name : type_names[base[2].t], name->s->s);
-    *known = (Found){t ? t : b, name->s, f, base[2].t}; // forgotten when a file adds names
+    *known = (Found){any, name->s, f, base[2].t}; // forgotten when a file adds names
     base[0] = *f; // not counted: methods are never freed
     return !(f->f->fn->refs & 1);
 }
@@ -880,14 +846,7 @@ API int ph_get(Vm *vm, Ins *pc, Value *a, Value *b, Value *c) { // what is missi
         bool lent = b->t == T_UNDEF;
         u8 *p = lent ? b->p : b->m->data;
         Ctype *t = lent ? vm->types[b->x]->ct : b->m->type->ct;
-        if (mem_known(&p, &t, c) || (key_norm(c, &i, &s) && mem_field(&p, &t, i, s))) {
-            if (t->kind < C_ANY) return set(vm, a, c_get(p, t->kind));
-            // $a.b.c: b is not copied if the next instruction takes c. What it is lent belongs to a variable, or it would be freed here
-            bool lend = t->kind > C_ANY && !(t->kind == C_ARRAY && t->of->text) && (lent || a != b) && base_op[pc[1].op] == O_GET && pc[1].b == pc->a;
-            if (!lend) return set(vm, a, mem_load(vm, p, t));
-            a->x = t->type->id; // set() leaves it alone
-            return set(vm, a, (Value){.p = p, .t = T_UNDEF});
-        }
+        if (key_norm(c, &i, &s) && mem_field(&p, &t, i, s)) return set(vm, a, mem_load(vm, p, t));
         Value *v = !lent && b->m->extra.t == T_ARR && key_norm(c, &i, &s) ? arr_at(b->m->extra.a, i, s) : NULL;
         return set(vm, a, v ? copy(*v) : NIL);
     }
@@ -984,17 +943,6 @@ API int ph_grow(Vm *vm, Ins *pc, u32 need) {
     vm->pc = pc;
     return 2;
 }
-API int ph_return(Vm *vm, Value *a) { // like RET, but the ref parameters stay where the caller put them
-    Value *r = vm->r;
-    Frame fr = *FRAME(r);
-    Value v = IS_REF(fr.fn, a - r) ? copy(*a) : *a;
-    if (!IS_REF(fr.fn, a - r)) a->t = T_NULL;
-    for (u32 i = 0; i < fr.fn->nheld; i++) if (!IS_REF(fr.fn, i)) ph_clear(vm, r + i, 1);
-    r[-2] = v; r[-1].t = T_NULL;
-    vm->r = r - fr.delta;
-    vm->pc = fr.ret;
-    return 2;
-}
 static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs);
 static int call_error(Vm *vm, Ins *pc, Value *a, Value err) { // the variables passed with ref go back first, see LAND
     if (pc->op != O_CALLR && pc->op != O_CALLR_K) return ph_throw(vm, pc, err);
@@ -1041,7 +989,12 @@ API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
 NATIVE(count) { NEED(0, T_ARR); return INT(v[0].a->count); }
 NATIVE(strlen) { char b[40]; u32 len; text(v, b, &len); return INT(len); }
 NATIVE(type) { return str_lit(vm, type_of(v) ? type_of(v)->name : type_names[v[0].t]); }
-NATIVE(clock) { struct timespec t; timespec_get(&t, TIME_UTC); return FLT((double)t.tv_sec + t.tv_nsec / 1e9); }
+#if defined PH_IRDEBUG && defined _WIN32
+static void ir_mark(void);
+#else
+#define ir_mark()
+#endif
+NATIVE(clock) { ir_mark(); struct timespec t; timespec_get(&t, TIME_UTC); return FLT((double)t.tv_sec + t.tv_nsec / 1e9); }
 NATIVE(keys) { NEED(0, T_ARR); Arr *a = arr_new(vm); EACH(v[0].a, i, x) arr_push(vm, a, copy(key_at(v[0].a, i))); return ARR(a); }
 NATIVE(values) { NEED(0, T_ARR); Arr *a = arr_new(vm); EACH(v[0].a, i, x) arr_push(vm, a, copy(*x)); return ARR(a); }
 NATIVE(range) {
@@ -3596,7 +3549,9 @@ static const char *const op_names[] = {OPS(X, XK)};
 typedef struct { u16 id; bool swap; i64 a, b, c, j; u32 to, leave; } Rec; // a piece. a: register, c: constant, j: type or distance
 typedef struct { Rec *rec; u32 n, first, nk; Value *k; Known *how; u8 *types; Op made; } List; // the pieces of a loop: `first` is where they begin, the last is followed by 0. types: of the variables
 enum { VERSIONS = 4 };
-typedef struct Loop { u32 start, end; Op normal, made; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole; } Loop; // whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
+typedef struct Past { struct Past *next; Fn *f; struct Ways *w; } Past; // what the instructions of a function did, by the time this version was made
+typedef struct { Op made; Past *past; u64 *kinds; u32 tries; } Version; // of a loop, for one kind of data
+typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole; } Loop; // whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
 static void loop_forget(Loop *l) {
     while (l->nlist) { List *q = l->list + --l->nlist; free(q->rec); free(q->k); free(q->how); free(q->types); }
 }
@@ -4801,51 +4756,73 @@ end:
 #endif
 #ifdef PH_JIT
 #include "ir.h"
-static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, int turns) { // runs a little to see what happens, then the loop is compiled for that
+static u64 ir_kind(Value *v) { // what a loop was compiled for: an array, packed or not, or an object of this type, this function, a number
+    return v->t | (v->t == T_ARR ? (u64)!!v->a->h << 4 | (u64)(uintptr_t)v->a->type << 8 : v->t == T_MEM ? (u64)(uintptr_t)v->m->type << 8 : v->t == T_FN ? (u64)(uintptr_t)v->f->fn << 8 : 0);
+}
+static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
+    bool *alive = ir_alive(f, l->start);
+    for (u32 i = 0; i < f->nregs; i++) if (alive[i] && ir_kind(r + i) != v->kinds[i]) return false;
+    return true;
+}
+static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { // runs a little to see what happens, then the loop is compiled for that
     Ins *head = f->code + l->start;
     Value *at = *r;
+    ir_past = &v->past;
     for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *pc == head && *r <= at;
     Op made = NULL;
     for (int peel = 1; peel >= 0 && !made; peel--) {
         bool ok = ir_analyze(vm, f, l, peel);
 #ifdef PH_IRDEBUG
         if (ok && getenv("PH_IRLOG")) { printf("%s:%u\n", f->name, l->start); ir_show(); }
-#endif
-#ifdef PH_IRDEBUG
         static int count; if (getenv("PH_IRMAX") && ++count > atoi(getenv("PH_IRMAX"))) ok = false;
 #endif
-        if (ok) made = ir_code_of();
-        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s try %u, %u blocks, %u stencils\n", f->name, l->start, made ? "made" : g.why, l->tries, m.nb, m.no);
+        if (ok) made = ir_code_of(v);
+#ifdef PH_IRDEBUG
+        if (getenv("PH_IRWHY")) fprintf(stderr, "ir: %s:%u %s version %u try %u, %u blocks, %u stencils\n", f->name, l->start, made ? "made" : g.why, (u32)(v - l->ver), v->tries, m.nb, m.no);
+#endif
         ir_free();
     }
-    if (made) l->made = made;
-    head->fn = l->made ? l->made : l->normal;
+    if (made) v->made = made;
+    head->fn = v->made ? v->made : l->normal;
 }
 static CC int ir_left(Vm *vm, Value *r, Ins *exit) { // the code of a loop leaves here: what comes now it had not seen
     Exit *x = (Exit *)exit;
     Ins *pc = x->pc;
-    r = (Value *)((char *)r + x->off);
-    if (++x->count >= 10u << x->l->tries && x->l->tries < 12) {
-        u32 news = ir_news;
-        x->count = 0;
-        x->l->tries++;
-        ir_loop(vm, &r, &pc, x->f, x->l, 1);
-        (void)news;
-        if (!pc) return 0;
+    Version *v = x->v;
+    if (x->first && x->l->nver < 4 && !ir_fits(x->f, x->l, v, r)) { // just entered, with other data
+        x->f->code[x->l->start].fn = loop_head;
+        r = (Value *)((char *)r + x->off);
+    } else {
+        r = (Value *)((char *)r + x->off);
+        if (++x->count >= 10u << v->tries && v->tries < 12) {
+            x->count = 0;
+            v->tries++;
+            ir_loop(vm, &r, &pc, x->f, x->l, v, 1);
+            if (!pc) return 0;
+        }
     }
     Loop *h = pc >= FRAME(r)->fn->code && pc < FRAME(r)->fn->code + FRAME(r)->fn->ncode ? loop_find(FRAME(r)->fn, pc) : NULL;
     TAIL (h ? h->normal : pc->fn)(vm, r, pc);
+}
+static Op ir_head(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l) { // the version for this data, or a new one if it comes often
+    for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made && ir_fits(f, l, v, *r)) return (*pc)->fn = v->made;
+    if (++l->heat < 50) return l->normal;
+    l->heat = 0;
+    if (l->nver == 4) return (*pc)->fn = l->ver[3].made ? l->ver[3].made : l->normal;
+    Version *v = l->ver + l->nver++;
+    v->kinds = malloc(f->nregs * sizeof(u64));
+    bool *alive = ir_alive(f, l->start);
+    for (u32 i = 0; i < f->nregs; i++) v->kinds[i] = alive[i] ? ir_kind(*r + i) : 0;
+    ir_loop(vm, r, pc, f, l, v, 2);
+    return *pc ? (*pc)->fn : NULL;
 }
 static CC int loop_head(Vm *vm, Value *r, Ins *pc) { // also reached when the types are not the ones compiled for
     Fn *f = FRAME(r)->fn;
     Loop *l = loop_find(f, pc);
     if (ir_on) {
-        if (++l->heat == 50) {
-            ir_loop(vm, &r, &pc, f, l, 2);
-            if (!pc) return 0;
-            TAIL pc->fn(vm, r, pc);
-        }
-        TAIL l->normal(vm, r, pc);
+        Op next = ir_head(vm, &r, &pc, f, l);
+        if (!next) return 0;
+        TAIL next(vm, r, pc);
     }
     if (++l->heat >= 50u << l->late) {
         l->heat = 0;
@@ -5113,7 +5090,7 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
             Fn *f = t->s.fn;
             Gen g = {.p = p, .vm = vm, .f = f, .s = &t->s, .nloc = t->s.nvars, .top = t->s.nvars};
             f->nregs = f->nlocals = f->nheld = (u16)t->s.nvars;
-            if (f->nmin == f->nparams && !f->ncap && !f->refs) f->exact = f->nparams;
+            if (f->nmin == f->nparams && !f->ncap) f->exact = f->nparams | (f->refs ? REFS : 0);
             if (f == top.fn) for (u32 j = 0; j < u->nvars; j++) emit(&g, O_GET_K, j + 1, 0, constant(&g, str_lit(vm, u->vars[j])));
             list(&g, t->body);
             u32 r = reserve(&g, 1);

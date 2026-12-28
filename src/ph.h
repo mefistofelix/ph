@@ -44,6 +44,23 @@ struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; }; /
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[]; }; // shape: same number, same layout
+typedef struct { Str *name; struct Ctype *t; u32 off; } Field;
+typedef struct Ctype {
+    const char *name; u8 kind; u32 size, align;
+    bool any, text;      // holds ph values; char, whose arrays are text
+    bool fixed;          // a pointer to const. Pointers have `of`: what they point to
+    u32 shape;           // see Mem
+    u32 n; struct Ctype *of; Field *f; // n elements, or n fields
+    Type *type;          // of a struct or an array read as a value
+} Ctype;
+struct Type {
+    const char *name;
+    u8 kind; bool known; // known: something defined it, it was not only mentioned
+    u32 id, line;
+    Value names;         // methods, or for a file everything it defines: functions, types as TYPE(), states as "$name"
+    Type **list; u32 nlist;
+    Ctype *ct;    // null: no layout
+};
 // Something a loop has checked: an element, and if it is an array or a layout what is inside.
 enum { VIEWS = 24, SLOTS = 40 };
 typedef struct { Value *v; void *p; i64 n; } View;
@@ -66,12 +83,12 @@ typedef struct Fn {
     u16 nlocals; // registers from here up to nregs are temporaries
     u16 nheld;   // registers that can own memory at a return: variables, and temporaries of an open foreach or try
     u64 refs;    // parameters that go back to the caller, one bit each
-    u16 exact; // number of arguments that needs no special treatment, or 0xFFFF
+    u16 exact; // number of arguments that needs no special treatment, plus REFS if some are ref; or 0xFFFF
     u32 id;    // in vm->fns
     Cap *cap;
     Try *tries; u32 ntries;
     struct Loop *loops; u32 nloops; // private to the JIT
-    struct Ways *seen; bool *alive;
+    bool *alive; // which registers may still be read, before each instruction
 } Fn;
 typedef struct { const char *name, *src; size_t len; } File; // AOT: the sources are inside the executable
 // Where a constant of a loop comes from: a number, constant b of function a, function a, type a with tag b, or a function of a C library,
@@ -111,6 +128,7 @@ enum { C_INTS = 8, C_FLTS = 8, C_FEW = 0 };
     STACK(8), STACK(9), STACK(10), STACK(11), STACK(12), STACK(13), STACK(14), STACK(15))
 #endif
 
+typedef struct { Type *type; Str *name; Value *f; u32 kind; } Found; // type: of the value, or the one of all the values with its tag
 struct Vm {
     Value *r; Ins *pc;      // current frame; r is always up to date, pc only when an op returns 2
     Value *ref;             // cursor of write paths
@@ -118,6 +136,7 @@ struct Vm {
     Str *out;
     i64 slot[SLOTS + 1];    // of the values of a loop that have no register
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
+    struct { u8 *p; Ctype *t; } at; // the field behind cell
     Value *state;           // the state variables of all files
     View view[VIEWS + 1];   // of the loop in registers that is running; the last is a cursor inside a layout
     Value name;             // the string that is the next key, in a loop in registers
@@ -127,10 +146,9 @@ struct Vm {
     u32 epoch;              // grows when a file adds names: methods found before may no longer be right
     bool raised;            // an error is crossing a call with ref arguments: they go back first, see LAND
     // from here on private to ph.c
-    struct { u8 *p; struct Ctype *t; } at; // the field behind cell
-    u32 nstate;
+        u32 nstate;
     Type **types; u32 ntypes;
-    struct Found { Type *type; Str *name; Value *f; u32 kind; } found[32]; // the last methods called
+    Found found[32]; // the last methods called
     struct Unit **units; u32 nunits;
     void **own; u32 nown;   // blocks that live as long as the VM
     Type *root;             // names that every file sees
@@ -173,7 +191,6 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_as, (Vm *, Ins *, Value *, Value *, Value *)) \
     H(int, ph_store, (Vm *, Ins *, Value *)) \
     H(int, ph_method, (Vm *, Ins *, Value *, Value *)) \
-    H(int, ph_return, (Vm *, Value *)) \
     H(int, ph_throw, (Vm *, Ins *, Value)) \
     H(int, ph_fail, (Vm *, Ins *, int, Value *))
 #define H(ret, name, args) API ret name args;
@@ -205,6 +222,8 @@ INL int set_flt(Vm *vm, Value *a, double d) { // stores a double, or clang merge
 }
 INL int set_bool(Vm *vm, Value *a, bool b) { return set(vm, a, (Value){.i = b, .t = T_BOOL}); }
 INL bool truth(Value *v) { return LIKELY(v->t == T_BOOL || v->t == T_INT) ? v->i != 0 : ph_truth(v); }
+INL Type *type_of(Value *v) { return v->t == T_ARR ? v->a->type : v->t == T_MEM ? v->m->type : NULL; }
+INL Found *found(Vm *vm, Type *t, Str *name, u32 kind) { return vm->found + ((((uintptr_t)t ^ (uintptr_t)name) >> 4) + kind) % 32; }
 
 // ---- Operations ----
 // Result: 0 next instruction, 1 jump by pc->a, 2 restart from vm->r and vm->pc, 3 end.
@@ -354,6 +373,20 @@ INL bool c_put(u8 *p, int kind, Value *v) { // v: a number or a bool. False if i
     return true;
 }
 
+INL bool field(u8 **p, Ctype **t, Value *key) { // of a layout, by the usual keys: a literal, which exists only once like the names of fields, or an index
+    Ctype *all = *t;
+    if (key->t == T_INT) {
+        if (all->kind != C_ARRAY || (u64)key->i >= all->n) return false;
+        *t = all->of; *p += key->i * all->of->size;
+        return true;
+    }
+    if (key->t != T_STR || all->kind != C_STRUCT) return false;
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (Field *f = all->f, *end = f + all->n; f < end; f++) if (f->name == key->s) { *p += f->off; *t = f->t; return true; }
+    return false;
+}
+#define NEXT_IS(n) (pc[1].op == O_##n || pc[1].op == O_##n##_K)
+
 INL Value *element(Value *b, Value *c) { // of a packed array, or NULL
     if (LIKELY(b->t == T_ARR && c->t == T_INT && !b->a->h && (u64)c->i < b->a->n)) {
         Value *v = b->a->v + c->i;
@@ -381,6 +414,18 @@ INL Value *fresh(Value *p, i64 i) { // appends to a packed array with room, or N
 OP(GET) {
     Value *v = element(b, c);
     if (LIKELY(v || (v = named(b, c)))) return set(vm, a, copy(*v));
+    if (!IN_PIECE && (b->t == T_MEM || b->t == T_UNDEF)) {
+        u8 *p = b->t == T_MEM ? b->m->data : b->p;
+        Ctype *t = b->t == T_MEM ? b->m->type->ct : vm->types[b->x]->ct;
+        if (field(&p, &t, c)) {
+            if (t->kind < C_ANY) return set(vm, a, c_get(p, t->kind));
+            // $a.b.c: b is not copied if the next instruction takes c. What it is lent belongs to a variable, or it would be freed here
+            if (t->kind > C_ANY && !(t->kind == C_ARRAY && t->of->text) && (b->t == T_UNDEF || a != b) && NEXT_IS(GET) && pc[1].b == pc->a) {
+                a->x = t->type->id; // set() leaves it alone
+                return set(vm, a, (Value){.p = p, .t = T_UNDEF});
+            }
+        }
+    }
     return SLOW(ph_get(vm, pc, a, b, c));
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
@@ -393,6 +438,19 @@ OP(LIDX) {
     Value *p = vm->ref, *v = element(p, c);
     if (LIKELY((v || (v = named(p, c))) && p->a->rc == 1)) { vm->ref = v; return 0; }
     if (c->t == T_INT && (v = fresh(p, c->i))) { vm->ref = v; return 0; }
+    if (!IN_PIECE && (p == &vm->cell || (p->t == T_MEM && p->m->rc == 1))) {
+        u8 *q = p == &vm->cell ? vm->at.p : p->m->data;
+        Ctype *t = p == &vm->cell ? vm->at.t : p->m->type->ct;
+        bool load = pc[1].op == O_LGET || pc[1].op == O_LPOP;
+        if (field(&q, &t, c)) {
+            if (t->kind == C_ANY) { vm->ref = (Value *)q; return 0; }
+            if (t->kind < C_ANY || !load) {
+                vm->at.p = q; vm->at.t = t;
+                vm->ref = &vm->cell;
+                return set(vm, &vm->cell, load ? c_get(q, t->kind) : (Value){0});
+            }
+        }
+    }
     return SLOW(ph_index(vm, pc, c));
 }
 OP(LAPP) {
@@ -403,7 +461,10 @@ OP(LAPP) {
 OP(LFIND) { return ph_find(vm, c, false); }  // like LIDX but does not create: ref is null if missing
 OP(LDEL) { return ph_find(vm, c, true); }
 OP(LPUT) {
-    if (!IN_PIECE && vm->ref == &vm->cell) return ph_store(vm, pc, c);
+    if (!IN_PIECE && vm->ref == &vm->cell) {
+        u32 kind = vm->at.t->kind;
+        return kind < C_ANY && kind != C_BOOL && c->t >= T_BOOL && c->t <= T_FLT && c_put(vm->at.p, (int)kind, c) ? 0 : ph_store(vm, pc, c);
+    }
     return set(vm, vm->ref, copy(*c));
 }
 OP(LGET) { return set(vm, a, vm->ref ? copy(*vm->ref) : (Value){0}); }
@@ -452,6 +513,7 @@ OP(CALL) { // everything unusual is in ph_call, so that the common case saves no
     if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn);
     return ph_call(vm, pc, a, c);
 }
+INL void leave(Vm *vm, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(vm, rc, t); } } // a register that is not used any more
 // The callee takes the place of the function that calls it, arguments become its first registers. What cannot do that is called
 // as usual: a RET follows.
 INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
@@ -481,7 +543,8 @@ OP(RET) {
     a->t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     while (i < nheld && r[i].t < T_STR) i++;
-    if (i < nheld) ph_clear(vm, r + i, nheld - i); // the caller reuses these registers
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (; UNLIKELY(i < nheld); i++) leave(vm, r + i); // the caller reuses these registers
     Ins *ret = FRAME(r)->ret;
     u32 delta = FRAME(r)->delta;
     r[-2].i = v; r[-2].t = t;
@@ -493,9 +556,36 @@ OP(RET) {
 // ref arguments move into the callee and stay in their registers when it returns: the caller takes them back.
 // CALLR finds in a[1] which arguments are ref. METHOD puts the function in b[0], the receiver being in b[2],
 // and jumps if it does not write $this.
-OP(CALLR) { return ph_call(vm, pc, a, c); }
-OP(RETR) { return ph_return(vm, a); }
-OP(METHOD) { return ph_method(vm, pc, b, c); }
+enum { REFS = 0x8000 };
+OP(CALLR) {
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(vm, r, pc, a, c->f->fn);
+    return ph_call(vm, pc, a, c);
+}
+#define IS_REF(f, i) ((i) < 64 && (f)->refs >> (i) & 1)
+OP(RETR) { // like RET, but the ref parameters stay where the caller put them
+    Fn *f = FRAME(r)->fn;
+    bool stays = IS_REF(f, a - r);
+    Value v = stays ? copy(*a) : *a;
+    if (!stays) a->t = T_NULL;
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (u32 i = 0; i < f->nheld; i++) if (!IS_REF(f, i)) leave(vm, r + i);
+    Ins *ret = FRAME(r)->ret;
+    u32 delta = FRAME(r)->delta;
+    r[-2].i = v.i; r[-2].t = v.t;
+    r[-1].t = T_NULL;
+    vm->r = r - delta;
+    vm->pc = ret;
+    return 2;
+}
+OP(METHOD) {
+    Type *own = type_of(b + 2), *t = own ? own : vm->base[b[2].t];
+    Found *k = found(vm, t, c->s, b[2].t);
+    if (UNLIKELY(k->type != t || k->name != c->s || k->kind != b[2].t || !k->f)) return ph_method(vm, pc, b, c);
+    i64 i = k->f->i;
+    u32 tag = k->f->t;
+    b[0].i = i; b[0].t = tag; // not counted: methods are never freed
+    return !(b[0].f->fn->refs & 1);
+}
 OP(LAND) {
     if (LIKELY(!vm->raised)) return 0;
     Value v = *a; a->t = T_NULL;
