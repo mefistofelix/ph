@@ -255,19 +255,35 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 
 | Need | Choice | Why |
 |---|---|---|
-| Event loop, sockets, files, processes, DNS | **libuv** | IOCP, epoll, kqueue already solved on all five systems |
-| Readiness of foreign sockets (curl, libpq) | `uv_poll` | On Windows it uses AFD underneath |
-| `afd.sys` directly | **No** | Undocumented, Windows only, and libuv already pays that price |
-| `io_uring`, `IoRing` directly | **No** | A second I/O path to maintain; only with a measured gain |
-| File watching | `uv_fs_event` on directories | See section 7 |
-| Timers | `uv_timer` | |
-| Embedding in a foreign loop | One waiting thread that wakes the host | libuv has no loop descriptor on Windows |
+| Event loop | **Ours**, small, based on readiness: epoll, kqueue, AFD | It has to live with other loops, and libuv hides what it waits on |
+| libuv | A guest of our loop, only if a library needs it | See below |
+| Regular files, DNS, C calls that block | The thread pool | No system says when a file on disk is ready |
+| `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
+| File watching | A change in a directory is one more thing that gets ready | Then the files are hashed, see section 7 |
+| Embedding in a foreign loop | It waits on one descriptor, or one handle, of ours | No thread and no polling at intervals |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
 | Serializer, arrays, strings, JSON, parser | Ours | They work directly on our values |
 
-The rest of ph sees libuv through a handful of functions (wait for a socket, a file, a timer, a wake-up), so replacing it
-later touches one section of one file.
+**One model: something is ready, then we read or write.** Nobody else holds a buffer of ours, so a coroutine can be cancelled at any time and
+its state can be saved. On Windows an event queue of the kernel (a completion port: nothing to do with the network) is only the place where we
+wait. What arrives there:
+
+| Source | How it says it is ready |
+|---|---|
+| Any socket, also of another library | `AFD_POLL` on `\Device\Afd`, once per request |
+| Event, process, change in a directory | `NtAssociateWaitCompletionPacket`, once per request |
+| Pipe opened as overlapped | A read of 0 bytes, that ends when there is something to read |
+| Other threads, `ph_done` | `PostQueuedCompletionStatus` |
+| Pipe not overlapped | A thread of the pool |
+
+AFD and the wait packets are not documented; libuv, wepoll and others rely on the first. `ProcessSocketNotifications` is, but it only knows sockets
+and starts from Windows 11.
+
+**Other loops.** One that can tell what it waits on and until when is a guest: we wait for both, then let it run without waiting. libuv is one: `uv_loop_t.iocp`,
+which exists because we compile it, or `uv_backend_fd`, and `uv_backend_timeout`. Windows does not let a queue wait inside another, so with libuv as a guest
+the wait is on two handles. Tried on Windows with libuv 1.52.1: timers, processes, pipes, its thread pool and wake-ups work, it sleeps when there is
+nothing to do, and one byte back and forth takes 35 to 37 µs against 34 to 35 for libuv alone and 34 to 36 for our AFD.
 
 ## 10. FFI [first version done]
 
@@ -330,7 +346,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
-4. Async on libuv, HTTP client and server (`04`, `05`).
+4. Async on our loop, HTTP client and server (`04`, `05`).
 5. Version table, watcher, reload (`05`).
 6. FFI (`06`, first version done): callbacks. Embedding.
 7. Serializer, `step`, `persist` (`07`).
