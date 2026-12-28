@@ -1185,7 +1185,7 @@ static void ir_block(Spot *s) {
             ir_split(x[1], &base, &off);
             ir_write(base, off, i->bits / 8, i->cls, i->flag & REAL ? ir_as(x[0], true) : x[0]);
             int at = ir_fact(&g.now, base, off, 4);
-            if (i->flag & REAL && i->bits == 32 && at >= 0) { if (g.now.m[at].dirty) ir_put(g.now.m + at); ir_unfact(&g.now, at); } // rounded
+            if (i->flag & REAL && i->bits == 32 && at >= 0 && !(ir_isk(g.now.m[at].val) && (double)(float)ir_double((u64)N(g.now.m[at].val).k) == ir_double((u64)N(g.now.m[at].val).k))) { if (g.now.m[at].dirty) ir_put(g.now.m + at); ir_unfact(&g.now, at); } // rounded
         } else if (i->op == I_CALL) ir_call(i, x, n);
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
         else if (i->op == I_RET) { ir_flush(false); ir_eff((Eff){.op = E_END}); break; } // of the program
