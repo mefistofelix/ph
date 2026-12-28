@@ -420,7 +420,8 @@ API int ph_fail(Vm *vm, Ins *pc, int code, Value *v) {
 enum { K_TYPE, K_MEMORY, K_FILE }; // typedef, memdef, the names of a file
 #define X(n) O_##n,
 #define XK(n) O_##n, O_##n,
-static const u8 base_op[] = {OPS(X, XK)}; // without _K
+enum { L_C = O_COUNT, L_SELF, L_AGAIN, L_CAST }; // only in loops: a call of a C function, of the function itself, the same before returning, to a number
+static const u8 base_op[] = {OPS(X, XK) L_C, L_SELF, L_AGAIN, L_CAST}; // without _K
 #undef X
 #undef XK
 struct Type {
@@ -3821,20 +3822,20 @@ typedef struct {
     Vm *vm; Fn *f; u32 start, n, nregs, nrec;
     Ins *code; Origin *from; Window win[WINDOWS]; u32 nwin; Value *k; Known *how; u32 nk, room; // the loop with the functions copied into it
     struct { u32 var, k, name, fn; } kind[VIEWS]; u32 nkind; // variables whose type chose a method; or the C function found under a name
-    u32 *same;     // the key a temporary stands for, if it is only ever that constant or that variable, or is always taken at once
+    u32 *same;     // the constant a temporary stands for, if it is only ever that one
     u8 *st, *now; bool *wr, *land; // type of each register before each instruction, and now; registers written; targets of jumps
     bool calls;    // C functions
     bool each;     // it is a foreach on a packed array: its position is in a register, the elements in view 0
-    u32 sure, at; // the view and the register of an element just read: writing it needs no checks
     struct { u32 key, reg; int last; } held[2][VARS]; u32 nheld[2]; // where each register or constant is: ints, floats. last: where it is needed last
     u32 *lab; Rec *rec; bool ok, retry, plain;
     Access *acc; u32 nacc, *of; Seen view[VIEWS]; u32 nview; // of: access of each instruction, plus one
-    u8 (*meet)[VIEWS]; // held, the least among the jumps to each instruction
     struct { bool lent, other; u32 view; Value *like; } *var; // of each register. lent: something in it has a name. other: set in ways that names are not. view: of a name, plus one. like: what it holds
-    Value *r; u32 chain, until, at_ins; // variables, to know what to expect; the access being generated; the instruction
+    Value *r; u32 at_ins, leave; // variables, to know what to expect; the instruction being generated; where its checks leave
+    void *mem; // all that is freed at the end
     bool whole, *home; u8 ret; int *last; // a function: instructions whose result goes straight to the frame; type of the result; the last instruction that mentions each register
 } Lc;
-enum { K_CONST = 1 << 16, K_TEMP = 2 << 16, NO_KEY = 3 << 16, K_COPY = 4 << 16, K_INTO = 8 << 16 }; // the last two only in `same`
+enum { K_CONST = 1 << 16, K_TEMP = 2 << 16, NO_KEY = 3 << 16 };
+static void *room(Lc *c, size_t size) { void **p = calloc(1, size + 16); *p = c->mem; c->mem = p; return p + 2; }
 
 static Loop *loop_find(Fn *f, Ins *pc) {
     for (u32 i = 0; i < f->nloops; i++) if (f->code + f->loops[i].start == pc) return f->loops + i;
@@ -3846,10 +3847,6 @@ static bool loop_op(int op) {
         || (op >= O_LREF && op <= O_LAPP) || op == O_LPUT || op == O_LPUT_K || op == O_LGET
         || op == O_CALL_K || op == O_CALL || op == O_TCALL_K || op == O_TCALL || op == O_CALLR || op == O_CALLR_K || op == O_LAND || op == O_METHOD_K || op == O_AS_K;
 }
-static bool loop_own(Lc *c, Ins *in) { // a call of the function to itself
-    return c->whole && in->op == O_CALL_K && !c->from[in - c->code].win && c->k[in->c].f->fn == c->f;
-}
-static bool loop_tail(Lc *c, Ins *in) { return loop_own(c, in) && in[1].op == O_RET && in[1].a == in->a; } // it begins again
 static u32 loop_const(Lc *c, const Value *v, u32 n, Known how) { // how the native executable will find it
     c->k = realloc(c->k, (c->nk + n) * sizeof(Value));
     c->how = realloc(c->how, (c->nk + n) * sizeof(Known));
@@ -3865,11 +3862,16 @@ static bool loop_kind(Lc *c, u32 var) { // the way in checks that the variable s
     c->kind[c->nkind++].k = loop_const(c, &(Value){.i = (i64)type_of(v), .t = v->t, .x = c->vm->epoch}, 1, (Known){K_KIND, type_of(v) ? type_of(v)->id : NO_TYPE, v->t});
     return true;
 }
+static bool num(u32 t) { return t == T_INT || t == T_FLT; }
+static bool loop_writes(u32 op) { // its result goes to a. Not so foreach, which writes c
+    return (op < O_LREF && op != O_FREE) || op == O_FKEY || op == O_LGET || op == L_C || op == L_SELF || op == L_CAST;
+}
+static void push(Lc *c, u32 src, u32 root, u32 w, Ins in) { c->from[c->n] = (Origin){src, root, w}; c->code[c->n++] = in; }
 static bool loop_copy(Lc *c, u32 w, u32 from, u32 end, u32 depth, u32 *root) { // root: the variable behind each register
     Window *win = c->win + w;
     Fn *f = win->fn;
     Value *fn = NULL; // the method in register holder, which is called in one of two ways, by whether it writes $this
-    u32 first = c->n, base = win->base, *at = malloc((end - from) * sizeof *at), nlocals = c->f->nlocals, holder = 0, way = 0, lib = 0;
+    u32 first = c->n, base = win->base, *at = room(c, (end - from) * sizeof *at), nlocals = c->f->nlocals, holder = 0, way = 0, lib = 0;
     bool ok = true;
     for (u32 j = from; j < end && ok; j++) {
         Ins in = f->code[j];
@@ -3878,11 +3880,9 @@ static bool loop_copy(Lc *c, u32 w, u32 from, u32 end, u32 depth, u32 *root) { /
         at[j - from] = c->n;
         if (c->n + 2 > c->room) { ok = false; break; }
         if (w && (op == O_RET || op == O_RETR)) {
-            c->from[c->n] = (Origin){j, root[base + in.a], w};
-            root[base - 2] = root[base + in.a];
-            c->code[c->n++] = (Ins){.op = O_TAKE, .a = (u16)(base - 2), .b = (u16)(base + in.a), .c = (u16)w}; // c: the window ends
-            c->from[c->n] = (Origin){j, 0, w};
-            c->code[c->n++] = (Ins){.op = O_JMP};
+            back = root[base - 2] = root[base + in.a];
+            push(c, j, back, w, (Ins){.op = O_TAKE, .a = (u16)(base - 2), .b = (u16)(base + in.a), .c = (u16)w}); // c: the window ends
+            push(c, j, 0, w, (Ins){.op = O_JMP});
             continue;
         }
         if (!jumps(op)) in.a += base;
@@ -3912,11 +3912,10 @@ static bool loop_copy(Lc *c, u32 w, u32 from, u32 end, u32 depth, u32 *root) { /
         if (op == O_AS_K && (back = root[in.a]) < nlocals && type_of(c->r + back) == c->vm->types[c->k[in.c].i]) loop_kind(c, back);
         u32 to = plain == O_FE ? in.c : in.a;
         if ((op < O_LREF || op == O_LGET || op == O_FE || op == O_FKEY) && to >= nlocals) root[to] = op == O_MOV || op == O_TAKE ? back : to;
-        c->from[c->n] = (Origin){j, back, w};
-        c->code[c->n++] = in;
+        if (op == O_AS_K && num(c->k[in.c].x - 1)) in.op = L_CAST;
+        push(c, j, back, w, in);
         if (op == O_AS_K && as != in.a) {
-            c->from[c->n] = (Origin){j, root[in.a], w};
-            c->code[c->n++] = (Ins){.op = O_TAKE, .a = (u16)as, .b = in.a};
+            push(c, j, root[in.a], w, (Ins){.op = O_TAKE, .a = (u16)as, .b = in.a});
             if (as >= nlocals) root[as] = root[in.a];
         }
         if (plain != O_CALL && plain != O_CALLR) continue;
@@ -3924,10 +3923,14 @@ static bool loop_copy(Lc *c, u32 w, u32 from, u32 end, u32 depth, u32 *root) { /
         if (!method) fn = f->k + f->code[j].c; else if (holder != in.c) fn = NULL;
         if (!fn || fn->t != T_FN) { ok = false; break; }
         Fn *g = fn->f->fn;
-        if (loop_own(c, c->code + c->n - 1)) { root[in.a] = in.a; continue; }
+        if (c->whole && op == O_CALL_K && !w && g == c->f) {
+            c->code[c->n - 1].op = f->code[j + 1].op == O_RET && f->code[j + 1].a == in.a ? L_AGAIN : L_SELF;
+            root[in.a] = in.a;
+            continue;
+        }
         if (method && way++ == (!g->c && g->refs & 1)) continue; // the other way
         if (method && g->c) {
-            c->code[c->n - 1] = (Ins){.op = plain == O_CALL ? O_CALL_K : O_CALLR_K, .a = in.a, .b = (u16)(in.b - base), .c = (u16)lib};
+            c->code[c->n - 1] = (Ins){.op = L_C, .a = in.a, .b = (u16)(in.b - base), .c = (u16)lib};
             root[in.a] = in.a;
             continue;
         }
@@ -3950,7 +3953,6 @@ static bool loop_copy(Lc *c, u32 w, u32 from, u32 end, u32 depth, u32 *root) { /
         u32 to = !jumps(old->op) ? end : in->op == O_METHOD && in->b ? c->from[i].src + 1 : c->from[i].src + (int16_t)old->a;
         in->a = (u16)((to >= from && to < end ? at[to - from] : c->n) - i); // out of the loop: past its end
     }
-    free(at);
     return ok && c->nk < 65000;
 }
 static bool loop_local(Lc *c, u32 i, u32 reg) { // a variable, for the function of instruction i or for those that called it
@@ -3966,17 +3968,17 @@ static bool uses(Ins *in, u32 key) { // may the instruction read or write this r
     case O_JMP: case O_LAND: case O_LAPP: return false;
     case O_FREE: case O_RET: case O_LREF: case O_LGET: return a;
     case O_MOV: return a || c;
-    case O_TAKE: case O_AS: return a || b;
+    case O_TAKE: case O_AS: case L_CAST: return a || b;
     case O_LIDX: case O_LPUT: return c;
     case O_JF: case O_JT: case O_JNN: return b;
-    case O_CALL: case O_CALLR: return key >= in->a && key < in->a + 2u + in->b;
+    case O_CALL: case O_CALLR: case L_C: case L_SELF: case L_AGAIN: return key >= in->a && key < in->a + 2u + in->b;
     case O_FE: return b || c || key == in->b + 1u;
     case O_METHOD: return b || c;
     default: return (a && !jumps(op)) || b || c;
     }
 }
 static void loop_lasts(Lc *c) { // code goes forward, but for loops: what one of them mentions is needed up to its end
-    c->last = malloc(c->nregs * sizeof *c->last);
+    c->last = room(c, c->nregs * sizeof *c->last);
     for (u32 key = 0; key < c->nregs; key++) {
         int *last = c->last + key;
         *last = -1;
@@ -3988,22 +3990,17 @@ static void loop_lasts(Lc *c) { // code goes forward, but for loops: what one of
     }
 }
 static void loop_homes(Lc *c) { // arguments of a call of the function to itself: nobody needs them before
-    c->home = calloc(c->n, 1);
-    bool *land = calloc(c->n + 1, 1);
+    c->home = room(c, c->n);
+    bool *land = room(c, c->n + 1);
     for (u32 i = 0; i < c->n; i++) if (jumps(c->code[i].op)) land[i + (int16_t)c->code[i].a] = true;
-    for (u32 j = 0; j < c->n; j++) for (u32 k = 0; loop_own(c, c->code + j) && k < c->f->nparams; k++) {
+    for (u32 j = 0; j < c->n; j++) for (u32 k = 0; c->code[j].op == L_SELF && k < c->f->nparams; k++) {
         u32 key = c->code[j].a + 2 + k, i = j;
-        if (loop_tail(c, c->code + j)) { // it needs a register of its own: that of the variable it copies may have changed hands
-            if (c->same[key] != (K_COPY | k) && !(c->same[key] & K_CONST)) c->same[key] = 0;
-            continue;
-        }
         while (i && !land[i] && !jumps(c->code[i - 1].op) && !uses(c->code + i - 1, key)) i--;
         Ins *in = c->code + i - 1;
-        if (!i || land[i] || in->a != key || !(base_op[in->op] == O_MOV || in->op == O_TAKE || (in->op >= O_ADD && in->op <= O_SHR_K) || loop_own(c, in))) continue;
+        if (!i || land[i] || in->a != key || !(base_op[in->op] == O_MOV || in->op == O_TAKE || (in->op >= O_ADD && in->op <= O_SHR_K) || in->op == L_SELF)) continue;
         c->home[i - 1] = true;
         c->same[key] = 0;
     }
-    free(land);
 }
 static void loops_find(Fn *f) { // from the end: the first jump back seen is the last of its loop
     for (u32 i = f->ncode; i--;) {
@@ -4021,12 +4018,6 @@ static void loops_find(Fn *f) { // from the end: the first jump back seen is the
     f->loops = realloc(f->loops, (f->nloops + 1) * sizeof(Loop));
     f->loops[f->nloops++] = (Loop){.end = f->ncode - 1, .plain = true, .whole = true};
 }
-static bool num(u32 t) { return t == T_INT || t == T_FLT; }
-static bool loop_cast(Lc *c, Ins *in) { // to a number. Not if it is already known to be one
-    if (in->op != O_AS_K) return false;
-    u32 same = c->same[in->a], to = c->k[in->c].x - 1;
-    return num(to) && !(same != NO_KEY && same & (K_CONST | K_COPY) && (same & K_CONST ? c->k : c->r)[same & 0xFFFF].t == to);
-}
 static bool held(u32 t) { return num(t) || t == T_BOOL || t == T_STR; } // in a machine register
 static Value *sample(Value *p) { // an element from the middle on: a guess, the pieces check
     if (!p || p->t != T_ARR) return NULL;
@@ -4036,7 +4027,8 @@ static Value *sample(Value *p) { // an element from the middle on: a guess, the 
 }
 #define VIEW_AT(i) ((i64)(offsetof(Vm, view) + (i) * sizeof(View)))
 #define BY(t, piece) ((t) == T_FLT ? piece##F : piece##I)
-static Rec *piece(Lc *c, u32 id, i64 a, i64 k, i64 j);
+static Rec *piece(Lc *c, u32 id, i64 a, i64 k, i64 j), *check(Lc *c, u32 id, i64 a, i64 k, i64 j);
+static int loop_ins(Lc *c, u32 i, u8 *s, u32 dst, bool emit);
 static int loop_slot(Lc *c, u32 key, u32 t, bool add), loop_double(Lc *c, u32 key, u32 t, u32 temp);
 static u32 loop_view(Lc *c, Seen want) { // VIEWS: no room
     Seen *s = c->view, *end = s + c->nview;
@@ -4050,19 +4042,12 @@ static u32 loop_view(Lc *c, Seen want) { // VIEWS: no room
     s->write |= want.write;
     return (u32)(s - c->view);
 }
-static Fn *loop_c(Lc *c, Ins *in) { // the C function an instruction calls, or null
-    Value *k = in->op == O_CALL_K || in->op == O_CALLR_K ? c->k + in->c : NULL;
-    return k && k->t == T_FN && k->f->fn->c ? k->f->fn : NULL;
-}
-static bool loop_writes(Lc *c, Ins *in) { // its result goes to a. Not so foreach, which writes c
-    int op = base_op[in->op];
-    return (op < O_LREF && op != O_FREE) || op == O_FKEY || op == O_LGET || loop_c(c, in) || loop_own(c, in) || loop_cast(c, in);
-}
 // A call to C, of $lib.f(): the type of the result, or -1 if an argument needs memory or a conversion made elsewhere.
-static int loop_call(Lc *c, Ins *in, u8 *s, bool emit, u32 leave) {
-    Cfn *f = loop_c(c, in)->c;
+static int loop_call(Lc *c, u32 i, u8 *s, bool emit) {
+    Ins *in = c->code + i;
+    Cfn *f = c->k[in->c].f->fn->c;
     Ctype *ret = f->ret;
-    u64 refs = in->op == O_CALLR_K ? (u64)c->k[in[-1].c].i >> 1 : 0;
+    u64 refs = in[-1].op == O_LAND && in[-1].a == in->a + 1 ? (u64)c->k[in[-1].c].i >> 1 : 0; // the mask
     Regs q = {0};
     if (!f->at || f->more || in->b != f->n + 1 || ret->of || ret->kind == C_U64 || (ret->kind >= C_ANY && ret->kind != C_VOID)) return -1;
     for (u32 j = 0; j < f->n; j++) {
@@ -4098,104 +4083,16 @@ static int loop_call(Lc *c, Ins *in, u8 *s, bool emit, u32 leave) {
         if (!emit) continue;
         if (id == P_CARGK) from = loop_const(c, &INT(bits), 1, (Known){K_NUMBER}) * 16;
         else if (id != P_CARGV && id != P_CARGT) id += (u32)(flt ? loop_double(c, reg, has, K_TEMP) : loop_slot(c, reg, has, true));
-        piece(c, id, from, (i64)offsetof(Vm, regs) + (at - (u8 *)&q), 0)->leave = leave;
+        check(c, id, from, (i64)offsetof(Vm, regs) + (at - (u8 *)&q), 0);
     }
     int type = ret->kind == C_VOID ? T_NULL : ret->kind == C_BOOL ? T_BOOL : ret->kind < C_BOOL ? T_INT : T_FLT;
     if (!emit) return type;
     c->calls = true;
-    u32 i = (u32)(in - c->code);
     piece(c, P_JMP, 0, 0, 0)->to = 3 * c->n + 2 + i; // the call itself is written when it is known what is in the registers
     c->rec[c->nrec - 1].c = P_CCALL + (q.ns > C_FEW) + 2 * (ret->kind == C_F32 || ret->kind == C_F64);
     c->lab[4 * c->n + 2 + i] = c->nrec;
     if (type != T_NULL) piece(c, (type == T_FLT ? P_MGETF + (ret->kind - C_F32) * LF : P_MGETI + ret->kind * LI) + loop_slot(c, in->a, type, true), VIEW_AT(VIEWS), 0, type);
     return type;
-}
-// Type written by an instruction; T_UNDEF: it writes nothing; -1: not for us; -2: leave the loop here.
-static int loop_type(Lc *c, Ins *in, u8 *s) {
-    int op = base_op[in->op];
-    bool k = op != in->op;
-    Value *kv = k ? c->k + in->c : NULL;
-    u32 at = (u32)(in - c->code), b = s[in->b], y = k ? kv->t : in->c < c->nregs ? s[in->c] : S_DEAD, root = c->from[at].root;
-    bool key = y == T_INT || y == T_STR;
-    if (c->of[at]) {
-        Access *a = c->acc + c->of[at] - 1;
-        if (at == a->first) { // the array is that of a variable; whoever writes to it must be the only one to have it
-            u32 reg = a->write ? in->a : in->b;
-            if (reg != root && s[reg] != S_MOVE + root && (a->write || s[reg] != S_COPY + root)) return -1;
-            for (u32 i = 0; a->write && i < c->nregs; i++) if (s[i] == S_COPY + root) return -1;
-            if (c->var[root].view ? a->write || (s[root] != T_ARR && s[root] != T_MEM) : a->write && c->var[root].lent) return -1;
-            for (u32 i = 0; a->name != NO_KEY && i < c->nregs; i++) if (s[i] == S_COPY + a->name) return -1;
-        }
-        if (y == T_STR && !k && c->wr[in->c]) { // where an index is expected, not a name?
-            if (a->layout && a->index == in->c) return -1;
-            for (u32 v = a->view; v < VIEWS; v = c->view[v].n ? c->view[v].from : VIEWS) if (c->view[v].kind == V_PACKED && a->key[c->view[v].n] == in->c) return -1;
-        }
-        switch (op) {
-        case O_GET: return !key ? -1 : at == a->last ? (int)a->type : T_ARR; // halfway: any type that is not a number
-        case O_LREF: case O_LAPP: return T_UNDEF;
-        case O_LIDX: return key ? T_UNDEF : -1;
-        case O_LGET: return a->type;
-        }
-        return held(y) && y != T_STR && !(a->layout && a->field <= C_BOOL && y == T_FLT) ? T_UNDEF : -1; // LPUT
-    }
-    bool ints = b == T_INT && y == T_INT;
-    switch (op) {
-    case O_MOV: case O_TAKE: {
-        u32 v = op == O_MOV ? y : b, reg = op == O_MOV ? in->c : in->b;
-        if (c->whole && v == T_STR) return -1;
-        if (held(v) || (v == T_NULL && in->a >= c->f->nlocals && (k || reg >= c->f->nlocals))) return v;
-        if (op == O_TAKE && root == in->a && v == S_MOVE + root) return T_UNDEF; // the value never went away
-        if (in->a >= c->f->nlocals && !k) {
-            if (v >= S_COPY && v < S_DEAD) return op == O_MOV && v >= S_MOVE ? v - S_MOVE + S_COPY : v; // one owner
-            if (reg == root && root < VARS && root < c->f->nlocals && (op == O_MOV || !c->var[root].view) && (v == T_ARR || v == T_MEM)) return (op == O_MOV ? S_COPY : S_MOVE) + root;
-        }
-        return op == O_MOV && !loop_local(c, at, in->a) && in[1].op == O_RET ? -2 : -1;
-    }
-    case O_CALL: case O_CALLR:
-        if (loop_c(c, in)) return loop_call(c, in, s, false, 0);
-        for (u32 i = 0; loop_own(c, in) && i < c->f->nparams; i++) if ((s[in->a + 2 + i] & ~S_HOME) != c->r[i].t) return -1;
-        if (loop_tail(c, in)) return -3;
-        if (loop_own(c, in)) return c->ret ? c->ret : -2; // -2: not known yet
-        // fallthrough
-    case O_LAND: return T_UNDEF;
-    case O_METHOD: return s[in->c] == S_COPY + root ? T_UNDEF : -1;
-    case O_AS: // of the right type already?
-        if (kv->x) { // a base type
-            u32 v = s[in->a], to = kv->x - 1;
-            if (v == S_COPY + root || v == S_MOVE + root) v = s[root];
-            return v == to ? T_UNDEF : num(v) && num(to) && loop_cast(c, in) ? (int)to : -1;
-        }
-        if (s[in->a] != S_COPY + root && s[in->a] != S_MOVE + root) return -1;
-        for (u32 i = 0; i < c->nkind; i++) if (c->kind[i].var == root) return c->k[c->kind[i].k].i == (i64)c->vm->types[kv->i] ? T_UNDEF : -1;
-        return -1;
-    case O_FREE: return loop_local(c, at, in->a) ? -1 : T_UNDEF;
-    case O_ADD: case O_SUB: case O_MUL: return !num(b) || !num(y) ? -1 : ints ? T_INT : T_FLT;
-    case O_DIV: return num(b) && num(y) ? T_FLT : -1;
-    case O_POW: return num(b) && k && y == T_INT && kv->i == 2 ? (int)b : -1;
-    case O_IDIV: case O_MOD: case O_AND: case O_OR: case O_XOR: case O_SHL: case O_SHR: return ints ? T_INT : -1;
-    case O_JMP: return T_UNDEF;
-    case O_JF: case O_JT: return b == T_INT || b == T_BOOL ? T_UNDEF : -1;
-    case O_JNN: return held(b) ? T_UNDEF : -1;
-    case O_FE: {
-        Value *v = sample(c->r + in->b);
-        for (u32 i = 0; i < c->nregs; i++) if (s[i] == S_COPY + in->c) return -1;
-        return v && (held(v->t) || (c->each && !at && c->var[in->c].view)) ? (int)v->t : -1;
-    }
-    case O_FKEY: {
-        Value *v = c->r + in->b;
-        if (v->t != T_ARR) return -1;
-        return v->a->h && v->a->n && v->a->e[v->a->n / 2].k ? T_STR : T_INT;
-    }
-    case O_JEQ: case O_JNE: case O_JID: case O_JNID:
-        if (b == T_STR && y == T_STR) return T_UNDEF;
-        if (op == O_JEQ || op == O_JNE) return num(b) && num(y) ? T_UNDEF : -1;
-        return num(b) && b == y ? T_UNDEF : -1;
-    case O_RET:
-        if (!c->whole) return s[in->a] >= S_DEAD ? -1 : -2;
-        if (!c->ret && (num(s[in->a]) || s[in->a] == T_BOOL)) c->ret = s[in->a];
-        return c->ret && s[in->a] == c->ret ? -3 : -2;
-    default: return op >= O_JEQ && op <= O_JNGE && num(b) && num(y) ? T_UNDEF : -1;
-    }
 }
 // ---- accesses
 typedef struct { Value *v; Ctype *t; bool fixed; } Walk; // where the keys lead, following today's values
@@ -4307,35 +4204,26 @@ static void loop_access(Lc *c, u32 i, const bool *wr) { // the access that begin
 }
 static void loop_accesses(Lc *c) {
     Ins *code = c->code;
-    bool *wr = calloc(c->nregs, 1);
+    bool *wr = room(c, c->nregs);
     for (u32 i = 0; i < c->n; i++) {
         int op = base_op[code[i].op];
-        u32 to = op == O_FE ? code[i].c : code[i].a, *same = c->same + to;
-        bool writes = loop_writes(c, code + i);
-        if (op == O_FE || writes) {
-            bool taken = i + 1 < c->n && code[i + 1].op == O_TAKE && code[i + 1].b == to && !code[i + 1].c && code[i + 1].a < to;
-            u32 is = NO_KEY, src = code[i].c;
-            if (taken) is = K_INTO | code[i + 1].a;
-            else if (code[i].op == O_MOV_K && held(c->k[src].t)) {
-                is = K_CONST | src;
-                if (*same & K_CONST && *same != NO_KEY && c->k[*same & 0xFFFF].t == c->k[src].t && c->k[*same & 0xFFFF].i == c->k[src].i) is = *same;
-            } else if (code[i].op == O_MOV && src < c->f->nlocals && held(c->r[src].t)) is = K_COPY | src;
-            *same = to < c->f->nlocals || (*same && *same != is) ? NO_KEY : is;
+        u32 to = op == O_FE ? code[i].c : code[i].a, *same = c->same + to, src = code[i].c;
+        if (op == L_CAST && *same != NO_KEY && *same & K_CONST && c->k[*same & 0xFFFF].t == c->k[src].x - 1) { code[i].op = O_LAND; continue; } // it is one
+        bool writes = op == O_FE || loop_writes(op);
+        if (writes) {
+            u32 is = to >= c->f->nlocals && code[i].op == O_MOV_K && held(c->k[src].t) ? K_CONST | src : NO_KEY;
+            if (is != NO_KEY && *same & K_CONST && *same != NO_KEY && c->k[*same & 0xFFFF].t == c->k[src].t && c->k[*same & 0xFFFF].i == c->k[src].i) is = *same;
+            *same = *same && *same != is ? NO_KEY : is;
         }
-        writes |= op == O_FREE;
         if (op == O_TAKE && c->from[i].root == to) continue; // it comes back
-        if (op != O_GET && writes) c->var[to].other = true;
-        if (op == O_FE || writes) wr[to] = true;
+        if (writes || op == O_FREE) { wr[to] = true; c->var[to].other |= op != O_GET && op != O_FE; }
     }
     for (u32 i = 0; i < c->n; i++) {
         Value *v = c->each && !i ? sample(c->r + code[i].b) : NULL;
         if (v && (v->t == T_ARR || v->t == T_MEM)) loop_name(c, code[i].c, v);
         if (!c->of[i] && (code[i].op == O_LREF || base_op[code[i].op] == O_GET)) loop_access(c, i, wr);
     }
-    for (u32 i = 0; i < c->nregs; i++) { // a variable that the loop writes is another value later
-        if (c->same[i] == NO_KEY || (c->same[i] & K_COPY && wr[c->same[i] & 0xFFFF])) c->same[i] = 0;
-    }
-    free(wr);
+    for (u32 i = 0; i < c->nregs; i++) if (c->same[i] == NO_KEY) c->same[i] = 0;
 }
 static bool loop_merge(Lc *c, u32 to, const u8 *s) { // true: something changed
     if (to >= c->n) return false;
@@ -4360,7 +4248,7 @@ static void loop_spent(Lc *c, Ins *in, u8 *s) { // temporaries whose string the 
     if (op == O_FREE) s[in->a] = S_DEAD;
     if (((test || op == O_TAKE) && !loop_local(c, i, in->b)) || (op == O_TAKE && s[in->b] >= S_MOVE)) s[in->b] = S_DEAD;
     if (test && op == in->op && !loop_local(c, i, in->c)) s[in->c] = S_DEAD;
-    if (loop_c(c, in) || loop_own(c, in)) { for (u32 q = 1; q < in->b + 2u; q++) if (s[in->a + q] < S_MOVE) s[in->a + q] = S_DEAD; } // ref ones are taken back
+    if (op == L_C || op == L_SELF) { for (u32 q = 1; q < in->b + 2u; q++) if (s[in->a + q] < S_MOVE) s[in->a + q] = S_DEAD; } // ref ones are taken back
     else if (op == O_CALL || op == O_CALLR || (op == O_TAKE && in->c)) { // a window begins: variables are null. Or it ends
         Window *w = c->win + (op == O_TAKE ? in->c : c->from[i + 1].win);
         s[w->base - 1] = s[w->base - 2] = S_DEAD;
@@ -4371,7 +4259,7 @@ static void loop_spent(Lc *c, Ins *in, u8 *s) { // temporaries whose string the 
     }
 }
 static void loop_types(Lc *c) {
-    u8 *s = malloc(c->nregs);
+    u8 *s = room(c, c->nregs);
     for (bool again = true; again && c->ok;) {
         u8 ret = c->ret;
         again = false;
@@ -4379,7 +4267,7 @@ static void loop_types(Lc *c) {
             Ins *in = c->code + i;
             memcpy(s, c->st + i * c->nregs, c->nregs);
             if (s[0] == S_NONE) continue;
-            int t = loop_type(c, in, s);
+            int t = loop_ins(c, i, s, 0, false);
             if (t == -1 && !c->from[i].win && !c->whole) c->ok = false;
             if (t < 0) continue;
             loop_spent(c, in, s);
@@ -4390,13 +4278,12 @@ static void loop_types(Lc *c) {
         }
         again |= ret != c->ret;
     }
-    free(s);
 }
-static u32 loop_same(Lc *c, u32 key) { while (key < K_CONST && c->same[key]) key = c->same[key] & K_CONST ? c->same[key] : c->same[key] & 0xFFFF; return key; }
+static u32 loop_same(Lc *c, u32 key) { return key < K_CONST && c->same[key] ? c->same[key] : key; }
 static int loop_slot(Lc *c, u32 key, u32 t, bool add) { // the machine register for key; -1: none
     key = loop_same(c, key);
     bool f = t == T_FLT;
-    int now = (int)(c->at_ins <= c->until ? c->chain : c->at_ins);
+    int now = (int)(c->leave - c->n); // whoever leaves needs what was there
     u32 used = 0, at = c->nheld[f];
     for (u32 i = 0; i < c->nheld[f]; i++) {
         if (c->held[f][i].key == key) {
@@ -4418,6 +4305,7 @@ static Rec *piece(Lc *c, u32 id, i64 a, i64 k, i64 j) {
     c->rec[c->nrec] = (Rec){.id = (u16)id, .a = a, .b = a, .c = k, .j = j};
     return c->rec + c->nrec++;
 }
+static Rec *check(Lc *c, u32 id, i64 a, i64 k, i64 j) { Rec *q = piece(c, id, a, k, j); q->leave = c->leave; return q; } // one that may not be able to
 static void loop_mov(Lc *c, u32 t, int to, int from) {
     if (to != from) piece(c, t == T_FLT ? P_FLT + to * (LF + 1) + from : P_INT + to * (LI + 1) + from, 0, 0, 0);
 }
@@ -4444,7 +4332,7 @@ static void loop_store(Lc *c, const u8 *s, u32 w) { // writes the registers back
     for (int store = 0; store < 2; store++) for (u32 i = 0; i < c->nregs; i++) {
         if ((w || c->whole) && s[i] == S_MIXED) c->ok = false; // someone may still read it, but what is it?
         if (c->whole && s[i] == T_NULL) { if (store && (c->wr[i] || i < c->f->nlocals)) piece(c, P_RSTI, i * 16, 0, T_NULL); continue; }
-        if (c->same[i] & (K_CONST | K_COPY) && held(s[i])) { if (store) piece(c, c->same[i] & K_CONST ? P_PUTK : P_COPY, i * 16, (c->same[i] & 0xFFFF) * 16, 0); continue; }
+        if (c->same[i] && held(s[i])) { if (store) piece(c, P_PUTK, i * 16, (c->same[i] & 0xFFFF) * 16, 0); continue; }
         if (c->var[i].view && (s[i] == T_ARR || s[i] == T_MEM)) piece(c, store ? P_NAMED : P_COUNTED, i * 16, VIEW_AT(c->var[i].view - 1), 0);
         if (s[i] >= S_COPY && s[i] < S_DEAD && (s[i] >= S_MOVE || c->var[s[i] - S_COPY].view) == store)
             piece(c, s[i] >= S_MOVE ? P_MOVE : P_COPY, i * 16, (s[i] - (s[i] >= S_MOVE ? S_MOVE : S_COPY)) * 16, 0);
@@ -4454,14 +4342,13 @@ static void loop_store(Lc *c, const u8 *s, u32 w) { // writes the registers back
     }
 }
 static void loop_exit(Lc *c, u32 at, u32 id, u32 to) { // from instruction at: writes the registers back and continues at to, in its function
-    u8 *s = memcpy(malloc(c->nregs), c->st + at * c->nregs, c->nregs);
-    u32 w = c->from[at].win;
+    u8 *s = memcpy(room(c, c->nregs), c->st + at * c->nregs, c->nregs);
+    u32 w = c->from[at].win, op = c->code[at].op;
     if (id == P_OUT) loop_spent(c, c->code + at, s); // otherwise the instruction will be repeated
     piece(c, P_PC, 0, 0, 0);
     loop_enter(c, w);
     loop_store(c, s, w);
-    free(s);
-    Rec *q = piece(c, c->whole ? P_QUIT : id, 0, id == P_LEFT && !loop_own(c, c->code + at) ? 2 : 1, ((i64)to - (w ? 0 : c->start)) * 16);
+    Rec *q = piece(c, c->whole ? P_QUIT : id, 0, id == P_LEFT && op != L_SELF && op != L_AGAIN ? 2 : 1, ((i64)to - (w ? 0 : c->start)) * 16);
     q->a = c->win[w].fn->id; q->b = to; // no holes: where the native executable must have an entry
 }
 static int loop_int(Lc *c, u32 key, Value *k, i64 *imm) { // register or, as LI, a constant in the piece
@@ -4480,101 +4367,87 @@ static int loop_key(Lc *c, u32 key, i64 *imm) { // like loop_int; LI + 1: a cons
     if (k && (k->t == T_STR || k->i != (int32_t)k->i)) { *imm = (k - c->k) * 16; return LI + 1; }
     return loop_int(c, key, k, imm);
 }
-static void loop_hold(Lc *c, u32 view, bool write, u32 leave) { // makes a view valid here, if it is not
+static void loop_hold(Lc *c, u32 view, bool write) { // makes a view valid here, if it is not
     Seen *s = c->view + view;
     if (s->held > write) return;
-    if (s->from != view) loop_hold(c, s->from, write, leave);
+    if (s->from != view) loop_hold(c, s->from, write);
     i64 imm = 0;
     u32 key = s->n ? s->key[s->n - 1] : 0, on = c->view[s->from].kind;
-    if (s->from == view) piece(c, P_SLOT + s->kind - V_SLOT, VIEW_AT(view), s->shape, INT32_MAX)->leave = leave;
-    else if (s->held) { if (s->kind != V_SLOT && s->kind != V_INDEX) piece(c, P_OWN, VIEW_AT(view), 0, 0)->leave = leave; }
-    else if (s->kind == V_INDEX) {
-        Rec *q = piece(c, P_INDEX + loop_slot(c, key, T_INT, true), VIEW_AT(s->from), s->count, s->shape);
-        q->a = VIEW_AT(view); q->leave = leave;
-    } else {
+    if (s->from == view) check(c, P_SLOT + s->kind - V_SLOT, VIEW_AT(view), s->shape, INT32_MAX);
+    else if (s->held) { if (s->kind != V_SLOT && s->kind != V_INDEX) check(c, P_OWN, VIEW_AT(view), 0, 0); }
+    else if (s->kind == V_INDEX) check(c, P_INDEX + loop_slot(c, key, T_INT, true), VIEW_AT(s->from), s->count, s->shape)->a = VIEW_AT(view);
+    else {
         u32 id = on == V_HASH ? (u32)P_KSTEP : P_VSTEP + (u32)loop_int(c, key, NULL, &imm);
-        Rec *q = piece(c, id, VIEW_AT(s->from), on == V_HASH ? (key & 0xFFFF) * 16 : imm, VIEW_AT(view));
-        q->a = s->count * (i64)sizeof(Entry); q->leave = leave;
-        if (s->kind != V_SLOT) piece(c, P_SLOT + s->kind - V_SLOT, VIEW_AT(view), s->shape, write ? 1 : INT32_MAX)->leave = leave;
+        check(c, id, VIEW_AT(s->from), on == V_HASH ? (key & 0xFFFF) * 16 : imm, VIEW_AT(view))->a = s->count * (i64)sizeof(Entry);
+        if (s->kind != V_SLOT) check(c, P_SLOT + s->kind - V_SLOT, VIEW_AT(view), s->shape, write ? 1 : INT32_MAX);
     }
     s->held = 1 + write;
 }
 static void loop_wrote(Lc *c, u32 reg) { // the views that depend on it are not valid any more
-    if (c->same[reg] & (K_CONST | K_COPY)) return;
-    for (u32 i = 0; i < c->nview; i++) for (u32 j = 0; c->view[i].from < VIEWS && j < c->view[i].n; j++) {
-        if (c->view[i].key[j] & K_CONST || loop_same(c, c->view[i].key[j]) != loop_same(c, reg)) continue;
-        c->view[i].held = 0;
-        if (c->sure == i) c->sure = VIEWS;
-    }
+    for (u32 i = 0; i < c->nview; i++) for (u32 j = 0; c->view[i].from < VIEWS && j < c->view[i].n; j++) if (c->view[i].key[j] == reg) c->view[i].held = 0;
 }
-static void loop_named(Lc *c, u32 var, u32 leave) { // it has just been set
+static void loop_named(Lc *c, u32 var) { // it has just been set
     u32 view = c->var[var].view - 1;
-    for (u32 i = 0; i < c->nview; i++) if (c->view[i].root == var && c->view[i].from < VIEWS) { c->view[i].held = 0; if (c->sure == i) c->sure = VIEWS; }
-    loop_hold(c, view, false, leave);
+    for (u32 i = 0; i < c->nview; i++) if (c->view[i].root == var && c->view[i].from < VIEWS) c->view[i].held = 0;
+    loop_hold(c, view, false);
     for (u32 i = 0; i < c->nkind; i++) if (c->kind[i].var == var) {
         piece(c, P_FROM, VIEW_AT(view), 0, 0);
-        piece(c, P_KIND, 0, c->kind[i].k * 16, 0)->leave = leave;
+        check(c, P_KIND, 0, c->kind[i].k * 16, 0);
     }
 }
 static void loop_reach(Lc *c, Access *a, u32 upto) { // moves vm->ref over the first keys
-    u32 leave = c->n + a->first, j = 0;
+    u32 j = 0;
     i64 imm = 0;
     if (a->view == VIEWS) piece(c, P_ROOT, a->root * 16, 0, 0);
     else if ((j = a->seen) < upto && c->view[a->view].kind == V_PACKED && a->kind[j] == V_PACKED) {
         u32 key = (u32)loop_int(c, a->key[j++], NULL, &imm);
-        piece(c, P_VSTEP + key, VIEW_AT(a->view), imm, offsetof(Vm, ref))->leave = leave;
+        check(c, P_VSTEP + key, VIEW_AT(a->view), imm, offsetof(Vm, ref));
     } else piece(c, P_FROM, VIEW_AT(a->view), 0, 0);
     for (; j < upto; j++) {
         u32 key = (u32)loop_key(c, a->key[j], &imm);
-        piece(c, (a->write ? P_LIDX : P_STEP) + key, 0, imm, INT32_MAX)->leave = leave;
+        check(c, (a->write ? P_LIDX : P_STEP) + key, 0, imm, INT32_MAX);
     }
 }
 static void loop_number(Lc *c, Access *a, u32 reg, u32 t, bool put) { // reads or writes the number
-    bool f = t == T_FLT, seen = a->view < VIEWS;
-    u32 leave = c->n + a->first, id;
+    bool seen = a->view < VIEWS;
+    u32 id, last = a->n - 1, kind = seen ? c->view[a->view].kind : 0;
     i64 imm = 0, from = VIEW_AT(a->view);
-    if (seen) loop_hold(c, a->view, a->write, leave);
-    if (put && a->layout && a->field >= C_F32 && !f) { reg = (u32)loop_double(c, reg, t, K_TEMP); f = true; }
+    if (seen) loop_hold(c, a->view, a->write);
+    if (put && a->layout && a->field >= C_F32 && t != T_FLT) { reg = (u32)loop_double(c, reg, t, K_TEMP); t = T_FLT; }
     else reg = (u32)loop_slot(c, reg, t, true);
     if (a->layout) {
-        if (!seen || c->view[a->view].kind < V_LAYOUT || c->view[a->view].kind == V_HASH) {
+        if (kind != V_LAYOUT && kind != V_INDEX) {
             loop_reach(c, a, a->outer);
             piece(c, P_SLOT, from = VIEW_AT(VIEWS), 0, 0);
-            piece(c, P_LAYOUT, from, a->shape, a->write ? 1 : INT32_MAX)->leave = leave;
+            check(c, P_LAYOUT, from, a->shape, a->write ? 1 : INT32_MAX);
         }
-        if (a->index != NO_KEY && !(seen && c->view[a->view].kind == V_INDEX)) {
-            Rec *q = piece(c, P_INDEX + loop_slot(c, a->index, T_INT, true), from, a->count, a->stride);
-            q->a = from = VIEW_AT(VIEWS); q->leave = leave;
+        if (a->index != NO_KEY && kind != V_INDEX) {
+            check(c, P_INDEX + loop_slot(c, a->index, T_INT, true), from, a->count, a->stride)->a = VIEW_AT(VIEWS);
+            from = VIEW_AT(VIEWS);
         }
-        id = (put ? f ? P_MPUTF : P_MPUTI : f ? P_MGETF : P_MGETI) + (f ? (a->field - C_F32) * LF : a->field * LI) + reg;
+        id = (put ? BY(t, P_MPUT) : BY(t, P_MGET)) + (t == T_FLT ? (a->field - C_F32) * LF : a->field * LI) + reg;
         imm = a->off;
-    } else if (seen && a->n == a->seen + 1 && c->view[a->view].kind == V_PACKED && a->kind[a->seen] == V_PACKED && !(a->key[a->seen] & K_CONST)) {
-        u32 key = a->key[a->seen];
-        bool sure = put && c->sure == a->view && c->at == key;
-        id = (sure ? f ? P_VSETF : P_VSETI : put ? f ? P_VPUTF : P_VPUTI : f ? P_VGETF : P_VGETI) + reg * LI + loop_slot(c, key, T_INT, true);
-        if (t != T_STR) { c->sure = a->view; c->at = key; }
-    } else if (!a->write && t != T_STR && !(seen && a->n == a->seen)) { // op_GET would count the string
-        loop_reach(c, a, a->n - 1);
-        id = (f ? P_KGETF : P_KGETI) + reg * (LI + 3) + loop_key(c, a->key[a->n - 1], &imm);
+    } else if (a->n == a->seen + 1 && kind == V_PACKED && a->kind[last] == V_PACKED && !(a->key[last] & K_CONST))
+        id = (put ? BY(t, P_VPUT) : BY(t, P_VGET)) + reg * LI + loop_slot(c, a->key[last], T_INT, true);
+    else if (!a->write && t != T_STR && !(seen && a->n == a->seen)) { // op_GET would count the string
+        loop_reach(c, a, last);
+        id = BY(t, P_KGET) + reg * (LI + 3) + loop_key(c, a->key[last], &imm);
     } else {
         if (!seen || a->n > a->seen) {
             if (!put || !a->both) loop_reach(c, a, a->n); // otherwise reading it has brought vm->ref there
             from = offsetof(Vm, ref);
         }
-        if (a->append) piece(c, P_LAPP, 0, 0, 0)->leave = leave;
-        bool whole = seen && a->n == a->seen && !a->append;
-        id = (put && whole && c->sure == a->view ? f ? P_SSETF : P_SSETI : put ? f ? P_SPUTF : P_SPUTI : f ? P_SGETF : P_SGETI) + reg;
-        if (whole && t != T_STR) { c->sure = a->view; c->at = NO_KEY; }
+        if (a->append) check(c, P_LAPP, 0, 0, 0);
+        id = (put ? BY(t, P_SPUT) : BY(t, P_SGET)) + reg;
     }
-    piece(c, id, from, imm, t)->leave = leave;
+    check(c, id, from, imm, t);
 }
-static void loop_again(Lc *c, u32 i, u32 t, u32 leave) { // the function calls itself: what is needed later goes to the frame and back
+static void loop_self(Lc *c, u32 i, u32 t) { // the function calls itself: what is needed later goes to the frame and back
     Ins *in = c->code + i;
     u8 *s = c->st + (i + 1) * c->nregs;
     loop_store(c, c->st + i * c->nregs, 0);
     int to = loop_slot(c, c->home[i] ? K_TEMP + 2 : in->a, t, true);
-    Rec *q = piece(c, BY(t, P_CALL) + (u32)to, (in->a + 2) * 16, in->c * 16, c->from[i].src * 16);
-    q->to = 3 * c->n + 1; q->leave = leave;
+    check(c, BY(t, P_CALL) + (u32)to, (in->a + 2) * 16, in->c * 16, c->from[i].src * 16)->to = 3 * c->n + 1;
     if (c->home[i]) piece(c, BY(t, P_RST) + (u32)to, in->a * 16, 0, t);
     for (u32 k = 0; k < c->nregs; k++) {
         int m = k != in->a && held(s[k]) && !c->same[k] ? loop_slot(c, k, s[k], false) : -1;
@@ -4582,159 +4455,206 @@ static void loop_again(Lc *c, u32 i, u32 t, u32 leave) { // the function calls i
     }
 }
 static u32 loop_target(Lc *c, u32 i) { u32 to = i + (int16_t)c->code[i].a; return to < c->n ? to : 2 * c->n + i; } // or the way out
-static void loop_ins_to(Lc *c, u32 i, u32 dst) {
-    enum { MOV, ADD, SUB, MUL, MOD, AND, OR, XOR, SHL, SHR, IDIV, F_DIV = 4 };
+static void loop_jump(Lc *c, u32 i, u32 id, bool swap, i64 imm) { Rec *q = piece(c, id, 0, imm, 0); q->swap = swap; q->to = loop_target(c, i); }
+#define X(n) I_##n,
+enum { LOOP_INT(X) F_DIV = I_MUL + 1 }; // rows of pieces: the same for doubles, up to MUL
+#undef X
+#define X(n) [O_##n] = I_##n,
+static const u8 rows[] = {LOOP_INT(X) [O_DIV] = F_DIV};
+#undef X
+static const struct { u8 test, swap, turn; } tests[] = { // each comparison as ==, < or <=, jumping if it is false (swap), of c and b (turn)
+    [O_JEQ] = {0, 0, 0}, [O_JNE] = {0, 1, 0}, [O_JID] = {0, 0, 0}, [O_JNID] = {0, 1, 0}, [O_JLT] = {1, 0, 0}, [O_JNLT] = {1, 1, 0},
+    [O_JLE] = {2, 0, 0}, [O_JNLE] = {2, 1, 0}, [O_JGT] = {1, 0, 1}, [O_JNGT] = {1, 1, 1}, [O_JGE] = {2, 0, 1}, [O_JNGE] = {2, 1, 1}};
+// All there is to know about an instruction. What it writes to a: a type, or T_UNDEF: nothing; -1: not for us; -2: leave the loop
+// here; -3: the function ends. With emit also its pieces, which put the result in dst.
+static int loop_ins(Lc *c, u32 i, u8 *s, u32 dst, bool emit) {
     Ins *in = c->code + i;
-    u8 *s = c->st + i * c->nregs;
-    int op = base_op[in->op], t = loop_type(c, in, s), d, x, y, to;
+    int op = base_op[in->op], t = emit ? loop_ins(c, i, s, dst, false) : 0, d, x, y, to;
     bool k = op != in->op;
-    Value *kv = k ? c->k + in->c : NULL;
-    u32 tb = s[in->b], tc = k ? kv->t : in->c < c->nregs ? s[in->c] : S_DEAD, ck = k ? K_CONST | in->c : in->c, leave = c->n + (c->until && i <= c->until ? c->chain : i);
+    Value *kv = k || op == L_CAST ? c->k + in->c : NULL;
+    u32 tb = s[in->b], tc = k ? kv->t : in->c < c->nregs ? s[in->c] : S_DEAD, ck = k ? K_CONST | in->c : in->c, root = c->from[i].root;
+    bool ints = tb == T_INT && tc == T_INT, nums = num(tb) && num(tc);
     i64 imm = 0;
-    c->at_ins = i;
-    if (t == -3 && op == O_CALL) { // the arguments become the variables, which are read again at the start
-        for (u32 j = 0; j < c->f->nparams; j++) {
-            u32 key = in->a + 2 + j;
-            if (!(c->same[key] & K_COPY)) piece(c, BY(s[key], P_RST) + (u32)loop_slot(c, key, s[key], true), j * 16, 0, s[key]);
+    Access *a = c->of[i] ? c->acc + c->of[i] - 1 : NULL;
+    if (emit) {
+        c->at_ins = i;
+        c->leave = c->n + (a ? a->first : i); // an access left halfway begins again from its first instruction
+        for (u32 j = c->nacc; !a && j--;) if (i > c->acc[j].first && i < c->acc[j].last) c->leave = c->n + c->acc[j].first;
+        if (op == L_C) while (c->code[c->leave - c->n].op != O_METHOD || c->code[c->leave - c->n].c != in->a + 2) c->leave--; // from METHOD, which finds the function
+        if (t == -1) { piece(c, P_JMP, 0, 0, 0)->to = c->leave; return t; } // in a copied function: the normal version does it
+        if (t == -2) { // not at the start of a loop, or it would come back here
+            if (!c->whole && loop_find(c->f, c->f->code + c->from[i].src)) c->ok = false;
+            piece(c, P_JMP, 0, 0, 0)->to = 2 * c->n + i; // written back later, when it is known what is in the registers
+            return t;
         }
-        piece(c, P_JMP, 0, 0, 0)->to = 3 * c->n + 1;
-        return;
     }
-    if (t == -3) { bool f = s[in->a] == T_FLT; x = loop_slot(c, in->a, s[in->a], true); piece(c, (f ? P_RETF : P_RETI) + x, 0, 0, 0); return; }
-    if (t >= 0 && loop_own(c, in)) { loop_again(c, i, t, leave); return; }
-    if (loop_c(c, in)) { // leaving begins again from METHOD, which finds the function; nothing was computed since
-        for (leave = i; c->code[leave].op != O_METHOD || c->code[leave].c != in->a + 2;) leave--;
-        leave += c->n;
+    if (a && !emit) {
+        if (i == a->first) { // the array is that of a variable; whoever writes to it must be the only one to have it
+            u32 reg = a->write ? in->a : in->b;
+            if (reg != root && s[reg] != S_MOVE + root && (a->write || s[reg] != S_COPY + root)) return -1;
+            for (u32 j = 0; a->write && j < c->nregs; j++) if (s[j] == S_COPY + root) return -1;
+            if (c->var[root].view ? a->write || (s[root] != T_ARR && s[root] != T_MEM) : a->write && c->var[root].lent) return -1;
+            for (u32 j = 0; a->name != NO_KEY && j < c->nregs; j++) if (s[j] == S_COPY + a->name) return -1;
+        }
+        if (tc == T_STR && !k && c->wr[in->c]) { // where an index is expected, not a name?
+            if (a->layout && a->index == in->c) return -1;
+            for (u32 v = a->view; v < VIEWS; v = c->view[v].n ? c->view[v].from : VIEWS) if (c->view[v].kind == V_PACKED && a->key[c->view[v].n] == in->c) return -1;
+        }
+        bool key = tc == T_INT || tc == T_STR;
+        if (op == O_GET) return !key ? -1 : i == a->last ? (int)a->type : T_ARR; // halfway: any type that is not a number
+        if (op == O_LIDX) return key ? T_UNDEF : -1;
+        if (op == O_LPUT) return held(tc) && tc != T_STR && !(a->layout && a->field <= C_BOOL && tc == T_FLT) ? T_UNDEF : -1;
+        return op == O_LGET ? a->type : T_UNDEF;
     }
-    if (t == -2) { // not at the start of a loop, or it would come back here
-        if (!c->whole && loop_find(c->f, c->f->code + c->from[i].src)) c->ok = false;
-        piece(c, P_JMP, 0, 0, 0)->to = 2 * c->n + i; // written back later, when it is known what is in the registers
-        return;
-    }
-    if (t == -1) { piece(c, P_JMP, 0, 0, 0)->to = leave; return; } // in a copied function: the normal version does it
-    if (loop_c(c, in)) { loop_call(c, in, s, true, leave); return; }
-    if (op == O_MOV && c->same[in->a] & (K_CONST | K_COPY)) return;
-    if (op == O_AS && num(t)) {
-        x = loop_slot(c, in->a, T_INT, true); y = loop_slot(c, in->a, T_FLT, true);
-        piece(c, (t == T_FLT ? P_CONV : P_CUT) + y * LI + x, 0, 0, 0)->leave = leave;
-        return;
-    }
-    if (op == O_FREE || op == O_LAND || op == O_AS || op == O_CALL || op == O_CALLR || t == T_NULL || t >= S_COPY || (op == O_TAKE && t == T_UNDEF)) return;
-    if (c->of[i]) {
-        Access *a = c->acc + c->of[i] - 1;
-        c->chain = a->first; c->until = a->last; // leaving halfway begins again from the first instruction
+    if (a) {
         if (a->name != NO_KEY) {
-            if (i != a->last) return;
-            if (a->view < VIEWS) loop_hold(c, a->view, false, c->n + a->first);
+            if (i != a->last) return t;
+            if (a->view < VIEWS) loop_hold(c, a->view, false);
             loop_reach(c, a, a->n);
             piece(c, P_SLOT, VIEW_AT(c->var[a->name].view - 1), 0, 0);
-            loop_named(c, a->name, c->n + a->first);
-            return;
+            loop_named(c, a->name);
+        } else if (op == O_LGET || (op == O_GET && i == a->last)) loop_number(c, a, in->a, t, false);
+        else if (op == O_LPUT) loop_number(c, a, ck, tc, true);
+        return t;
+    }
+    switch (op) {
+    case O_MOV: case O_TAKE: {
+        u32 v = op == O_MOV ? tc : tb, reg = op == O_MOV ? in->c : in->b;
+        if (!emit) {
+            if (c->whole && v == T_STR) return -1;
+            if (held(v) || (v == T_NULL && in->a >= c->f->nlocals && (k || reg >= c->f->nlocals))) return v;
+            if (op == O_TAKE && root == in->a && v == S_MOVE + root) return T_UNDEF; // the value never went away
+            if (in->a >= c->f->nlocals && !k) {
+                if (v >= S_COPY && v < S_DEAD) return op == O_MOV && v >= S_MOVE ? v - S_MOVE + S_COPY : v; // one owner
+                if (reg == root && root < VARS && root < c->f->nlocals && (op == O_MOV || !c->var[root].view) && (v == T_ARR || v == T_MEM)) return (op == O_MOV ? S_COPY : S_MOVE) + root;
+            }
+            return op == O_MOV && !loop_local(c, i, in->a) && in[1].op == O_RET ? -2 : -1;
         }
-        if (op == O_LGET || (op == O_GET && i == a->last)) loop_number(c, a, in->a, t, false);
-        if (op == O_LPUT) loop_number(c, a, ck, tc, true);
-        return;
+        if (!held(t) || (op == O_MOV && c->same[in->a])) return t;
+        d = loop_slot(c, dst, t, true);
+        if (op == O_TAKE) ck = reg;
+        x = t == T_FLT ? loop_operand(c, ck, t, K_TEMP, &imm) : loop_int(c, ck, kv, &imm);
+        if (x != d) piece(c, t == T_FLT ? P_FLT + d * (LF + 1) + x : P_INT + d * (LI + 1) + x, 0, imm, 0);
+        return t;
     }
-    if (op == O_TAKE) { ck = in->b; tc = tb; }
-    if (op == O_FE && c->each) {
-        int pos = loop_slot(c, in->b + 1, T_INT, true);
-        piece(c, P_VEND + pos, VIEW_AT(0), 0, 0)->to = loop_target(c, i);
-        if (c->var[in->c].view) {
-            piece(c, P_VSTEP + pos, VIEW_AT(0), 0, VIEW_AT(c->var[in->c].view - 1))->leave = leave;
-            loop_named(c, in->c, leave);
-        } else piece(c, BY(t, P_VGET) + loop_slot(c, in->c, t, true) * LI + pos, VIEW_AT(0), 0, t)->leave = leave;
-        piece(c, P_INT + (ADD * LI + pos) * (LI + 1) + LI, 0, 1, 0)->leave = leave;
-        return;
+    case O_CALL: case O_CALLR: case O_LAND: return T_UNDEF; // copied
+    case L_C: return loop_call(c, i, s, emit);
+    case L_SELF:
+        if (emit) loop_self(c, i, t); // fallthrough
+    case L_AGAIN:
+        for (u32 j = 0; j < c->f->nparams; j++) {
+            u32 key = in->a + 2 + j, has = s[key] & ~S_HOME;
+            if (has != c->r[j].t) return -1;
+            if (emit && op == L_AGAIN) piece(c, BY(has, P_RST) + (u32)loop_slot(c, key, has, true), j * 16, 0, has); // the arguments become the variables,
+        }
+        if (emit && op == L_AGAIN) piece(c, P_JMP, 0, 0, 0)->to = 3 * c->n + 1; // which are read again at the start
+        return op == L_AGAIN ? -3 : c->ret ? c->ret : -2; // -2: not known yet
+    case O_FREE: return loop_local(c, i, in->a) ? -1 : T_UNDEF;
+    case O_AS: { // of the right type already?
+        u32 v = s[in->a];
+        bool own = v == S_COPY + root || v == S_MOVE + root;
+        if (kv->x) return (own ? s[root] : v) == kv->x - 1 ? T_UNDEF : -1; // a base type
+        for (u32 j = 0; own && j < c->nkind; j++) if (c->kind[j].var == root) return c->k[c->kind[j].k].i == (i64)c->vm->types[kv->i] ? T_UNDEF : -1;
+        return -1;
     }
-    if (op == O_FKEY && c->each) {
-        d = loop_slot(c, in->a, T_INT, true);
-        loop_mov(c, T_INT, d, loop_slot(c, in->b + 1, T_INT, true));
-        piece(c, P_INT + (SUB * LI + d) * (LI + 1) + LI, 0, 1, 0)->leave = leave;
-        return;
-    }
-    if (op == O_FKEY) { piece(c, P_FKEY + loop_slot(c, in->a, t, true), in->b * 16, 0, t)->leave = leave; return; }
-    if (op == O_FE) {
-        Rec *q = piece(c, (t == T_FLT ? P_FEF : t == T_STR ? P_FES : P_FEI) + loop_slot(c, in->c, t, true), in->b * 16, 0, t);
-        q->leave = leave;
-        q->to = loop_target(c, i);
-        return;
-    }
-    if (op >= O_JMP) {
-        u32 id;
-        bool swap = false;
-        if (op == O_JMP || op == O_JNN || op == O_METHOD) id = P_JMP;
-        else if (tb == T_STR) {
-            x = c->wr[in->b] ? loop_slot(c, in->b, T_STR, true) : LI; // what the loop does not write stays in the frame
+    case L_CAST:
+        if (!emit) return tb == kv->x - 1 ? T_UNDEF : num(tb) ? (int)kv->x - 1 : -1;
+        if (t == T_UNDEF) return t;
+        x = loop_slot(c, in->a, T_INT, true); y = loop_slot(c, in->a, T_FLT, true);
+        check(c, (t == T_FLT ? P_CONV : P_CUT) + y * LI + x, 0, 0, 0);
+        return t;
+    case O_ADD: case O_SUB: case O_MUL: case O_DIV: case O_POW: case O_IDIV: case O_MOD: case O_AND: case O_OR: case O_XOR: case O_SHL: case O_SHR:
+        if (!emit) {
+            if (op == O_POW) return num(tb) && k && tc == T_INT && kv->i == 2 ? (int)tb : -1;
+            if (op > O_DIV) return ints ? T_INT : -1;
+            return !nums ? -1 : ints && op != O_DIV ? T_INT : T_FLT;
+        }
+        d = to = loop_slot(c, dst, t, true);
+        if (t == T_INT) {
+            y = loop_int(c, ck, kv, &imm);
+            x = loop_slot(c, in->b, T_INT, true);
+            // The result goes through a temporary if it would overwrite c, or if the operation can fail: a must stay as it was.
+            if (x != d && (y == d || op == O_MOD || op >= O_SHL || op == O_IDIV || s[in->a] == T_STR)) to = loop_slot(c, K_TEMP, T_INT, true);
+            loop_mov(c, T_INT, to, x);
+            check(c, op == O_POW ? (u32)(P_SQI + to) : (u32)(P_INT + (rows[op] * LI + to) * (LI + 1) + y), 0, imm, 0);
+        } else if (op == O_POW) {
+            loop_mov(c, T_FLT, d, loop_slot(c, in->b, T_FLT, true));
+            piece(c, P_SQF + d, 0, 0, 0);
+        } else {
+            y = loop_operand(c, ck, tc, K_TEMP, &imm);
+            bool same = tb == T_FLT && in->b == in->a;
+            if (!same && (y == d || op == O_DIV)) to = loop_slot(c, K_TEMP + 1, T_FLT, true);
+            if (tb == T_FLT) loop_mov(c, T_FLT, to, loop_slot(c, in->b, T_FLT, true));
+            else piece(c, P_CONV + to * LI + loop_slot(c, in->b, T_INT, true), 0, 0, 0);
+            check(c, P_FLT + (rows[op] * LF + to) * (LF + 1) + y, 0, imm, 0);
+        }
+        loop_mov(c, t, d, to);
+        return t;
+    case O_RET:
+        if (emit) { piece(c, BY(s[in->a], P_RET) + loop_slot(c, in->a, s[in->a], true), 0, 0, 0); return t; }
+        if (!c->whole) return s[in->a] >= S_DEAD ? -1 : -2;
+        if (!c->ret && (num(s[in->a]) || s[in->a] == T_BOOL)) c->ret = s[in->a];
+        return c->ret && s[in->a] == c->ret ? -3 : -2;
+    case O_JMP: case O_JNN: case O_METHOD:
+        if (!emit) return op == O_JMP || (op == O_JNN ? held(tb) : s[in->c] == S_COPY + root) ? T_UNDEF : -1;
+        loop_jump(c, i, P_JMP, false, 0);
+        return t;
+    case O_JF: case O_JT:
+        if (!emit) return tb == T_INT || tb == T_BOOL ? T_UNDEF : -1;
+        loop_jump(c, i, P_TRUE + loop_slot(c, in->b, T_INT, true), op == O_JF, 0);
+        return t;
+    case O_JEQ: case O_JNE: case O_JID: case O_JNID: case O_JLT: case O_JLE: case O_JGT: case O_JGE: case O_JNLT: case O_JNLE: case O_JNGT: case O_JNGE: {
+        u32 test = tests[op].test;
+        bool swap = tests[op].swap, turn = tests[op].turn, texts = tb == T_STR && tc == T_STR && !test;
+        if (!emit) return texts || (nums && (ints || tb == tc || (op != O_JID && op != O_JNID))) ? T_UNDEF : -1;
+        if (texts) { // what the loop does not write stays in the frame
+            x = c->wr[in->b] ? loop_slot(c, in->b, T_STR, true) : LI;
             y = k ? LI : c->wr[in->c] ? loop_slot(c, in->c, T_STR, true) : LI + 1;
-            Rec *q = piece(c, P_SAME + x * (LI + 2) + y, in->b * 16, in->c * 16, 0);
-            q->swap = op == O_JNE || op == O_JNID;
+            Rec *q = check(c, P_SAME + x * (LI + 2) + y, in->b * 16, in->c * 16, 0);
+            q->swap = swap;
             q->to = loop_target(c, i);
-            q->leave = leave;
-            return;
-        } else if (op == O_JF || op == O_JT) { id = P_TRUE + loop_slot(c, in->b, T_INT, true); swap = op == O_JF; }
-        else {
-            enum { EQ, LT, LE };
-            bool ints = tb == T_INT && tc == T_INT, turn = false;
-            int test = EQ;
-            switch (op) {
-            case O_JNE: case O_JNID: swap = true; break;
-            case O_JNLT: swap = true; // fallthrough
-            case O_JLT: test = LT; break;
-            case O_JNLE: swap = true; // fallthrough
-            case O_JLE: test = LE; break;
-            case O_JNGT: swap = true; // fallthrough
-            case O_JGT: test = LT; turn = true; break;
-            case O_JNGE: swap = true; // fallthrough
-            case O_JGE: test = LE; turn = true; break;
-            }
-            if (ints) {
-                if (turn) { test = LT + LE - test; swap = !swap; } // b > c is !(b <= c): the constant stays on the right
-                y = loop_int(c, ck, kv, &imm);
-                id = P_TI + test * LI * (LI + 1) + loop_slot(c, in->b, T_INT, true) * (LI + 1) + y;
-            } else {
-                x = loop_double(c, in->b, tb, K_TEMP);
-                y = loop_operand(c, ck, tc, K_TEMP, &imm);
-                id = P_TF + test * (LF + 1) * (LF + 1) + (turn ? y * (LF + 1) + x : x * (LF + 1) + y);
-            }
+        } else if (ints) {
+            if (turn) { test = 3 - test; swap = !swap; } // b > c is !(b <= c): the constant stays on the right
+            y = loop_int(c, ck, kv, &imm);
+            loop_jump(c, i, P_TI + test * LI * (LI + 1) + loop_slot(c, in->b, T_INT, true) * (LI + 1) + y, swap, imm);
+        } else {
+            x = loop_double(c, in->b, tb, K_TEMP);
+            y = loop_operand(c, ck, tc, K_TEMP, &imm);
+            loop_jump(c, i, P_TF + test * (LF + 1) * (LF + 1) + (turn ? y * (LF + 1) + x : x * (LF + 1) + y), swap, imm);
         }
-        Rec *q = piece(c, id, 0, imm, 0);
-        q->swap = swap;
-        q->to = loop_target(c, i);
-        return;
+        return t;
     }
-    d = to = loop_slot(c, dst, t, true);
-    if (t != T_FLT) {
-        y = loop_int(c, ck, kv, &imm);
-        if (op == O_MOV || op == O_TAKE) { if (y != d) piece(c, P_INT + d * (LI + 1) + y, 0, imm, 0); return; }
-        x = loop_slot(c, in->b, T_INT, true);
-        int row = op == O_ADD ? ADD : op == O_SUB ? SUB : op == O_MUL ? MUL : op == O_MOD ? MOD : op == O_AND ? AND : op == O_OR ? OR
-                : op == O_XOR ? XOR : op == O_SHL ? SHL : op == O_SHR ? SHR : IDIV;
-        // The result goes through a temporary if it would overwrite c, or if the operation can fail: a must stay as it was.
-        if (x != d && (y == d || row == MOD || row >= SHL || s[loop_same(c, in->a)] == T_STR)) to = loop_slot(c, K_TEMP, T_INT, true);
-        loop_mov(c, T_INT, to, x);
-        piece(c, op == O_POW ? (u32)(P_SQI + to) : (u32)(P_INT + (row * LI + to) * (LI + 1) + y), 0, imm, 0)->leave = leave;
-    } else {
-        if (op == O_MOV || op == O_TAKE) {
-            y = loop_operand(c, ck, T_FLT, K_TEMP, &imm);
-            if (y != d) piece(c, P_FLT + d * (LF + 1) + y, 0, imm, 0);
-            return;
+    case O_FE: {
+        bool named = c->each && !i && c->var[in->c].view;
+        if (!emit) {
+            Value *v = sample(c->r + in->b);
+            for (u32 j = 0; j < c->nregs; j++) if (s[j] == S_COPY + in->c) return -1;
+            return v && (held(v->t) || named) ? (int)v->t : -1;
         }
-        if (op == O_POW) { loop_mov(c, T_FLT, d, loop_slot(c, in->b, T_FLT, true)); piece(c, P_SQF + d, 0, 0, 0); return; }
-        y = loop_operand(c, ck, tc, K_TEMP, &imm);
-        bool same = tb == T_FLT && in->b == in->a;
-        if (!same && (y == d || op == O_DIV)) to = loop_slot(c, K_TEMP + 1, T_FLT, true);
-        if (tb == T_FLT) loop_mov(c, T_FLT, to, loop_slot(c, in->b, T_FLT, true));
-        else piece(c, P_CONV + to * LI + loop_slot(c, in->b, T_INT, true), 0, 0, 0);
-        int row = op == O_ADD ? ADD : op == O_SUB ? SUB : op == O_MUL ? MUL : F_DIV;
-        piece(c, P_FLT + (row * LF + to) * (LF + 1) + y, 0, imm, 0)->leave = leave;
+        if (!c->each) { check(c, (t == T_STR ? P_FES : BY(t, P_FE)) + loop_slot(c, in->c, t, true), in->b * 16, 0, t)->to = loop_target(c, i); return t; }
+        x = loop_slot(c, in->b + 1, T_INT, true); // the position
+        piece(c, P_VEND + x, VIEW_AT(0), 0, 0)->to = loop_target(c, i);
+        if (named) { check(c, P_VSTEP + x, VIEW_AT(0), 0, VIEW_AT(c->var[in->c].view - 1)); loop_named(c, in->c); }
+        else check(c, BY(t, P_VGET) + loop_slot(c, in->c, t, true) * LI + x, VIEW_AT(0), 0, t);
+        check(c, P_INT + (I_ADD * LI + x) * (LI + 1) + LI, 0, 1, 0);
+        return t;
     }
-    loop_mov(c, t, d, to);
+    case O_FKEY: {
+        Value *v = c->r + in->b;
+        if (!emit) return v->t != T_ARR ? -1 : v->a->h && v->a->n && v->a->e[v->a->n / 2].k ? T_STR : T_INT;
+        d = loop_slot(c, in->a, t, true);
+        if (!c->each) { check(c, P_FKEY + d, in->b * 16, 0, t); return t; }
+        loop_mov(c, T_INT, d, loop_slot(c, in->b + 1, T_INT, true));
+        check(c, P_INT + (I_SUB * LI + d) * (LI + 1) + LI, 0, 1, 0);
+        return t;
+    }
+    }
+    return -1;
 }
-static void loop_ins(Lc *c, u32 i) {
-    if (!c->whole || !c->home[i]) { loop_ins_to(c, i, c->code[i].a); return; }
-    int t = loop_type(c, c->code + i, c->st + i * c->nregs);
-    loop_ins_to(c, i, K_TEMP + 2);
-    if (t > T_NULL && !loop_own(c, c->code + i)) piece(c, BY(t, P_RST) + (u32)loop_slot(c, K_TEMP + 2, t, true), c->code[i].a * 16, 0, t);
+static void loop_emit(Lc *c, u32 i) {
+    bool home = c->whole && c->home[i];
+    int t = loop_ins(c, i, c->st + i * c->nregs, home ? K_TEMP + 2 : c->code[i].a, true);
+    if (home && t > T_NULL && c->code[i].op != L_SELF) piece(c, BY(t, P_RST) + (u32)loop_slot(c, K_TEMP + 2, t, true), c->code[i].a * 16, 0, t);
 }
 #ifdef PH_JIT
 static const char *jit_tail(const Stencil *t) { // where the last instruction jumps to
@@ -4771,17 +4691,20 @@ static Op loop_place(const Rec *rec, u32 n, u32 first, Op before) { // in memory
 static Op loop_late(Loop *l) { l->tries--; l->late += l->late < 6; return l->list[l->nlist - 1].made; } // the list was there: wait longer next time
 static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now in r, or those they become; NULL: not possible
     Lc c = {.vm = vm, .f = f, .start = l->start, .nregs = f->nregs, .room = l->end - l->start + 1 + MORE, .r = r, .nwin = 1, .win = {{.fn = f}}, .whole = l->whole};
-    c.code = malloc(c.room * sizeof(Ins)); c.from = malloc(c.room * sizeof(Origin));
-    u32 root[1024], body;
+    c.code = room(&c, c.room * sizeof(Ins)); c.from = room(&c, c.room * sizeof(Origin));
+    u32 root[1024], body, n, nregs;
+    Op made = NULL;
+    bool again = false; // the list there already is
     for (u32 i = 0; i < 1024; i++) root[i] = i;
     loop_const(&c, f->k, f->nk, (Known){K_CONSTANT, f->id});
     if (f->nregs > 1000 || !loop_copy(&c, 0, l->start, l->end + 1, 0, root) || r + c.nregs > vm->top) {
-        free(c.code); free(c.from); free(c.k); free(c.how);
-        return NULL;
+        c.ok = false;
+        goto end;
     }
-    u32 n = c.n, nregs = c.nregs;
-    c.st = c.now = malloc((size_t)n * nregs); c.wr = calloc(nregs, 1); c.land = calloc(n, 1); c.sure = VIEWS; c.lab = calloc(5 * n + 2, sizeof(u32)); // from 3 * n: could not get in; where a function begins; calls to C; what follows them
-    c.acc = malloc(n * sizeof *c.acc); c.of = calloc(n, sizeof *c.of);
+    n = c.n; nregs = c.nregs; c.leave = n;
+    c.st = c.now = room(&c, (size_t)n * nregs); c.wr = room(&c, nregs); c.land = room(&c, n);
+    c.lab = room(&c, (5 * n + 2) * sizeof(u32)); // from 3 * n: could not get in; where a function begins; calls to C; what follows them
+    c.acc = room(&c, n * sizeof *c.acc); c.of = room(&c, n * sizeof *c.of); c.same = room(&c, nregs * sizeof *c.same); c.var = room(&c, nregs * sizeof *c.var);
     for (u32 i = 0; i < nregs; i++) c.st[i] = i < f->nlocals ? (u8)r[i].t : S_DEAD; // here temporaries are dead
     u8 *head = c.st;
     if (l->whole) loop_lasts(&c);
@@ -4789,8 +4712,6 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         if (i < f->nparams ? !num(head[i]) && head[i] != T_BOOL : head[i] != T_NULL) c.whole = false;
         if (c.last[i] < 0) head[i] = S_DEAD;
     }
-    Op made = NULL;
-    bool again = false; // the list there already is
     bool blocked = false; // the types are right and yet it could not get in
     for (u32 i = 0; i < l->nlist; i++) blocked |= !memcmp(l->list[i].types, head, f->nlocals);
     c.plain = l->plain;
@@ -4800,8 +4721,6 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         c.st[in->b + 1] = T_INT;
         c.view[c.nview++] = (Seen){.kind = V_PACKED, .root = in->b, .from = VIEWS};
     }
-    c.same = calloc(nregs, sizeof *c.same);
-    c.var = calloc(nregs, sizeof *c.var);
     if (l->whole && !c.whole) goto end;
     for (u32 i = 0; i < f->nlocals; i++) c.var[i].like = r + i;
     loop_accesses(&c);
@@ -4818,31 +4737,16 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         goto end;
     }
     for (u32 i = 0; i < f->nlocals; i++) if (c.wr[i] && head[i] > T_STR && !c.var[i].view) c.ok = false;
-    c.meet = memset(malloc(n * sizeof *c.meet), 2, n * sizeof *c.meet);
-    for (u32 i = 0; i < n; i++) { // nothing is known where a jump back arrives
-        u32 to = i + (int16_t)c.code[i].a;
-        if (jumps(c.code[i].op) && to <= i) memset(c.meet[to], 0, VIEWS);
-    }
     if (l->whole && !c.ret) c.ok = false;
     for (u32 i = 0; l->whole && i < f->nparams; i++) if (held(head[i])) piece(&c, BY(head[i], P_RAW) + loop_slot(&c, i, head[i], true), i * 16, 0, 0);
     for (u32 i = 0; i < n && c.ok; i++) {
-        Ins *in = c.code + i;
-        u32 to = i + (int16_t)in->a, op = base_op[in->op];
+        u32 op = base_op[c.code[i].op], reg = op == O_FE ? c.code[i].c : c.code[i].a;
         c.lab[i] = c.nrec;
         c.now = c.st + i * nregs;
-        if (c.land[i]) c.sure = VIEWS;
-        for (u32 j = 0; j < c.nview; j++) {
-            Seen *s = c.view + j;
-            if (s->from == VIEWS) s->held = 2;
-            else if (!i) s->held = 0;
-            else if (c.code[i - 1].op == O_JMP || s->held > c.meet[i][j]) s->held = c.meet[i][j];
-        }
+        for (u32 j = 0; j < c.nview; j++) if (c.view[j].from == VIEWS) c.view[j].held = 2; else if (!i || c.land[i]) c.view[j].held = 0; // nothing is known where a jump arrives
         if (*c.now == S_NONE) continue;
-        loop_ins(&c, i);
-        u32 reg = op == O_FE ? in->c : in->a;
-        if ((op == O_FE || loop_writes(&c, in)) && !c.var[reg].view) loop_wrote(&c, reg);
-        if (op == O_FE || (reg == c.at && op != O_LPUT && !jumps(op))) c.sure = VIEWS;
-        for (u32 j = 0; jumps(op) && to < n && j < c.nview; j++) if (c.meet[to][j] > c.view[j].held) c.meet[to][j] = c.view[j].held;
+        loop_emit(&c, i);
+        if ((op == O_FE || loop_writes(op)) && !c.var[reg].view) loop_wrote(&c, reg);
     }
     c.now = c.st;
     if (!c.ok) goto end;
@@ -4873,17 +4777,17 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         }
         piece(&c, P_JMP, 0, 0, 0)->to = at + n;
     }
-    c.lab[3 * n] = c.nrec;
+    c.lab[c.leave = 3 * n] = c.nrec;
     if (!l->whole) piece(&c, P_HEAD, 0, 0, 0);
     body = c.nrec; // the way in is generated last and placed first
     piece(&c, P_K, 0, (int32_t)(uintptr_t)c.k, (int32_t)((uintptr_t)c.k >> 32));
     if (c.nwin > 1 || l->whole || c.calls) piece(&c, P_ROOM, (nregs + LI + LF) * 16, 0, 0);
     for (u32 i = 0; i < c.nkind; i++) {
         piece(&c, P_ROOT, c.kind[i].var * 16, 0, 0);
-        piece(&c, P_KIND, 0, c.kind[i].k * 16, 0)->leave = 3 * n;
+        check(&c, P_KIND, 0, c.kind[i].k * 16, 0);
         if (!c.kind[i].fn) continue;
-        piece(&c, P_STEP + LI + 1, 0, c.kind[i].name * 16, INT32_MAX)->leave = 3 * n;
-        piece(&c, P_ISFN, 0, c.kind[i].fn * 16, 0)->leave = 3 * n;
+        check(&c, P_STEP + LI + 1, 0, c.kind[i].name * 16, INT32_MAX);
+        check(&c, P_ISFN, 0, c.kind[i].fn * 16, 0);
     }
     for (u32 i = 0; i < nregs; i++) {
         int m = held(head[i]) ? loop_slot(&c, i, head[i], false) : -1;
@@ -4903,10 +4807,10 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         piece(&c, P_ROOT, w->root * 16, 0, 0);
         for (u32 j = 0; j < w->n; j++) {
             u32 key = (u32)loop_key(&c, w->key[j], &imm);
-            piece(&c, P_STEP + key, 0, imm, most)->leave = 3 * n;
+            check(&c, P_STEP + key, 0, imm, most);
         }
         piece(&c, P_SLOT, VIEW_AT(i), 0, 0);
-        if (w->kind != V_SLOT && w->from == VIEWS) piece(&c, P_SLOT + w->kind - V_SLOT, VIEW_AT(i), w->shape, most)->leave = 3 * n;
+        if (w->kind != V_SLOT && w->from == VIEWS) check(&c, P_SLOT + w->kind - V_SLOT, VIEW_AT(i), w->shape, most);
     }
     for (u32 i = 0; i < c.nrec; i++) { c.rec[i].to = c.lab[c.rec[i].to]; c.rec[i].leave = c.lab[c.rec[i].leave]; }
     List list = {c.rec, c.nrec, body, c.nk, c.k, c.how, memcpy(malloc(f->nlocals + 1), head, f->nlocals)};
@@ -4922,8 +4826,8 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
     l->list[l->nlist++] = list;
     c.rec = NULL; c.how = NULL; c.k = NULL;
 end:
-    free(c.acc); free(c.of); free(c.var); free(c.code); free(c.from); free(c.k); free(c.same);
-    free(c.last); free(c.home); free(c.st); free(c.wr); free(c.land); free(c.lab); free(c.rec); free(c.meet); free(c.how);
+    for (void **p = c.mem, **q; p; p = q) { q = *p; free(p); }
+    free(c.k); free(c.how); free(c.rec);
     if (again && !l->plain) { l->plain = true; loop_forget(l); return loop_compile(vm, f, l, r); } // it is the views that cannot be made: without
     return made;
 }

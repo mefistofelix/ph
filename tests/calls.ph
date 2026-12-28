@@ -7,7 +7,7 @@ fn wide($n, $s, $o = "o") { $x = [$n]; $y = $s ~ $n; if ($n == 0) return $y ~ $o
 echo wide(30000, "s"), " ", wide(30000, "s", "p", "extra", [1, 2]), "\n"
 fn deep($n) { $keep = "k" ~ $n; if ($n == 0) throw error("Deep", "bottom"); $r = deep($n - 1); return $keep ~ $r }
 try { deep(50000) } catch (Deep $e) { echo $e["message"], "\n" }
-fn forever($n) { return forever($n + 1) }
+fn forever($n) { return 1 + forever($n + 1) }
 try { forever(0) } catch (Error $e) { echo $e["message"], "\n" }
 $add = fn($a, $b = 2) { return $a + $b + $i }
 $i = 5

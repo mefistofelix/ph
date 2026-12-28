@@ -533,8 +533,8 @@ enum { // a and c registers; c == LI: a constant in the piece
     P_ROOT = P_NAME + LI + 1, P_STEP, P_LIDX = P_STEP + LI + 3, P_LAPP = P_LIDX + LI + 3, P_VSTEP,
     P_KSTEP = P_VSTEP + LI + 1, P_FROM, P_OWN, P_SLOT, P_PACKED, P_LAYOUT, P_HASH, P_INDEX, P_KGETI = P_INDEX + LI, P_KGETF = P_KGETI + LI * (LI + 3),
     P_SGETI = P_KGETF + LF * (LI + 3), P_SGETF = P_SGETI + LI, P_SPUTI = P_SGETF + LF, P_SPUTF = P_SPUTI + LI,
-    P_SSETI = P_SPUTF + LF, P_SSETF = P_SSETI + LI, P_VGETI = P_SSETF + LF, P_VGETF = P_VGETI + LI * LI, P_VPUTI = P_VGETF + LF * LI, P_VPUTF = P_VPUTI + LI * LI,
-    P_VSETI = P_VPUTF + LF * LI, P_VSETF = P_VSETI + LI * LI, P_MGETI = P_VSETF + LF * LI, P_MGETF = P_MGETI + 9 * LI, P_MPUTI = P_MGETF + 2 * LF, P_MPUTF = P_MPUTI + 9 * LI,
+    P_VGETI = P_SPUTF + LF, P_VGETF = P_VGETI + LI * LI, P_VPUTI = P_VGETF + LF * LI, P_VPUTF = P_VPUTI + LI * LI,
+    P_MGETI = P_VPUTF + LF * LI, P_MGETF = P_MGETI + 9 * LI, P_MPUTI = P_MGETF + 2 * LF, P_MPUTF = P_MPUTI + 9 * LI,
     P_HEAD = P_MPUTF + 2 * LF, P_JMP, P_GO, P_PC, P_ENTER, P_COPY, P_MOVE, P_OUT, P_LEFT, P_PUTK, P_COUNTED, P_NAMED, P_K, P_ROOM, P_KIND, P_ISFN,
     P_CARGI, P_CARGF = P_CARGI + 9 * LI, P_CARGS = P_CARGF + 2 * LF, P_CARGK = P_CARGS + LI, P_CARGT, P_CARGV, P_CCALL,
     // functions in registers, see there
@@ -754,17 +754,12 @@ N6(KEYS_OF, KGET_I) N8(KEYS_OF, KGET_F)
 #define SPUT_I(_, a) PIECE(SLOT; FROM_I(a))
 #define SPUT_F(_, a) PIECE(SLOT; FROM_F(a))
 N6(SGET_I, ) N8(SGET_F, ) N6(SPUT_I, ) N8(SPUT_F, )
-#define SSET_I(_, a) PIECE(SLOT; v->i = i##a; v->t = TAG) // where a number has just been read
-#define SSET_F(_, a) PIECE(SLOT; v->d = f##a; v->t = T_FLT)
-N6(SSET_I, ) N8(SSET_F, )
 #define VGET_I(_, a, c) PIECE(PACKED(c); TO_I(a))
 #define VGET_F(_, a, c) PIECE(PACKED(c); TO_F(a))
 #define VPUT_I(_, a, c) PIECE(PACKED(c); FROM_I(a))
 #define VPUT_F(_, a, c) PIECE(PACKED(c); FROM_F(a))
 #define COLS(F, a) M6(F, , a)
-#define VSET_I(_, a, c) PIECE(Value *v = (Value *)VIEW->p + i##c; v->i = i##a; v->t = TAG)
-#define VSET_F(_, a, c) PIECE(Value *v = (Value *)VIEW->p + i##c; v->d = f##a; v->t = T_FLT)
-N6(COLS, VGET_I) N8(COLS, VGET_F) N6(COLS, VPUT_I) N8(COLS, VPUT_F) N6(COLS, VSET_I) N8(COLS, VSET_F)
+N6(COLS, VGET_I) N8(COLS, VGET_F) N6(COLS, VPUT_I) N8(COLS, VPUT_F)
 #define FIELD ((u8 *)VIEW->p + (uintptr_t)HC)
 #define MGET_I(kind, a) PIECE(Value z = c_get(FIELD, kind); if (kind == C_U64 && z.t != T_INT) GO(LEAVE); i##a = z.i)
 #define MGET_F(kind, a) PIECE(f##a = c_get(FIELD, kind).d)
