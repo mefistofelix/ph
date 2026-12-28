@@ -59,7 +59,7 @@ a single executable IR (LuaJIT issue 1092). Ours is `op_X`.
   and to what is inside it: the elements of an array, a record, or the memory of a layout. All the accesses that begin with
   the same keys share it, so `$l[$i]` is checked once, however many fields are used.
 - If its keys do not change in the loop, a view is made on the way in. Otherwise it is made where it is first needed, and
-  again after one of its keys is written. Where branches meet, only what is valid on all of them stays valid. There is no
+  again after one of its keys is written. Where a jump arrives, all of them are made again when needed. There is no
   limit on how many paths a loop mixes, except 24 views.
 - A field of a record is looked for where the record seen when compiling had it, then by name.
 - **A variable can be a name.** `$p = $l[$i]` and `foreach ($l as $p)` copy nothing in the loop: `$p` is a view that moves to the
@@ -81,6 +81,8 @@ a single executable IR (LuaJIT issue 1092). Ours is `op_X`.
 - **One list, two forms.** The compiler of loops makes a list of pieces: which one, on which registers, where it jumps. A piece is
   written once, in `ph.h`, and calls the same `op_X`. The JIT copies the machine code of the pieces; AOT writes the list as C, where
   they are inline functions on local variables, and clang optimizes the loop as a whole. What improves the list improves both.
+  One function, `loop_ins`, knows for each instruction both the type of its result and its pieces; tables pair the operations with
+  the pieces. Loops and whole functions share one allocator of registers, by the span in which a variable is needed.
 - **AOT has no values to look at.** `ph build --run` runs the program first, with the JIT, and takes the lists it made. Without
   `--run` types come from what is declared and from what is assigned before the loop. A wrong guess costs speed, never the result:
   the way in checks, as in the JIT, and the normal code runs.
@@ -121,6 +123,7 @@ the result is already known to have the type. A declared Float costs nothing; a 
   writing the frame of the function it had called, and the normal version goes on from a complete stack. So errors, `try` in the
   callers and, later, coroutines need no special case.
 - Depth is limited, and the end of the stack is the usual error.
+- A call to itself in `return` starts the function again, as a loop.
 - Not yet: arrays, strings, `ref`, `try` and captures inside such functions; two functions that call each other.
 
 Not proposed: hidden classes, or versions for every combination of types.
@@ -143,6 +146,13 @@ levels appear when written. Writing into a scalar is an error. A variable that i
 - in a string, `$x` inserts only the variable; paths need braces: `"{$x["a"]}"`;
 - named functions are declared at file level;
 - `foreach` always sees the array as it was at the start.
+
+**Tail calls [done]**: `return f(...)` takes the place of the function that runs it, in all three forms, so recursion of this kind
+has no depth. What follows from it:
+- a function that calls itself forever this way hangs, it does not end with an error;
+- the functions replaced are not there to be seen by whoever looks at the stack;
+- it stays a normal call inside `try`, in a function with `ref` parameters, in the body of a file, when what is called is C or
+  native, and for `$this.f()` inside a method.
 
 **Not written yet**: `match`, `finally`, named arguments. Errors are arrays with `type`, `message`, `file`, `line`.
 
