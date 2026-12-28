@@ -6,7 +6,7 @@
     II(MOV, A = C) II(ADD, A = (i64)((u64)A + (u64)C)) II(SUB, A = (i64)((u64)A - (u64)C)) II(MUL, A = (i64)((u64)A * (u64)C)) II(AND, A &= C) II(OR, A |= C) II(XOR, A ^= C) \
     II(SHL, A = (i64)((u64)A << (C & 63))) II(SHR, A = (i64)((u64)A >> (C & 63))) II(SAR, A >>= C & 63) \
     II(SDIV, A /= C) II(SREM, A %= C) II(UDIV, A = (i64)((u64)A / (u64)C)) II(UREM, A = (i64)((u64)A % (u64)C)) \
-    II(EQ, A = A == C) II(LT, A = A < C) II(ULT, A = (u64)A < (u64)C) II(LEA, A = C + K) \
+    II(EQ, A = A == C) II(LT, A = A < C) II(ULT, A = (u64)A < (u64)C) II(LEA, A = C + K) II(LOW, A = (i64)(u32)C) \
     II(OVA, if (UNLIKELY(__builtin_add_overflow(A, C, &A))) AWAY) II(OVS, if (UNLIKELY(__builtin_sub_overflow(A, C, &A))) AWAY) II(OVM, if (UNLIKELY(__builtin_mul_overflow(A, C, &A))) AWAY) \
     II(IFEQ, UNLESS(SAME(A, C))) II(IFLT, UNLESS(A < C)) II(IFULT, UNLESS((u64)A < (u64)C)) \
     II(L1, A = *(u8 *)(C + K)) II(L2, A = *(u16 *)(C + K)) II(L4, A = *(u32 *)(C + K)) II(L8, A = *(i64 *)(C + K)) \

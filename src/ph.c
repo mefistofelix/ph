@@ -4811,6 +4811,9 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, int turns) { //
 #ifdef PH_IRDEBUG
         if (ok && getenv("PH_IRLOG")) { printf("%s:%u\n", f->name, l->start); ir_show(); }
 #endif
+#ifdef PH_IRDEBUG
+        static int count; if (getenv("PH_IRMAX") && ++count > atoi(getenv("PH_IRMAX"))) ok = false;
+#endif
         if (ok) made = ir_code_of();
         if (!made && getenv("PH_IRLOG")) fprintf(stderr, "ir: %s:%u %s\n", f->name, l->start, g.why);
         ir_free();
