@@ -4001,11 +4001,12 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
         fprintf(o, "L%u: __builtin_unreachable();\n}\n", f->ncode);
     }
     fprintf(o, "\nvoid ph_begin(Vm *vm) {\n");
+    memset(&g, 0, sizeof g); g.vm = vm; // only for the names
     for (u32 fi = 0; fi < nfns; fi++) for (u32 i = 0; i < vm->fns[fi]->nloops; i++) {
         Fn *f = vm->fns[fi];
         Loop *l = f->loops + i;
         for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made) {
-            for (u32 j = 0; j < f->nregs; j++) if (v->kinds[j] >> 8) ir_guessed(v->kinds[j] >> 8); // to give it a name
+            for (u32 j = 0; j < f->nregs; j++) if (v->kinds[j] >> 8 && !ir_guessed(v->kinds[j] >> 8)) v->made = NULL; // gives it a name. Without, it is a type that only exists later
         }
     }
     for (u32 i = 1; i < ir_names.nn; i++) aot_name((int)i);
