@@ -191,6 +191,7 @@ INL int arith(Vm *vm, Ins *pc, Value *a, Value *b, Value *c, int op) {
     return ph_arith(vm, pc, a, b, c, op);
 }
 INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
+INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) ++*(u32 *)i; return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
 INL void release(Vm *vm, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(vm, (Value){.rc = rc, .t = t}); }
 INL void drop(Vm *vm, Value v) { release(vm, v.rc, v.t); }
@@ -234,7 +235,7 @@ enum { OPS(X, XK) O_COUNT };
 
 #define OP(name) INL int op_##name(Vm *vm, Value *r, Ins *pc, Value *a, Value *b, Value *c)
 
-OP(MOV) { return set(vm, a, copy(*c)); }
+OP(MOV) { return set(vm, a, share(c)); }
 OP(TAKE) { Value v = *b; b->t = T_NULL; return set(vm, a, v); }
 OP(FREE) { Value v = *a; a->t = T_NULL; drop(vm, v); return 0; }
 OP(BOOL) { return set_bool(vm, a, truth(b)); }
@@ -444,7 +445,7 @@ INL Value *fresh(Value *p, i64 i) { // appends to a packed array with room, or N
 }
 OP(GET) {
     Value *v = element(b, c);
-    if (LIKELY(v || (v = named(b, c)))) return set(vm, a, copy(*v));
+    if (LIKELY(v || (v = named(b, c)))) return set(vm, a, share(v));
     if ((b->t == T_MEM || b->t == T_UNDEF)) {
         u8 *p = b->t == T_MEM ? b->m->data : b->p;
         Ctype *t = b->t == T_MEM ? b->m->type->ct : vm->types[b->x]->ct;
@@ -460,8 +461,8 @@ OP(GET) {
     return ph_get(vm, pc, a, b, c);
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
-OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, copy(*c)); }
-OP(PUT) { vm->ref = a; int e = ph_index(vm, pc, b); return e ? e : set(vm, vm->ref, copy(*c)); }
+OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, share(c)); }
+OP(PUT) { vm->ref = a; int e = ph_index(vm, pc, b); return e ? e : set(vm, vm->ref, share(c)); }
 
 // Writing to $a[k1][k2]: LREF a, LIDX k1, LIDX k2, LPUT value. Missing levels appear on their own.
 OP(LREF) { vm->ref = a; return 0; }
@@ -496,9 +497,9 @@ OP(LPUT) {
         u32 kind = vm->at.t->kind;
         return kind < C_ANY && kind != C_BOOL && c->t >= T_BOOL && c->t <= T_FLT && c_put(vm->at.p, (int)kind, c) ? 0 : ph_store(vm, pc, c);
     }
-    return set(vm, vm->ref, copy(*c));
+    return set(vm, vm->ref, share(c));
 }
-OP(LGET) { return set(vm, a, vm->ref ? copy(*vm->ref) : (Value){0}); }
+OP(LGET) { return set(vm, a, vm->ref ? share(vm->ref) : (Value){0}); }
 OP(LPOP) { Value v = *vm->ref; vm->ref->t = T_NULL; return set(vm, a, v); }
 
 OP(SREF) { vm->ref = vm->state + c->i; return 0; }
@@ -520,7 +521,7 @@ OP(FE) {
     Value *v = s->h ? &ENTRY(s)[i].v : s->v + i;
     if (v->t == T_UNDEF) return ph_next(vm, b, c);
     b[1].i = i + 1;
-    return set(vm, c, copy(*v));
+    return set(vm, c, share(v));
 }
 OP(FKEY) {
     if (!b->a->h) return set_int(vm, a, b[1].i - 1);
@@ -602,7 +603,7 @@ OP(CALLR) {
 OP(RETR) { // like RET, but the ref parameters stay where the caller put them
     Fn *f = FRAME(r)->fn;
     bool stays = IS_REF(f, a - r);
-    Value v = stays ? copy(*a) : *a;
+    Value v = stays ? share(a) : *a;
     if (!stays) a->t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < f->nheld; i++) if (!IS_REF(f, i)) leave(vm, r + i);

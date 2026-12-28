@@ -281,7 +281,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         }
         const char *tb = ir_in(line, "!tbaa !");
         if (tb) i->cls = ir_cls[atoi(tb + 7)];
-        if (i->op == I_LOAD && (i->cls == C_TAG || i->cls == C_KNOWN) && vals < 14) i->mark = (short)vals++;
+        if (i->op == I_LOAD && (i->cls == C_TAG || i->cls == C_KNOWN || i->cls == C_CHAIN) && vals < 14) i->mark = (short)vals++;
         ni++;
         b->n = (u16)(in + ni - b->i);
     }
@@ -518,9 +518,9 @@ typedef struct { u8 op, real, cls, bits; int a, b, next, id; i64 k; } Nod;
 typedef struct { int base, off, val; u8 size, cls, dirty, zero; int mem; } Fact; // memory at base + off. dirty: not written yet, there is still mem (0: who knows)
 typedef struct { int node, val; } Know;
 enum { FACTS = 512, KNOWS = 512, LATE = 12, PATH = 28, MAX_AT = 1500, MAX_SPOT = 6000 };
-typedef struct { Fact *m; Know *k; Fact late[LATE]; u16 nm, nk, nlate; bool spent; } State; // late: writes to the heap wait for the end of the operation. spent: something has been done, it cannot begin again
+typedef struct { Fact *m; Know *k; Fact late[LATE]; u16 nm, nk, nlate; bool spent, cold; } State; // late: writes to the heap wait for the end of the operation. spent: something has been done, it cannot begin again. cold: it went through a call that others do not make
 typedef struct Win { Fn *fn; struct Win *up; struct At *call; int base; u32 depth; } Win; // a function of the region: base is the distance of its registers in bytes
-typedef struct At { Win *w; u32 ins; u16 path[PATH]; u8 np; int *e, id; struct At *first, *next; Win *callee; State *st; Code *code; } At; // an instruction in one of its copies: which turn of each loop it is in, which call. first: where the operation begins
+typedef struct At { Win *w; u32 ins; u16 path[PATH]; u8 np; int *e, id; struct At *first, *next; Win *callee; State *st; Code *code; } At; // an instruction in one of its copies: which turn of each loop it is in, which call, its number, twice the turn of the loop inside it plus whether it is cold. first: where the operation begins
 typedef struct Phi { int node; u8 kind, size, undone; bool idle; int base, off; } Phi; // kind 0: number off of the block; 1: memory. idle: it turned out to be one value, undone: how many times
 typedef struct Edge { struct Spot *from, *to; State *st; int *phi; u8 side; bool on; } Edge;
 enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN, E_END };
@@ -755,7 +755,7 @@ static bool ir_equal(const void *a, const void *b, size_t n) { // zig's memcmp g
     return true;
 }
 static bool ir_same(const State *a, const State *b) {
-    return a == b || (a->nm == b->nm && a->nk == b->nk && a->nlate == b->nlate && a->spent == b->spent && ir_equal(a->k, b->k, a->nk * sizeof(Know))
+    return a == b || (a->nm == b->nm && a->nk == b->nk && a->nlate == b->nlate && a->spent == b->spent && a->cold == b->cold && ir_equal(a->k, b->k, a->nk * sizeof(Know))
         && ir_equal(a->m, b->m, a->nm * sizeof(Fact)) && ir_equal(a->late, b->late, a->nlate * sizeof(Fact)));
 }
 
@@ -782,7 +782,7 @@ static At *ir_place(At *p) { // the one with this path
 static At *ir_go(At *from, Win *w, u32 ins) { // where an instruction of w goes on
     At p = {.w = w, .ins = ins};
     if (w->call) { memcpy(p.path, w->call->path, sizeof p.path); p.np = w->call->np; }
-    bool same = from && from->w == w;
+    bool same = from && from->w == w, cold = g.now.cold;
     u32 at = p.np;
     for (u32 best = 0, n = 0; n < w->fn->nloops; n++) { // the loops around it, from outside
         Loop *l = NULL;
@@ -798,13 +798,14 @@ static At *ir_go(At *from, Win *w, u32 ins) { // where an instruction of w goes 
         if (same && from->ins >= l->start && from->ins <= l->end) {
             turn = 0;
             for (u32 i = at; i + 2 < from->np; i += 2) if (from->path[i] == l->start) turn = from->path[i + 1];
-            if (ins == l->start && from->ins >= ins && turn < 2) turn++;
+            if (ins == l->start && from->ins >= ins) turn = cold ? 1 : turn < 2 ? turn + 1 : 2;
         }
+        if (ins == l->start) g.now.cold = false;
         if (turn == 1 && !g.peel) for (u32 i = 0; i < w->fn->nloops; i++) { Loop *x = w->fn->loops + i; if (x != l && !x->once && x->start >= l->start && x->end <= l->end) turn = 2; }
         if (p.np + 6 > PATH) { ir_fail("too deep"); return from; }
         p.path[p.np++] = (u16)l->start; p.path[p.np++] = turn;
     }
-    p.path[p.np++] = (u16)ins; p.path[p.np++] = 0;
+    p.path[p.np++] = (u16)ins; p.path[p.np++] = g.now.cold; // what went through a rare call goes on in copies of its own, until a loop begins again: what it forgot, the others still know
     return ir_place(&p);
 }
 static Spot *ir_spot(At *a, u32 bi) {
@@ -904,8 +905,8 @@ static void ir_meet(Spot *s) {
     u32 n = s->nin;
     if (n == 1 && !s->nphi) { ir_thaw(a); return; }
     int v[n]; // what lies there may be another kind of thing, coming from there: then nothing is known
-    g.now = (State){.m = g.m, .k = g.k, .spent = a->spent};
-    for (u32 j = 1; j < n; j++) g.now.spent |= s->in[j]->st->spent;
+    g.now = (State){.m = g.m, .k = g.k, .spent = a->spent, .cold = a->cold};
+    for (u32 j = 1; j < n; j++) { g.now.spent |= s->in[j]->st->spent; g.now.cold &= s->in[j]->st->cold; }
     for (u32 i = 0; i < a->nm; i++) {
         const Fact *f = a->m + i;
         if (old && ir_fact(old, f->base, f->off, f->size) < 0) continue;
@@ -949,6 +950,22 @@ static void ir_flush(bool heap) { // the frame and the machine, as whoever looks
     State *s = &g.now;
     for (u32 i = 0; i < s->nm; i++) if (s->m[i].dirty && !(heap && ir_own(s->m[i].base))) ir_put(s->m + i);
 }
+static bool ir_apart(int a, int i, int b, int j) { // are they two things? Yes, if what lies in the same place of both is known to differ: a key, a type, a counter
+    const State *s = &g.now;
+    i &= ~15; j &= ~15;
+    if (a == b) return i != j;
+    for (int q = ~ir_fact(s, a, i, 0); q < s->nm && s->m[q].base == a && s->m[q].off < i + 32; q++) {
+        int p = ir_fact(s, b, s->m[q].off - i + j, s->m[q].size);
+        if (p < 0 || s->m[p].cls != s->m[q].cls) continue;
+        int x = ir_look(s->m[q].val), y = ir_look(s->m[p].val);
+        if (!ir_isk(x) && !ir_isk(y)) continue;
+        x = ir_look(MK(IR_EQ, ir_as(x, false), ir_as(y, false)));
+        if (ir_isk(x) && !N(x).k) return true;
+    }
+    a = ir_root(a); b = ir_root(b); // or if they are elements of two arrays
+    int p = N(a).op == IR_OUT && N(a).cls == C_ARRV ? (int)(N(a).k >> 32) : 0, q = N(b).op == IR_OUT && N(b).cls == C_ARRV ? (int)(N(b).k >> 32) : 0;
+    return p && q && p != q && (i = ir_fact(s, p, offsetof(Arr, v), 8)) >= 0 && s->m[i].val == a && (i = ir_fact(s, q, offsetof(Arr, v), 8)) >= 0 && s->m[i].val == b && ir_apart(p, 0, q, 0);
+}
 static void ir_write(int base, int off, int size, int cls, int val) {
     State *s = &g.now;
     int at = ir_fact(s, base, off, size);
@@ -973,7 +990,7 @@ static void ir_write(int base, int off, int size, int cls, int val) {
                 continue;
             }
             ir_unfact(s, i--);
-        } else if (!own && !ir_own(f->base) && f->cls == cls && !(cls == C_TAG && ir_isk(val) && f->val == val)) { if (f->dirty) ir_put(f); ir_unfact(s, i--); }
+        } else if (!own && !ir_own(f->base) && f->cls == cls && !(cls == C_TAG && ir_isk(val) && f->val == val) && !((cls <= C_TAG || cls == C_RC) && ir_apart(base, off, f->base, f->off))) { if (f->dirty) ir_put(f); ir_unfact(s, i--); }
     }
     ir_learn(s, base, off, size, cls, val, waits);
     if (waits) return;
@@ -988,6 +1005,10 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     if (at >= 0) return ir_as(ir_look(s->m[at].val), real);
     if (ir_isk(base) && (u64)N(base).k >> 16) { // constants and functions do not change. A small number is no address: we are where it never goes
         if (cls != C_RC && cls != C_CHAIN && cls != C_INS) return ir_as(ir_constant(base, off, size, cls), real);
+        if (cls == C_CHAIN && i->mark >= 0) { // where a key was found the last time: any number will do, what is there is looked at
+            Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
+            if (w->set >> i->mark & 1 && !(w->many >> i->mark & 1)) return ir_num((i64)w->val[i->mark]);
+        }
     }
     int lo = ir_fact(s, base, off, 4), hi = ir_fact(s, base, off + 4, 4), all = ir_fact(s, base, off, 8);
     if (size == 4 && all >= 0) return MK(IR_AND, ir_as(s->m[all].val, false), ir_num(0xFFFFFFFF));
@@ -996,14 +1017,14 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
         int l = lo >= 0 ? ir_look(s->m[lo].val) : ir_read(&(Inst){.mark = -1}, base, off, 4, cls, n + 1000), h = ir_read(&(Inst){.mark = -1}, base, off + 4, 4, C_CHAIN, n + 2000);
         return ir_as(MK(IR_OR, MK(IR_SHL, h, ir_num(32)), l), real);
     }
-    for (u32 j = 0; j < s->nlate; j++) if (s->late[j].cls == cls && (s->late[j].base != base || !(s->late[j].off >= off + size || s->late[j].off + s->late[j].size <= off))) { ir_late(false); break; }
+    for (u32 j = 0; j < s->nlate; j++) if (s->late[j].cls == cls && (s->late[j].base != base ? !(cls <= C_TAG && ir_apart(base, off, s->late[j].base, s->late[j].off)) : !(s->late[j].off >= off + size || s->late[j].off + s->late[j].size <= off))) { ir_late(false); break; }
     for (int j = 0; j < s->nm; j++) { // part of it is not there yet, or it may be the same counter
         Fact *f = s->m + j;
-        if (f->dirty && (f->base == base ? f->off < off + size && off < f->off + f->size : cls == C_RC && f->cls == C_RC && !ir_own(base) && !ir_own(f->base))) ir_put(f);
+        if (f->dirty && (f->base == base ? f->off < off + size && off < f->off + f->size : cls == C_RC && f->cls == C_RC && !ir_own(base) && !ir_own(f->base) && !ir_apart(base, off, f->base, f->off))) ir_put(f);
     }
     int root = N(ir_root(base)).op; // only C writes the tables of the machine
     if (!ir_own(base) && (root == IR_R || (root == IR_VM && cls != C_KNOWN && cls < C_FIELD))) { ir_fail("a register chosen while running"); return ir_num(0); }
-    int v = ir_node(IR_OUT, real, (int)g.spot->id, n, (i64)size, size == 4 && real ? 64 : size * 8, cls);
+    int v = ir_node(IR_OUT, real, (int)g.spot->id, n, cls == C_ARRV ? (i64)base << 32 | size : size, size == 4 && real ? 64 : size * 8, cls);
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
         Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
@@ -1068,7 +1089,7 @@ static void ir_way(u32 side, u32 bi) { // to another block of the same operation
         for (; t->i[n].op == I_PHI; n++) for (u32 q = 0; q < t->i[n].n; q += 2) if ((u32)t->i[n].a[q + 1].k == g.spot->b->text) known += ir_isk(ir_arg_of(a, t->i[n].a + q));
         if (n && known == n) {
             At p = *a;
-            if (p.path[p.np - 1]++ > 64) {
+            if ((p.path[p.np - 1] += 2) > 130) {
                 if ((g.again = ir_guessing)) memset(ir_seen(a->w->fn, a->w->fn->code + a->ins)->way, 0, sizeof(((Ways *)0)->way)); // who knows how long it is: then the region ends here
                 ir_fail("a long loop in an operation");
                 return;
@@ -1082,6 +1103,40 @@ static void ir_way(u32 side, u32 bi) { // to another block of the same operation
     }
     ir_send(side, a, bi);
 }
+static bool ir_inner(const At *a) { // is it in a loop that has no others inside? Only there a copy of the rest of the turn is worth its code
+    for (; a; a = a->w->call) {
+        const Loop *in = NULL, *end = a->w->fn->loops + a->w->fn->nloops;
+        for (const Loop *x = a->w->fn->loops; x < end; x++) if (!x->once && a->ins >= x->start && a->ins <= x->end && (!in || x->end - x->start < in->end - in->start)) in = x;
+        for (const Loop *x = a->w->fn->loops; in && x < end; x++) if (!x->once && x != in && x->start >= in->start && x->end <= in->end) return false;
+        if (in) return true;
+    }
+    return false;
+}
+static bool ir_spared(At *a) { // can this instruction do without calling C, knowing what is known here?
+    const Ways *w = ir_seen(a->w->fn, a->w->fn->code + a->ins);
+    bool met[128] = {true};
+    for (bool more = true; more; ) {
+        more = false;
+        for (u32 b = 0; b < a->code->nb; b++) if (met[b]) {
+            const Block *x = a->code->b + b;
+            const Inst *l = x->i + x->n - 1;
+            bool calls = false;
+            for (u32 j = 0; j < x->n; j++) calls |= x->i[j].op == I_CALL && strcmp(x->i[j].fn, "ph_free");
+            if (calls) continue;
+            const Spot *s = ir_spot(a, b);
+            if (s->live && !s->todo) { // it has been here: these are its ways
+                for (int j = 0; j < 2; j++) if (s->out[j].on) { if (s->out[j].to->at != a) return true; if (!met[s->out[j].to->bi]) more = met[s->out[j].to->bi] = true; }
+                continue;
+            }
+            if (l->op != I_BR && l->op != I_JMP) return true;
+            for (int j = 0; j < (l->op == I_BR ? 2 : 1); j++) {
+                u32 to = (u32)l->a[l->op == I_BR ? 1 + j : 0].k, k = (u32)l->mark + (u32)j;
+                if (!met[to] && (l->op == I_JMP || w->way[k / 64] >> k % 64 & 1)) more = met[to] = true;
+            }
+        }
+    }
+    return false;
+}
 static void ir_call(const Inst *i, const int *x, u32 n) {
     State *s = &g.now;
     bool c = !strcmp(i->fn, "ph_jump"), frees = !strcmp(i->fn, "ph_free"), named = !strcmp(i->fn, "ph_named"), mild = frees || named;
@@ -1094,6 +1149,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     int out = i->out >= 0 ? ir_node(IR_OUT, false, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
     ir_eff((Eff){.op = E_CALL, .out = out, .in = i, .args = memcpy(ir_room(i->n * sizeof(int)), x, i->n * sizeof(int))});
     s->spent = true;
+    if (!mild && !c && !s->cold) s->cold = ir_inner(g.at) && ir_spared(g.at);
     for (int j = 0; j < s->nm; j++) {
         Fact *f = s->m + j;
         bool keep = c ? f->cls != C_ELEM && f->cls != C_STR : mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
@@ -1286,13 +1342,13 @@ enum { INTS = 9, REGS = 17, PLACES = REGS + SLOTS, AFAR = 60000, NEVER = 65535 }
 typedef struct { int v; u16 next; bool cold; } Use; // cold: only if it leaves here
 typedef struct { u8 op, size; bool want, dead; int def, a, b, off; u16 next; u8 nu; Use *u; At *at; const Inst *in; int *args; } Mop;
 typedef struct { int at[PLACES]; } Places;
-typedef struct Blk { Spot *in, *out; Mop *op; u32 n, cap, depth, index; u64 *avail; u16 *next, most[2]; int label; Places *st; } Blk;
+typedef struct Blk { Spot *in, *out; Mop *op; u32 n, cap, depth, index; u64 *avail; u16 *next, most[2]; int label; bool cold, done; Places *st; } Blk; // cold: see State
 typedef struct { int label, fix, reg, by; i64 k; Places st; At *at; Edge *e; } Cold; // code out of the way: something has to be put right before leaving, or before going on
 typedef struct { u32 id; i64 k; int next, away; const char *fn; } Out;
 typedef struct { Loop *l; Version *v; Fn *f; Ins *pc; int off; u32 count; bool first; } Exit; // first: in the turn before the loop
 static struct {
     Version *v;
-    Blk **b; u32 nb, words; u64 *avail; int nv;
+    Blk **b; u32 nb, from, words; u64 *avail; int nv;
     Use use[300]; u32 nu;
     Places s; u16 *dist; int pin[32]; u32 npin; bool cold;
     Out *o; u32 no, co; int *label; u32 nl, cl; Cold *c; u32 nc, cc;
@@ -1419,7 +1475,8 @@ static bool ir_lives(Blk *b, bool end) { // going back: when each value is neede
         u32 dist = b->n + (t->depth < b->depth ? 1000 * (b->depth - t->depth) : 0);
         u16 own[e->to->nphi + 1]; // what the meeting defines comes from here under another name
         for (u32 i = 0; i < e->to->nphi; i++) { u16 *x = t->next + N(e->to->phi[i].node).id; own[i] = *x; *x = NEVER; }
-        for (int v = 1; v <= m.nv; v++) if (t->next[v] != NEVER) { u32 w = t->next[v] + dist; if (w > AFAR) w = AFAR; if (d[v] > w) d[v] = (u16)w; }
+        const u16 *next = t->next, more = (u16)(dist < AFAR ? dist : AFAR), most = AFAR - more;
+        for (int v = 1; v <= m.nv; v++) { u16 x = next[v], w = x > most ? AFAR : (u16)(x + more); w = x == NEVER ? NEVER : w; d[v] = d[v] < w ? d[v] : w; } // no branches: many at a time
         for (u32 i = 0; i < e->to->nphi; i++) t->next[N(e->to->phi[i].node).id] = own[i];
         for (u32 i = 0; i < e->to->nphi; i++) if (own[i] != NEVER) WAITS(ir_phi_arg(e, e->to->phi + i), b->n + own[i])
         for (u32 i = 0; i < e->st->nm; i++) if (ir_owed(e, i)) { WAITS(ir_part(e->st->m[i].val, e->st->m[i].size), b->n) WAITS(e->st->m[i].base, b->n) }
@@ -1447,9 +1504,8 @@ static bool ir_lives(Blk *b, bool end) { // going back: when each value is neede
         for (u32 u = 0; u < o->nu; u++) WAITS(o->u[u].v, o->u[u].cold ? i + 300 : i)
         for (int q = 0; q < 2; q++) if (end && live[q] > b->most[q]) b->most[q] = (u16)live[q];
     }
-    bool more = false;
-    for (int v = 1; v <= m.nv && !more; v++) more = (d[v] == NEVER) != (b->next[v] == NEVER) || d[v] < b->next[v];
-    if (more) for (int v = 1; v <= m.nv; v++) if (d[v] < b->next[v]) b->next[v] = d[v];
+    u16 *next = b->next, more = 0;
+    for (int v = 1; v <= m.nv; v++) { u16 x = next[v], y = d[v]; more |= y < x; next[v] = y < x ? y : x; }
     return more;
 }
 
@@ -1461,11 +1517,12 @@ static bool ir_blocks(Version *v) { // what is computed and where
         Spot *s = g.s[i], *p;
         if (!s->live) continue;
         p = s->nin == 1 && !s->nphi ? s->in[0]->from : NULL;
+        for (u32 j = 0; p && j < s->in[0]->st->nm; j++) if (ir_owed(s->in[0], j)) p = NULL; // something is written on the way: it had more than one while this was being found out
         if (p && p->blk && p->blk->out == p && !(p->out[0].to && p->out[1].to)) { s->blk = p->blk; p->blk->out = s; continue; }
         u32 depth = 0;
         for (u32 j = 1; j + 2 < s->at->np; j += 2) depth += s->at->path[j] == 2;
         s->blk = ir_room(sizeof(Blk));
-        *s->blk = (Blk){.in = s, .out = s, .depth = depth, .index = m.nb};
+        *s->blk = (Blk){.in = s, .out = s, .depth = depth, .index = m.nb, .cold = s->at->path[s->at->np - 1] & 1};
         m.b[m.nb++] = s->blk;
     }
     m.words = (u32)g.nn / 64 + 40; // the few nodes made from here on
@@ -1794,7 +1851,7 @@ static bool ir_moves(const Edge *e) { // is there anything to do on this way?
     }
     return false;
 }
-static void ir_cross(Edge *e, const Blk *after) { // the code of a way, then the block it leads to unless it is the one after
+static void ir_cross(Edge *e) { // the code of a way, then the block it leads to
     Blk *t = e->to->blk;
     m.cold = true;
     memcpy(m.dist, t->next, (size_t)(m.nv + 1) * 2);
@@ -1803,7 +1860,7 @@ static void ir_cross(Edge *e, const Blk *after) { // the code of a way, then the
     for (u32 i = 0; i < e->st->nm; i++) if (ir_owed(e, i)) { const Fact *f = e->st->m + i; ir_write_back(f->base, f->off, f->size, ir_part(f->val, f->size)); }
     m.cold = false;
     ir_shuffle(t->st, e);
-    if (t != after) ir_out(U_JMP, 0, 0, 0)->next = t->label;
+    ir_out(U_JMP, 0, 0, 0)->next = t->label; // none if it comes right after
 }
 static Out *ir_check(const Mop *o, int *fix, int *reg, int *by, i64 *k) { // the test itself: goes on if it is true. next and away are for who asks
     m.pin[m.npin++] = o->op == M_TAG ? o->b : o->a;
@@ -1832,12 +1889,16 @@ static Out *ir_check(const Mop *o, int *fix, int *reg, int *by, i64 *k) { // the
     m.npin = 0;
     return t;
 }
+static Blk *ir_then(void) { // the block to write now: in order, the cold ones after all the others
+    while (m.from < m.nb && m.b[m.from]->done) m.from++;
+    for (int cold = 0; cold < 2; cold++) for (u32 i = m.from; i < m.nb; i++) if (m.b[i]->st && !m.b[i]->done && m.b[i]->cold == cold) return m.b[i];
+    return NULL;
+}
 static void ir_emit(Blk *b) {
-    if (!b->st) { ir_fail("nobody comes here"); return; }
+    b->done = true;
     m.s = *b->st;
     memcpy(m.dist, b->next, (size_t)(m.nv + 1) * 2);
     ir_here(b->label);
-    Blk *after = b->index + 1 < m.nb ? m.b[b->index + 1] : NULL;
     for (u32 i = 0; i < b->n && g.ok; i++) {
         Mop *o = b->op + i;
         if (o->dead) continue;
@@ -1900,11 +1961,11 @@ static void ir_emit(Blk *b) {
             ir_arrive(e); ir_arrive(e + 1);
             if (!g.ok) return;
             bool move[2] = {ir_moves(e), ir_moves(e + 1)};
-            int in = e[0].to->blk == after ? 0 : 1; // the one that follows without a jump
+            int in = e[0].to->blk == ir_then() ? 0 : 1; // the one that follows without a jump
             if (move[!in] && e[!in].to->blk->index <= b->index) in = !in;
             int dist = !move[!in] ? e[!in].to->blk->label : ir_wait((Cold){.e = e + !in, .fix = -1});
             if (want == (in == 0)) m.o[at].away = dist; else m.o[at].next = dist;
-            ir_cross(e + in, after);
+            ir_cross(e + in);
             return;
         }
         for (u32 u = 0; u < o->nu; u++) m.dist[N(o->u[u].v).id] = o->u[u].next;
@@ -1913,7 +1974,7 @@ static void ir_emit(Blk *b) {
     Edge *e = b->out->out + !b->out->out[0].to;
     if (!e->to || !g.ok) return;
     ir_arrive(e);
-    if (g.ok) ir_cross(e, after);
+    if (g.ok) ir_cross(e);
 }
 #ifdef PH_IRDEBUG
 static void ir_show_code(u8 **at, const u8 *how) {
@@ -2048,7 +2109,7 @@ static Op ir_code_of(Version *v) {
     for (bool more = true; more; ) { more = false; for (u32 i = m.nb; i--; ) more |= ir_lives(m.b[i], false); }
     for (u32 i = m.nb; i--; ) ir_lives(m.b[i], true);
     m.b[0]->st = ir_room(sizeof(Places));
-    for (u32 i = 0; i < m.nb && g.ok; i++) ir_emit(m.b[i]);
+    for (Blk *b; g.ok && (b = ir_then()); ) ir_emit(b);
     for (u32 i = 0; i < m.nc && g.ok; i++) {
         Cold c = m.c[i];
         m.s = c.st; m.npin = 0;
@@ -2057,7 +2118,7 @@ static Op ir_code_of(Version *v) {
             if (c.by >= 0) ir_out(c.k ? U_ADD : U_SUB, c.reg, c.by, 0); else ir_out(U_ADDK, c.reg, 0, -c.k);
             m.s.at[c.reg] = c.fix;
         }
-        if (c.at) ir_exit(c.at); else ir_cross(c.e, NULL);
+        if (c.at) ir_exit(c.at); else ir_cross(c.e);
     }
     Op made = g.ok ? ir_install() : NULL;
     return made;
