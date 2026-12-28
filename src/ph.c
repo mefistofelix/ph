@@ -3977,15 +3977,14 @@ static bool uses(Ins *in, u32 key) { // may the instruction read or write this r
     default: return (a && !jumps(op)) || b || c;
     }
 }
-static void loop_lasts(Lc *c) { // code goes forward, but for loops: what one of them mentions is needed up to its end
-    c->last = room(c, c->nregs * sizeof *c->last);
+static void loop_lasts(Lc *c) { // code goes forward, but for loops: what one of them mentions is needed up to its end, if it is there when it begins
     for (u32 key = 0; key < c->nregs; key++) {
         int *last = c->last + key;
         *last = -1;
         for (u32 i = 0; i < c->n; i++) if (uses(c->code + i, key)) *last = (int)i;
         for (int i = 0; i < (int)c->n; i++) {
             int to = i + (int16_t)c->code[i].a;
-            if (jumps(c->code[i].op) && to <= i && *last >= to && *last < i) *last = i, i = -1;
+            if (jumps(c->code[i].op) && to <= i && *last >= to && *last < i && c->st[(u32)to * c->nregs + key] != S_DEAD) *last = i, i = -1;
         }
     }
 }
@@ -4230,7 +4229,7 @@ static bool loop_merge(Lc *c, u32 to, const u8 *s) { // true: something changed
     u8 *d = c->st + to * c->nregs;
     bool changed = false;
     for (u32 i = 0; i < c->nregs; i++) {
-        bool dead = c->last && c->last[i] < (int)to; // nobody will look
+        bool dead = c->last[i] < (int)to; // nobody will look
         u8 now = dead ? S_DEAD : d[i] == S_NONE ? s[i] : d[i] == S_DEAD || s[i] == S_DEAD ? S_DEAD : S_MIXED;
         if ((d[i] == s[i] && !dead) || d[i] == now) continue;
         if (d[i] != S_NONE && loop_local(c, to, i) && !dead) {
@@ -4287,7 +4286,7 @@ static int loop_slot(Lc *c, u32 key, u32 t, bool add) { // the machine register 
     u32 used = 0, at = c->nheld[f];
     for (u32 i = 0; i < c->nheld[f]; i++) {
         if (c->held[f][i].key == key) {
-            if (key < K_CONST || !c->whole || c->held[f][i].last == (int)c->at_ins) return (int)c->held[f][i].reg;
+            if (key < K_CONST || c->held[f][i].last == (int)c->at_ins) return (int)c->held[f][i].reg;
             at = i;
         } else if (c->held[f][i].last >= now) used |= 1u << c->held[f][i].reg;
     }
@@ -4296,8 +4295,8 @@ static int loop_slot(Lc *c, u32 key, u32 t, bool add) { // the machine register 
     if (at == VARS || reg >= (f ? LF : LI)) { c->ok = false; return 0; }
     c->nheld[f] += at == c->nheld[f];
     c->held[f][at].key = key; c->held[f][at].reg = reg;
-    c->held[f][at].last = !c->whole ? INT32_MAX : key < K_CONST ? c->last[key] : (int)c->at_ins; // a function loads its constants each time
-    if (c->whole && key >> 16 == 1) piece(c, (f ? P_KF : P_KI) + reg, (key & 0xFFFF) * 16, 0, 0);
+    c->held[f][at].last = key < K_CONST ? c->last[key] : (int)c->at_ins; // constants are loaded each time
+    if (key >> 16 == 1) piece(c, (f ? P_KF : P_KI) + reg, (key & 0xFFFF) * 16, 0, 0);
     return (int)reg;
 }
 static Rec *piece(Lc *c, u32 id, i64 a, i64 k, i64 j) {
@@ -4328,7 +4327,7 @@ static void loop_enter(Lc *c, u32 w) { // the frames up to window w, as the call
     loop_enter(c, in->parent);
     piece(c, P_ENTER, in->at * 16, (in->k - 1) * 16, ((i64)in->call - (in->parent ? 0 : c->start)) * 16);
 }
-static void loop_store(Lc *c, const u8 *s, u32 w) { // writes the registers back to the frame
+static void loop_store(Lc *c, u32 at, const u8 *s, u32 w) { // writes the registers back to the frame, before instruction at
     for (int store = 0; store < 2; store++) for (u32 i = 0; i < c->nregs; i++) {
         if ((w || c->whole) && s[i] == S_MIXED) c->ok = false; // someone may still read it, but what is it?
         if (c->whole && s[i] == T_NULL) { if (store && (c->wr[i] || i < c->f->nlocals)) piece(c, P_RSTI, i * 16, 0, T_NULL); continue; }
@@ -4337,7 +4336,7 @@ static void loop_store(Lc *c, const u8 *s, u32 w) { // writes the registers back
         if (s[i] >= S_COPY && s[i] < S_DEAD && (s[i] >= S_MOVE || c->var[s[i] - S_COPY].view) == store)
             piece(c, s[i] >= S_MOVE ? P_MOVE : P_COPY, i * 16, (s[i] - (s[i] >= S_MOVE ? S_MOVE : S_COPY)) * 16, 0);
         if (store && s[i] == T_NULL && c->wr[i] && i >= c->f->nlocals) piece(c, P_STI, i * 16, 0, T_NULL); // whatever the register holds
-        int m = c->wr[i] && held(s[i]) ? loop_slot(c, i, s[i], false) : -1;
+        int m = c->wr[i] && held(s[i]) && c->last[i] >= (int)at ? loop_slot(c, i, s[i], false) : -1; // otherwise it may hold something else
         if (m >= 0 && (store || s[i] == T_STR)) piece(c, (!store ? P_KEEP : c->whole ? BY(s[i], P_RST) : s[i] == T_FLT ? P_STF : P_STI) + m, i * 16, 0, s[i]);
     }
 }
@@ -4347,7 +4346,7 @@ static void loop_exit(Lc *c, u32 at, u32 id, u32 to) { // from instruction at: w
     if (id == P_OUT) loop_spent(c, c->code + at, s); // otherwise the instruction will be repeated
     piece(c, P_PC, 0, 0, 0);
     loop_enter(c, w);
-    loop_store(c, s, w);
+    loop_store(c, at, s, w);
     Rec *q = piece(c, c->whole ? P_QUIT : id, 0, id == P_LEFT && op != L_SELF && op != L_AGAIN ? 2 : 1, ((i64)to - (w ? 0 : c->start)) * 16);
     q->a = c->win[w].fn->id; q->b = to; // no holes: where the native executable must have an entry
 }
@@ -4445,7 +4444,7 @@ static void loop_number(Lc *c, Access *a, u32 reg, u32 t, bool put) { // reads o
 static void loop_self(Lc *c, u32 i, u32 t) { // the function calls itself: what is needed later goes to the frame and back
     Ins *in = c->code + i;
     u8 *s = c->st + (i + 1) * c->nregs;
-    loop_store(c, c->st + i * c->nregs, 0);
+    loop_store(c, i, c->st + i * c->nregs, 0);
     int to = loop_slot(c, c->home[i] ? K_TEMP + 2 : in->a, t, true);
     check(c, BY(t, P_CALL) + (u32)to, (in->a + 2) * 16, in->c * 16, c->from[i].src * 16)->to = 3 * c->n + 1;
     if (c->home[i]) piece(c, BY(t, P_RST) + (u32)to, in->a * 16, 0, t);
@@ -4691,6 +4690,7 @@ static Op loop_place(const Rec *rec, u32 n, u32 first, Op before) { // in memory
 static Op loop_late(Loop *l) { l->tries--; l->late += l->late < 6; return l->list[l->nlist - 1].made; } // the list was there: wait longer next time
 static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now in r, or those they become; NULL: not possible
     Lc c = {.vm = vm, .f = f, .start = l->start, .nregs = f->nregs, .room = l->end - l->start + 1 + MORE, .r = r, .nwin = 1, .win = {{.fn = f}}, .whole = l->whole};
+    c.plain = l->plain;
     c.code = room(&c, c.room * sizeof(Ins)); c.from = room(&c, c.room * sizeof(Origin));
     u32 root[1024], body, n, nregs;
     Op made = NULL;
@@ -4704,23 +4704,22 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
     n = c.n; nregs = c.nregs; c.leave = n;
     c.st = c.now = room(&c, (size_t)n * nregs); c.wr = room(&c, nregs); c.land = room(&c, n);
     c.lab = room(&c, (5 * n + 2) * sizeof(u32)); // from 3 * n: could not get in; where a function begins; calls to C; what follows them
-    c.acc = room(&c, n * sizeof *c.acc); c.of = room(&c, n * sizeof *c.of); c.same = room(&c, nregs * sizeof *c.same); c.var = room(&c, nregs * sizeof *c.var);
+    c.acc = room(&c, n * sizeof *c.acc); c.of = room(&c, n * sizeof *c.of); c.same = room(&c, nregs * sizeof *c.same); c.var = room(&c, nregs * sizeof *c.var); c.last = room(&c, nregs * sizeof *c.last);
     for (u32 i = 0; i < nregs; i++) c.st[i] = i < f->nlocals ? (u8)r[i].t : S_DEAD; // here temporaries are dead
     u8 *head = c.st;
-    if (l->whole) loop_lasts(&c);
-    for (u32 i = 0; l->whole && i < f->nlocals; i++) { // only numbers for now
-        if (i < f->nparams ? !num(head[i]) && head[i] != T_BOOL : head[i] != T_NULL) c.whole = false;
-        if (c.last[i] < 0) head[i] = S_DEAD;
-    }
-    bool blocked = false; // the types are right and yet it could not get in
-    for (u32 i = 0; i < l->nlist; i++) blocked |= !memcmp(l->list[i].types, head, f->nlocals);
-    c.plain = l->plain;
     Ins *in = f->code + l->start;
     if (in->op == O_FE && !c.plain && r[in->b].t == T_ARR && !r[in->b].a->h) {
         c.each = c.wr[in->b + 1] = true;
         c.st[in->b + 1] = T_INT;
         c.view[c.nview++] = (Seen){.kind = V_PACKED, .root = in->b, .from = VIEWS};
     }
+    loop_lasts(&c);
+    for (u32 i = 0; i < f->nlocals; i++) { // a function: only numbers for now
+        if (l->whole && (i < f->nparams ? !num(head[i]) && head[i] != T_BOOL : head[i] != T_NULL)) c.whole = false;
+        if (c.last[i] < 0) head[i] = S_DEAD;
+    }
+    bool blocked = false; // the types are right and yet it could not get in
+    for (u32 i = 0; i < l->nlist; i++) blocked |= !memcmp(l->list[i].types, head, f->nlocals);
     if (l->whole && !c.whole) goto end;
     for (u32 i = 0; i < f->nlocals; i++) c.var[i].like = r + i;
     loop_accesses(&c);
@@ -4738,7 +4737,12 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
     }
     for (u32 i = 0; i < f->nlocals; i++) if (c.wr[i] && head[i] > T_STR && !c.var[i].view) c.ok = false;
     if (l->whole && !c.ret) c.ok = false;
-    for (u32 i = 0; l->whole && i < f->nparams; i++) if (held(head[i])) piece(&c, BY(head[i], P_RAW) + loop_slot(&c, i, head[i], true), i * 16, 0, 0);
+    if (!c.ok) goto end;
+    loop_lasts(&c);
+    for (u32 i = 0; i < nregs; i++) if (held(head[i]) && c.last[i] >= 0 && (head[i] != T_STR || c.wr[i])) { // a string that does not change stays in the frame
+        u32 m = (u32)loop_slot(&c, i, head[i], true);
+        if (l->whole) piece(&c, BY(head[i], P_RAW) + m, i * 16, 0, 0);
+    }
     for (u32 i = 0; i < n && c.ok; i++) {
         u32 op = base_op[c.code[i].op], reg = op == O_FE ? c.code[i].c : c.code[i].a;
         c.lab[i] = c.nrec;
@@ -4759,7 +4763,6 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         Ins *in = c.win[c.from[from].win].fn->code + c.from[from].src;
         loop_exit(&c, from, at < 2 * n ? P_LEFT : P_OUT, c.from[from].src + (at >= 2 * n && jumps(in->op) ? (int16_t)in->a : 0));
     }
-    for (u32 i = 0; i < c.nview; i++) for (u32 j = 0; c.view[i].kind && j < c.view[i].n && c.view[i].from == VIEWS; j++) { i64 imm; loop_key(&c, c.view[i].key[j], &imm); }
     if (!c.ok) goto end;
     for (u32 i = 0; i < body && c.calls; i++) {
         u32 at = c.rec[i].to, kind = (u32)c.rec[i].c;
@@ -4793,8 +4796,7 @@ static Op loop_compile(Vm *vm, Fn *f, Loop *l, Value *r) { // for the types now 
         int m = held(head[i]) ? loop_slot(&c, i, head[i], false) : -1;
         if (m >= 0) piece(&c, BY(head[i], P_LD) + m, i * 16, 0, head[i]);
     }
-    for (u32 q = 0; !l->whole && q < 2; q++) for (u32 i = 0; i < c.nheld[q]; i++)
-        if (c.held[q][i].key >> 16 == 1) piece(&c, (q ? P_KF : P_KI) + c.held[q][i].reg, (c.held[q][i].key & 0xFFFF) * 16, 0, 0);
+
     if (l->whole) {
         piece(&c, P_RUN, 0, nregs * 16, c.ret)->to = 3 * n + 1;
         c.lab[3 * n] = c.nrec;
