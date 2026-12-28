@@ -333,7 +333,7 @@ wants all its calls from the same thread gets one for itself.
 
 **It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `blocking`.
 
-### Rules, each one found by a test that failed
+### Rules
 
 1. What a loop calls never runs ph code: it only says `ph_done`. `uv_run` cannot be inside itself, while a coroutine may open a dialog, that has a loop inside.
 2. The next deadline is set, and Apple is asked again, before running coroutines: that dialog may last for long, and the others must go on.
