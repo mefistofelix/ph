@@ -63,7 +63,7 @@ static void *keep(Vm *vm, size_t size) { // zeroed, lives as long as the VM
 #if __has_feature(address_sanitizer)
 enum { SMALL = 0 }; // leave every block to the sanitizer
 #else
-enum { SMALL = 160 }; // up to a record of 4 fields
+enum { SMALL = 320 }; // up to a list of 16 elements
 #endif
 static void *take(Vm *vm, size_t size) { // size is a multiple of 16
     void **p = size <= SMALL ? vm->spare[size / 16] : NULL;
@@ -86,10 +86,16 @@ INL void put(char *d, const char *s, size_t n) { // memcpy without the call for 
 }
 
 #define STR_SIZE(cap) (offsetof(Str, s) + (cap) + 1) // cap is chosen so that this is a multiple of 16
-#define ARR_SIZE ((sizeof(Arr) + 15) & ~(size_t)15)
+#define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))
+#define FIRST(a) ((Value *)((u8 *)(a) + offsetof(Arr, in))) // not a->in: the compiler would believe there is only one
 #define ARR_UNIT(a) ((a)->h ? sizeof(Entry) + 2 * sizeof(u32) : sizeof(Value)) // one block: the elements, then the index
 
 static void mem_free(Vm *vm, Mem *m);
+static void unname(Vm *vm, Names *k) {
+    if (--k->rc) return;
+    for (u32 i = 0; i < k->n; i++) drop(vm, STR(k->k[i]));
+    give(vm, k, sizeof *k);
+}
 API void ph_free(Vm *vm, Value v) {
     if (v.t == T_STR) { give(vm, v.s, STR_SIZE(v.s->cap)); return; }
     if (v.t == T_MEM) { mem_free(vm, v.m); return; }
@@ -99,8 +105,9 @@ API void ph_free(Vm *vm, Value v) {
             drop(vm, a->h ? ENTRY(a)[i].v : a->v[i]);
             if (a->h && ENTRY(a)[i].k) drop(vm, STR(ENTRY(a)[i].k));
         }
-        if (a->cap) give(vm, a->v, a->cap * ARR_UNIT(a));
-        give(vm, a, ARR_SIZE);
+        if (a->v != FIRST(a)) give(vm, a->v, a->cap * ARR_UNIT(a));
+        if (a->names) unname(vm, a->names);
+        give(vm, a, ARR_SIZE(a->room));
         return;
     }
     for (u32 i = 0; i < v.f->n; i++) drop(vm, v.f->cap[i]);
@@ -221,7 +228,37 @@ static Str *to_str(Vm *vm, Value *v) { // new reference
 
 // --------------------------------------------------------------------------------------- arrays
 
-static Arr *arr_new(Vm *vm) { Arr *a = take(vm, ARR_SIZE); *a = (Arr){.rc = 1}; return a; }
+static Arr *arr_make(Vm *vm, u32 cap) { // with room for so many
+    u32 room = cap <= 16 ? cap : 0;
+    Arr *a = take(vm, ARR_SIZE(room));
+    memset(a, 0, offsetof(Arr, in));
+    a->rc = 1; a->cap = cap; a->room = room;
+    a->v = room == cap ? FIRST(a) : take(vm, cap * sizeof(Value));
+    return a;
+}
+static Arr *arr_new(Vm *vm) { return arr_make(vm, 4); }
+// The names of a are its first n, and s comes after them. If others have already gone on in the same way it is there; if they went on
+// differently, or nobody began, a does as the last one who had these names and added s. So those made alike end up with the same names.
+static void arr_name(Vm *vm, Arr *a, Str *s) {
+    Names *k = a->names;
+    u32 n = a->n;
+    if (!k || (n < k->n && !str_eq(k->k[n], s))) {
+        Names **last = vm->names + (str_hash(s) + (n ? str_hash(k->k[n - 1]) * 31 : 0)) % 64, *o = *last;
+        bool same = o && o->n > n && str_eq(o->k[n], s);
+        for (u32 i = 0; i < n && same; i++) same = o->k[i] == k->k[i];
+        if (!same) {
+            if (o) unname(vm, o);
+            o = *last = take(vm, sizeof *o);
+            o->rc = 1; o->n = n;
+            for (u32 i = 0; i < n; i++) o->k[i] = copy(STR(k->k[i])).s;
+        }
+        o->rc++;
+        if (k) unname(vm, k);
+        a->names = k = o;
+    }
+    if (n == k->n) k->k[k->n++] = s->rc == 1u << 30 ? str_new(vm, "", 0) : copy(STR(s)).s; // the key of null
+    a->keyed = true;
+}
 
 static void arr_link(Arr *a) { // rebuilds the index
     memset(a->h, 0xFF, a->cap * 2 * sizeof(u32));
@@ -241,32 +278,35 @@ static void arr_room(Vm *vm, Arr *a) { // room for one more entry
         arr_link(a);
         return;
     }
-    size_t old = a->cap * ARR_UNIT(a), size = old ? old * 2 : 4 * sizeof(Value);
-    if (old > SMALL) a->v = mem(vm, a->v, size);
+    size_t old = a->cap * ARR_UNIT(a);
+    if (old > SMALL && a->v != FIRST(a)) a->v = mem(vm, a->v, old * 2);
     else {
         Value *v = a->v;
-        a->v = take(vm, size);
-        if (old) memcpy(a->v, v, old), give(vm, v, old);
+        a->v = take(vm, old * 2);
+        memcpy(a->v, v, old);
+        if (v != FIRST(a)) give(vm, v, old);
     }
-    a->cap = a->cap ? a->cap * 2 : 4;
+    a->cap *= 2;
     if (a->h) { a->h = (u32 *)(ENTRY(a) + a->cap); arr_link(a); }
 }
 static void arr_tohash(Vm *vm, Arr *a) {
     Value *v = a->v;
+    Names *k = a->names;
     u32 cap = a->cap;
-    if (!cap) a->cap = 4;
+    for (a->cap = 4; a->cap <= a->n; a->cap *= 2) {}
     a->v = take(vm, a->cap * (sizeof(Entry) + 2 * sizeof(u32)));
-    a->h = (u32 *)(ENTRY(a) + a->cap);
-    for (u32 i = 0; i < a->n; i++) ENTRY(a)[i] = (Entry){v[i], i, NULL};
-    if (cap) give(vm, v, cap * sizeof(Value));
+    a->h = (u32 *)(ENTRY(a) + a->cap); a->keyed = true; a->names = NULL;
+    for (u32 i = 0; i < a->n; i++) ENTRY(a)[i] = (Entry){v[i], k ? str_hash(k->k[i]) : i, k ? copy(STR(k->k[i])).s : NULL};
+    if (v != FIRST(a)) give(vm, v, cap * sizeof(Value));
+    if (k) unname(vm, k);
     arr_link(a);
 }
 static Arr *arr_dup(Vm *vm, Arr *a) {
-    Arr *b = arr_new(vm);
-    *b = *a;
-    b->rc = 1;
-    size_t size = a->h ? sizeof(Entry) : sizeof(Value);
-    if (a->cap) { b->v = take(vm, a->cap * ARR_UNIT(a)); memcpy(b->v, a->v, a->n * size); }
+    Arr *b = arr_make(vm, a->h ? 0 : a->cap);
+    b->n = a->n; b->count = a->count; b->cap = a->cap; b->next = a->next; b->type = a->type; b->names = a->names; b->keyed = a->keyed;
+    if (a->names) a->names->rc++;
+    if (a->h) b->v = take(vm, a->cap * ARR_UNIT(a));
+    memcpy(b->v, a->v, a->n * (a->h ? sizeof(Entry) : sizeof(Value)));
     if (a->h) { b->h = (u32 *)(ENTRY(b) + a->cap); memcpy(b->h, a->h, a->cap * 2 * sizeof(u32)); }
     for (u32 i = 0; i < a->n; i++) {
         copy(a->h ? ENTRY(a)[i].v : a->v[i]);
@@ -307,15 +347,21 @@ static Entry *hash_at(Arr *a, i64 i, Str *s) {
 }
 static Value *arr_at(Arr *a, i64 i, Str *s) {
     if (a->h) { Entry *e = hash_at(a, i, s); return e ? &e->v : NULL; }
+    if (a->names) {
+        for (u32 j = 0; s && j < a->n; j++) if (a->names->k[j] == s || (str_hash(a->names->k[j]) == (u32)i && str_eq(a->names->k[j], s))) return a->v + j;
+        return NULL;
+    }
     return !s && (u64)i < a->n && a->v[i].t != T_UNDEF ? a->v + i : NULL;
 }
 static Value *arr_slot(Vm *vm, Arr *a, i64 i, Str *s) { // finds or creates
     Value *v = arr_at(a, i, s);
     if (v) return v;
-    if (!a->h && (s || i != a->n || a->next != i)) arr_tohash(vm, a);
+    bool names = s && !a->h && a->n < FIELDS && !a->keyed == !a->n;
+    if (!a->h && !names && (s || a->keyed || i != a->n || a->next != i)) arr_tohash(vm, a);
     arr_room(vm, a);
     if (!s && i >= a->next) a->next = i == INT64_MAX ? i : i + 1;
     a->count++;
+    if (names) arr_name(vm, a, s);
     if (!a->h) { v = a->v + a->n++; v->t = T_NULL; return v; }
     if (s && s->rc == 1u << 30) s = str_new(vm, "", 0); // the key of null
     else if (s) s->rc++;
@@ -327,6 +373,7 @@ static Value *arr_slot(Vm *vm, Arr *a, i64 i, Str *s) { // finds or creates
 static Value *arr_get(Arr *a, const char *key) { // a can be null
     if (!a) return NULL;
     u32 len = (u32)strlen(key), hash = hash_bytes(key, len, false);
+    for (u32 j = 0; a->names && j < a->n; j++) if (a->names->k[j]->len == len && !memcmp(a->names->k[j]->s, key, len)) return a->v + j;
     for (u32 at = a->h ? *chain_of(a, hash) : UINT32_MAX; at != UINT32_MAX; at = ENTRY(a)[at].v.x) {
         Entry *e = ENTRY(a) + at;
         if (e->k && e->i == hash && e->k->len == len && !memcmp(e->k->s, key, len)) return &e->v;
@@ -342,6 +389,7 @@ static void arr_put(Vm *vm, Arr *a, const char *key, Value v) {
 static void arr_del(Vm *vm, Arr *a, i64 i, Str *s) {
     Value *v = arr_at(a, i, s);
     if (!v) return;
+    if (a->names) { arr_tohash(vm, a); v = arr_at(a, i, s); } // it could not say that one of its names is missing
     Value old = *v; Str *k = NULL;
     if (a->h) {
         Entry *e = (Entry *)v;
@@ -358,7 +406,8 @@ static void arr_del(Vm *vm, Arr *a, i64 i, Str *s) {
 }
 #define EACH(arr, i, val) for (u32 i = 0; i < (arr)->n; i++) \
     for (Value *val = (arr)->h ? &ENTRY(arr)[i].v : (arr)->v + i; val && val->t != T_UNDEF; val = NULL)
-static Value key_at(Arr *a, u32 i) { return !a->h ? INT(i) : ENTRY(a)[i].k ? STR(ENTRY(a)[i].k) : INT(ENTRY(a)[i].i); }
+static Value key_at(Arr *a, u32 i) { return !a->keyed ? INT(i) : a->names ? STR(a->names->k[i]) : ENTRY(a)[i].k ? STR(ENTRY(a)[i].k) : INT(ENTRY(a)[i].i); }
+static i64 key_of(Arr *a, u32 i, Str **s) { Value k = key_at(a, i); *s = k.t == T_STR ? k.s : NULL; return *s ? str_hash(*s) : k.i; } // as key_norm()
 
 // --------------------------------------------------------------------------------------- errors
 
@@ -494,7 +543,7 @@ static Arr *mem_arr(Vm *vm, Mem *m) { // the same content as an ordinary array
         Str *s = t->kind == C_ARRAY ? NULL : t->f[i].name;
         set(vm, arr_slot(vm, a, s ? str_hash(s) : i, s), mem_load(vm, m->data + q.off, q.t));
     }
-    if (m->extra.t == T_ARR) EACH(m->extra.a, i, v) { Entry *e = ENTRY(m->extra.a) + i; set(vm, arr_slot(vm, a, m->extra.a->h ? e->i : i, m->extra.a->h ? e->k : NULL), copy(*v)); }
+    if (m->extra.t == T_ARR) EACH(m->extra.a, i, v) { Str *s; i64 k = key_of(m->extra.a, i, &s); set(vm, arr_slot(vm, a, k, s), copy(*v)); }
     return a;
 }
 static bool to_num(Value *v, Value *out);
@@ -534,9 +583,9 @@ static int mem_store(Vm *vm, Ins *pc, u8 *p, Ctype *t, Value *v, Value *extra) {
         if (extra) set(vm, extra, copy(v->m->extra));
     }
     if (v->t == T_ARR) EACH(v->a, at, from) { // by name; a list fills the fields in order
-        Str *s = v->a->h ? ENTRY(v->a)[at].k : NULL;
+        Str *s;
         u8 *q = p; Ctype *ft = t;
-        i = v->a->h ? ENTRY(v->a)[at].i : at;
+        i = key_of(v->a, at, &s);
         if (t->kind == C_STRUCT && !s && (u64)i < t->n) { q += t->f[i].off; ft = t->f[i].t; }
         else if (!mem_field(&q, &ft, i, s)) {
             if (extra && t->kind == C_STRUCT) { set(vm, arr_slot(vm, writable(vm, extra), i, s), copy(*from)); continue; }
@@ -668,7 +717,7 @@ static bool to_num(Value *v, Value *out) {
     return false;
 }
 static double dbl(Value v) { return v.t == T_INT ? (double)v.i : v.d; }
-static Value *twin(Arr *a, u32 i, Arr *in) { return a->h ? arr_at(in, ENTRY(a)[i].i, ENTRY(a)[i].k) : arr_at(in, i, NULL); } // the element of in with the key of element i of a
+static Value *twin(Arr *a, u32 i, Arr *in) { Str *s; i64 k = key_of(a, i, &s); return arr_at(in, k, s); } // the element of in with the key of element i of a
 static bool to_int(Value v, i64 *out) {
     if (v.t == T_INT) { *out = v.i; return true; }
     if (!(v.d >= -9223372036854775808.0 && v.d < 9223372036854775808.0)) return false;
@@ -833,12 +882,12 @@ API int ph_echo(Vm *vm, Value *c) {
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
 static void adopt(Vm *vm, Arr *a, Value *v, Str *s) {
-    if (!v || !a->h || !s || s->rc == 1 || s->rc == 1u << 30) return;
-    Entry *e = (Entry *)v;
-    if (e->k == s) return;
+    if (!v || !s || s->rc == 1 || s->rc == 1u << 30) return;
+    Str **k = a->names ? a->names->k + (v - a->v) : &((Entry *)v)->k;
+    if (*k == s) return;
     s->rc++;
-    drop(vm, STR(e->k));
-    e->k = s;
+    drop(vm, STR(*k));
+    *k = s;
 }
 API int ph_get(Vm *vm, Ins *pc, Value *a, Value *b, Value *c) { // what is missing is null, never an error
     i64 i; Str *s;
@@ -1144,7 +1193,7 @@ static bool c_whole(Ctype *t) { return t->size <= 16 && c_aligned(t, 0); }
 
 typedef struct { u8 *p; Ctype *t; u32 n; bool list, text; _Alignas(16) u8 small[16]; } Loan; // what a pointer argument points to, during the call
 static u8 *c_loan(Vm *vm, Loan *l, Ctype *t, Value *v, bool many) { // many: a list may be several t. NULL: error in vm->err
-    Arr *a = many && v->t == T_ARR && v->a->n && !v->a->h ? v->a : NULL;
+    Arr *a = many && v->t == T_ARR && v->a->n && !v->a->keyed ? v->a : NULL;
     l->list = a && (t->kind < C_ANY || a->v[0].t == T_ARR || a->v[0].t == T_MEM);
     l->n = l->list ? a->n : 1; l->t = t;
     size_t size = (size_t)l->n * t->size;
@@ -1561,7 +1610,7 @@ static char *word(Parser *p, const char *wanted) {
     return s;
 }
 static Str *intern(Vm *vm, Str *s) { // one copy of each text: named() finds keys by address. Takes and gives a reference
-    if (vm->words.t != T_ARR) vm->words = ARR(arr_new(vm));
+    if (vm->words.t != T_ARR) { vm->words = ARR(arr_new(vm)); arr_tohash(vm, vm->words.a); }
     i64 hash = str_hash(s);
     arr_slot(vm, vm->words.a, hash, s);
     Str *one = hash_at(vm->words.a, hash, s)->k;
@@ -2277,11 +2326,12 @@ static bool header(Vm *vm, Unit *u, const char *src, size_t len) { // false: mes
     Cpp *c = &s->c;
     *p = (Parser){.vm = vm, .unit = u, .file = u->file, .line = 1, .code = true, .header = 1};
     *c = (Cpp){.p = p, .macros = ARR(arr_new(vm))};
+    arr_tohash(vm, c->macros.a);
     bool ok = c_text(c, known, sizeof known - 1, src, len), strict = !strcmp(u->file, "lib");
     const char *at = c->out.s, *end = at + c->out.n;
     while (ok && at < end && !c_declarations(p, &at, end)) { if (strict) ok = false; else at = c_after(at, end); }
     Arr *all = c->macros.a;
-    for (u32 i = 0; ok && all->h && i < all->n; i++) if (ENTRY(all)[i].v.t == T_INT) c_macro(c, ENTRY(all) + i);
+    for (u32 i = 0; ok && i < all->n; i++) if (ENTRY(all)[i].v.t == T_INT) c_macro(c, ENTRY(all) + i);
     drop(vm, c->macros); drop(vm, c->once);
     for (Chunk *m = p->mem; m;) { Chunk *nx = m->next; unmem(vm, m); m = nx; }
     unmem(vm, s);
@@ -2302,8 +2352,7 @@ static Value n_lib(Vm *vm, int n, Value *v) {
         if (!header(vm, &u, v[1].s->s, v[1].s->len)) RAISE("Error", "%s", vm->msg);
     }
     Arr *a = arr_new(vm), *from = t->names.t == T_ARR ? t->names.a : NULL;
-    for (u32 i = 0; from && i < from->n; i++) {
-        Value *x = &ENTRY(from)[i].v;
+    if (from) EACH(from, i, x) {
         if (x->t != T_FN || !x->f->fn->c) continue;
         Fn *f = x->f->fn;
         void *at = lib_symbol(lib, f->name);
@@ -2960,7 +3009,7 @@ static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
         if (ok) set(vm, arr_slot(vm, a, i, s), v); else drop(vm, v);
     }
     Value made = ARR(a);
-    ok = ok && a->count == items && holes <= 32 && (t || a->h);
+    ok = ok && a->count == items && holes <= 32 && (t || a->keyed);
     if (ok && t) {
         Mem *m = mem_new(vm, type);
         ok = !mem_store(vm, NULL, m->data, t, &made, NULL);
@@ -3610,7 +3659,7 @@ static bool *ir_alive(Fn *f, u32 ins) {
 }
 
 static u64 ir_kind(Value *v) { // what a loop was compiled for: an array, packed or not, or an object of this type, this function, a number
-    return v->t | (v->t == T_ARR ? (u64)!!v->a->h << 4 | (u64)(uintptr_t)v->a->type << 8 : v->t == T_MEM ? (u64)(uintptr_t)v->m->type << 8 : v->t == T_FN ? (u64)(uintptr_t)v->f->fn << 8 : 0);
+    return v->t | (v->t == T_ARR ? (u64)(v->a->names ? 1 : v->a->h ? 2 : 0) << 4 | (u64)(uintptr_t)v->a->type << 8 : v->t == T_MEM ? (u64)(uintptr_t)v->m->type << 8 : v->t == T_FN ? (u64)(uintptr_t)v->f->fn << 8 : 0);
 }
 static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
     bool *alive = ir_alive(f, l->start);
@@ -4067,9 +4116,9 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
         Node *n = node(p, S_BLOCK, NULL, NULL), **tail = &n->a;
         while (p->tok != T_END) if ((*tail = statement(p))) tail = &(*tail)->next;
         scope_end(p, &top, n);
-        if (u->names->names.a) for (u32 i = 0; i < u->names->names.a->n; i++) {
-            Entry *e = ENTRY(u->names->names.a) + i;
-            if (e->k && e->k->s[0] != '$' && as_type(&e->v) && !as_type(&e->v)->known) fail(p, as_type(&e->v)->line, "type %s is never defined", e->k->s);
+        if (u->names->names.a) EACH(u->names->names.a, i, v) {
+            const char *name = key_at(u->names->names.a, i).s->s;
+            if (*name != '$' && as_type(v) && !as_type(v)->known) fail(p, as_type(v)->line, "type %s is never defined", name);
         }
         if (u->loose) {
             u->nvars = top.nvars - 1;
@@ -4179,9 +4228,9 @@ static Node *include(Parser *p, bool loose) { // after the word: "path" as Name
         Value *old = names_get(p->unit->names, name);
         if (old && as_type(old) != u->names) fail(p, line, "%s already exists", name);
         arr_put(vm, writable(vm, &p->unit->names->names), name, TYPE(u->names));
-    } else for (u32 i = 0; from && i < from->n; i++) {
-        const char *name = ENTRY(from)[i].k->s;
-        Value *v = &ENTRY(from)[i].v, *old = names_get(p->unit->names, name);
+    } else if (from) EACH(from, i, v) {
+        const char *name = key_at(from, i).s->s;
+        Value *old = names_get(p->unit->names, name);
         if (*name == '$') continue;
         if (old && (old->t != v->t || old->i != v->i)) fail(p, line, "%s already exists: use require \"...\" as Name", name);
         arr_put(vm, writable(vm, &p->unit->names->names), name, copy(*v));
@@ -4258,6 +4307,9 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     }
     for (u32 i = 0; i < vm->ntypes; i++) { drop(vm, vm->types[i]->names); unmem(vm, vm->types[i]->list); }
     drop(vm, vm->words);
+    for (u32 i = 0; i < 64; i++) if (vm->names[i]) unname(vm, vm->names[i]);
+    for (u32 i = 0; i < vm->nheld; i++) unname(vm, vm->held[i]);
+    unmem(vm, vm->held);
     unmem(vm, vm->types);
     unmem(vm, vm->units);
     for (u32 i = 0; i < vm->nown; i++) unmem(vm, vm->own[i]);
@@ -4265,7 +4317,7 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     unmem(vm, vm->fns);
     unmem(vm, vm->stack);
     i64 live = vm->live;
-    for (u32 i = 0; i < 11; i++) for (void **p = vm->spare[i], **nx; p; p = nx) { nx = *p; free(p); }
+    for (u32 i = 0; i < 21; i++) for (void **p = vm->spare[i], **nx; p; p = nx) { nx = *p; free(p); }
     free(vm);
     return live;
 }

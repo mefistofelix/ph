@@ -11,7 +11,7 @@ static const char ir_text[] = {
 enum { IR_K, IR_VM, IR_R, IR_PHI, IR_OUT, IR_PURE(X) I_COPY, I_GEP, I_SELECT, I_PHI, I_LOAD, I_STORE, I_BR, I_JMP, I_CALL, I_TAIL, I_RET };
 #undef X
 // What a load or a store may touch. Two of different kinds never meet: elements and data are never the header of something.
-enum { C_ELEM, C_TAG, C_CHAIN, C_RC, C_KNOWN, C_STR, C_INS, C_ARRV, C_FIELD }; // C_KNOWN: functions and types, worth guessing. From C_FIELD on, one each
+enum { C_ELEM, C_TAG, C_CHAIN, C_RC, C_KNOWN, C_NAMES, C_STR, C_INS, C_ARRV, C_FIELD }; // C_KNOWN: functions and types, worth guessing like the names of a record. From C_FIELD on, one each
 enum { SWAP = 1, NEGATE = 2, REAL = 4 };
 typedef struct { i64 k; short id; u8 hole; } Arg; // a local, or a number plus one of HA HB HC HJ
 typedef struct { u8 op, bits, flag, cls, n; short out, mark; Arg *a; const char *fn; void *call; } Inst; // mark: which bit of Ways
@@ -58,12 +58,13 @@ static void ir_init(void) {
         const char *n = names[s < 0 ? ~s : s];
         if (!n) continue;
         bool value = s >= 0 && (ir_is(n, "Value\"") || ir_is(n, "Entry\"")), arr = s >= 0 && ir_is(n, "Arr\""), mem = s >= 0 && ir_is(n, "Mem\"");
-        if (s < 0) ir_cls[i] = ir_is(n, "int\"") ? C_RC : ir_is(n + 3, "_ZTS2Fn\"") || ir_is(n + 3, "_ZTS4Type\"") ? C_KNOWN : C_ELEM;
+        if (s < 0) ir_cls[i] = ir_is(n, "int\"") ? C_RC : ir_is(n + 3, "_ZTS2Fn\"") || ir_is(n + 3, "_ZTS4Type\"") ? C_KNOWN : C_ELEM; // the names inside Names are read by index, but they never change
         else if (value && off < 16) ir_cls[i] = off == 0 ? C_ELEM : off == 8 ? C_TAG : C_CHAIN;
         else if (ir_is(n, "Str\"") && off) ir_cls[i] = C_STR;
         else if (ir_is(n, "Ins\"") && !off) ir_cls[i] = C_INS;
-        else if ((arr || mem || ((ir_is(n, "Str\"") || ir_is(n, "Clo\"")))) && !off) ir_cls[i] = C_RC;
+        else if ((arr || mem || ir_is(n, "Str\"") || ir_is(n, "Clo\"") || ir_is(n, "Names\"")) && !off) ir_cls[i] = C_RC;
         else if ((arr && off == offsetof(Arr, type)) || (mem && off < 16) || ((ir_is(n, "Clo\"") || ir_is(n, "Cfn\"")) && off == 8)) ir_cls[i] = C_KNOWN;
+        else if (arr && off == offsetof(Arr, names)) ir_cls[i] = C_NAMES;
         else if (arr && off == offsetof(Arr, v)) ir_cls[i] = C_ARRV;
         else {
             u32 j = 0;
@@ -281,7 +282,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         }
         const char *tb = ir_in(line, "!tbaa !");
         if (tb) i->cls = ir_cls[atoi(tb + 7)];
-        if (i->op == I_LOAD && (i->cls == C_TAG || i->cls == C_KNOWN || i->cls == C_CHAIN) && vals < 14) i->mark = (short)vals++;
+        if (i->op == I_LOAD && (i->cls == C_TAG || i->cls == C_KNOWN || i->cls == C_NAMES || i->cls == C_CHAIN) && vals < 14) i->mark = (short)vals++;
         ni++;
         b->n = (u16)(in + ni - b->i);
     }
@@ -603,6 +604,17 @@ static int ir_constant(int base, int off, int size, int cls) { // what is read f
     if (n->values && cls == C_ELEM && *(u32 *)(uintptr_t)(from + 8) <= T_FLT) return ir_num((i64)z);
     for (u32 i = 0; cls >= C_FIELD && i < ir_names.fns; i++) if ((u64)(uintptr_t)g.vm->fns[i]->code == z) return ir_of_fn(AT_CODE, g.vm->fns[i], 0); // execution may come in there
     return ir_named((Name){.what = AT_LOADED, .values = cls == C_ARRV, .id = (u32)N(base).a, .off = (i64)(from - n->at), .at = z}, z);
+}
+static int ir_guessed_names(u64 k) { // of a record
+    Names *names = (Names *)(uintptr_t)k;
+    Vm *vm = g.vm;
+    if (!k) return ir_num(0);
+    if (!ir_names.on) { names->rc++; GROW(vm, vm->held, vm->nheld); vm->held[vm->nheld++] = names; return ir_num((i64)k); }
+    for (u32 i = 0; i < ir_names.fns; i++) for (u32 j = 0; j < vm->fns[i]->nk; j++) { // those of a literal
+        const Value *v = vm->fns[i]->k + j;
+        if (v->t == T_ARR && v->a->names == names) return ir_constant(ir_constant(ir_of_fn(AT_K, vm->fns[i], 0), (int)(j * sizeof *v), 8, C_ELEM), offsetof(Arr, names), 8, C_NAMES);
+    }
+    return 0;
 }
 static void ir_split(int v, int *base, int *off) { // an address: base and distance
     *base = v; *off = 0;
@@ -1028,7 +1040,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
         Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
-        int k = w->set >> i->mark & 1 && !(w->many >> i->mark & 1) ? ir_guessed(w->val[i->mark]) : 0;
+        int k = w->set >> i->mark & 1 && !(w->many >> i->mark & 1) ? (cls == C_NAMES ? ir_guessed_names : ir_guessed)(w->val[i->mark]) : 0;
         if (k) { // always the same: checked once, then it is a number
             ir_eff((Eff){.op = E_GUARD, .a = MK(IR_EQ, v, k), .want = 1, .at = g.at->first});
             ir_know(s, v, k);

@@ -38,9 +38,12 @@ typedef struct Type Type;
 // x is not part of the value: arrays keep the hash chain there. That is why values are written with set().
 typedef struct Value { union { i64 i; double d; u8 *p; u32 *rc; Str *s; Arr *a; Clo *f; Mem *m; }; u32 t, x; } Value;
 
-// Ordered array: packed (keys 0..n-1, h null) or hash with entries in insertion order.
+// Ordered array, in three forms: a list (keys 0..n-1, not keyed), a record (names, not many of them), a hash (h) with entries in
+// insertion order. The elements of a list or a record are values one after the other, and the first ones follow the array.
 typedef struct Entry { Value v; i64 i; Str *k; } Entry; // k null: integer key i; otherwise i is the hash
-struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; }; // type: null for most
+enum { FIELDS = 15 };
+typedef struct Names { u32 rc, n; Str *k[FIELDS]; } Names; // of a record, that may use only the first. Shared by all those made in the same order: see arr_name
+struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; Names *names; u32 keyed, room; Value in[1]; }; // type: null for most. room: how many in
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[1]; }; // shape: same number, same layout
@@ -149,7 +152,9 @@ struct Vm {
     Fn **fns; u32 nfns;
     Value words;            // the literal strings, as keys
     i64 live;               // allocated blocks: must go back to zero
-    void *spare[11];        // free small blocks, by size in units of 16 bytes
+    void *spare[21];        // free small blocks, by size in units of 16 bytes
+    Names *names[64];       // the last ones made, by the last name: see arr_name
+    Names **held; u32 nheld; // those that compiled code compares with
     char msg[512];
 };
 
@@ -419,8 +424,8 @@ INL bool field(u8 **p, Ctype **t, Value *key) { // of a layout, by the usual key
 }
 #define NEXT_IS(n) (pc[1].op == O_##n || pc[1].op == O_##n##_K)
 
-INL Value *element(Value *b, Value *c) { // of a packed array, or NULL
-    if (LIKELY(b->t == T_ARR && c->t == T_INT && !b->a->h && (u64)c->i < b->a->n)) {
+INL Value *element(Value *b, Value *c) { // of a list, or NULL
+    if (LIKELY(b->t == T_ARR && c->t == T_INT && !b->a->keyed && (u64)c->i < b->a->n)) {
         Value *v = b->a->v + c->i;
         if (LIKELY(v->t != T_UNDEF)) return v;
     }
@@ -429,16 +434,24 @@ INL Value *element(Value *b, Value *c) { // of a packed array, or NULL
 // Where the chain of a key starts. Integers are mixed, or multiples of a power of two would all share a chain.
 INL u32 *chain_of(Arr *a, i64 i) { return a->h + ((u32)((u64)i * 0x9E3779B97F4A7C15ull >> 32) & (a->cap * 2 - 1)); }
 INL Value *named(Value *b, Value *c) { // the element whose key is this very string, or NULL. Literals exist only once
-    if (b->t != T_ARR || c->t != T_STR || !b->a->h) return NULL;
+    if (b->t != T_ARR || c->t != T_STR) return NULL;
     Arr *a = b->a;
-    if (LIKELY(c->x < a->n && ENTRY(a)[c->x].k == c->s)) return &ENTRY(a)[c->x].v; // records made in the same way have it in the same place
+    Names *names = a->names;
+    if (LIKELY(names)) {
+        if (LIKELY(c->x < a->n && names->k[c->x] == c->s)) return a->v + c->x; // where it was the last time
+        _Pragma("clang loop unroll(disable) vectorize(disable)")
+        for (u32 i = 0; i < a->n; i++) if (names->k[i] == c->s) { c->x = i; return a->v + i; }
+        return NULL;
+    }
+    if (!a->h) return NULL;
+    if (LIKELY(c->x < a->n && ENTRY(a)[c->x].k == c->s)) return &ENTRY(a)[c->x].v;
     for (u32 at = *chain_of(a, c->s->hash); at != UINT32_MAX; at = ENTRY(a)[at].v.x) if (ENTRY(a)[at].k == c->s) { c->x = at; return &ENTRY(a)[at].v; }
     return NULL;
 }
-INL Value *fresh(Value *p, i64 i) { // appends to a packed array with room, or NULL
+INL Value *fresh(Value *p, i64 i) { // appends to a list with room, or NULL
     if (p->t != T_ARR) return NULL;
     Arr *a = p->a;
-    if (a->rc != 1 || a->h || a->n == a->cap || i != a->n || a->next != i) return NULL;
+    if (a->rc != 1 || a->keyed || a->n == a->cap || i != a->n || a->next != i) return NULL;
     a->n++; a->count++; a->next++;
     a->v[i].t = T_NULL;
     return a->v + i;
@@ -524,7 +537,8 @@ OP(FE) {
     return set(vm, c, share(v));
 }
 OP(FKEY) {
-    if (!b->a->h) return set_int(vm, a, b[1].i - 1);
+    if (!b->a->keyed) return set_int(vm, a, b[1].i - 1);
+    if (b->a->names) return set(vm, a, copy((Value){.s = b->a->names->k[b[1].i - 1], .t = T_STR}));
     Entry *e = ENTRY(b->a) + b[1].i - 1;
     return set(vm, a, copy(e->k ? (Value){.s = e->k, .t = T_STR} : (Value){.i = e->i, .t = T_INT}));
 }
