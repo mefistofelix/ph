@@ -692,6 +692,7 @@ static u64 ir_mk(int op, u64 x, u64 y) {
         if (kb && ba == 1 && !N(a).real && k == 0) return ir_mk(IR_XOR, (u64)a, (u64)ir_num(1));
         if (kb && ba < 64 && (u64)k >> ba) return (u64)ir_num(0);
         int ra = ir_root(a), rb = ir_root(b), xa, xb, oa, ob;
+        if (kb && k <= 0 && k > -(1 << 24) && N(ra).cls == C_ARRV && N(ra).op == IR_OUT) return (u64)ir_num(0); // an element is somewhere
         if ((N(ra).cls == C_ARRV && N(ra).op == IR_OUT && (N(rb).op == IR_VM || N(rb).op == IR_R)) || (N(rb).cls == C_ARRV && N(rb).op == IR_OUT && (N(ra).op == IR_VM || N(ra).op == IR_R))) return (u64)ir_num(0); // an element is not in the frame
         ir_split(a, &xa, &oa); ir_split(b, &xb, &ob);
         if (xa == xb && oa != ob) return (u64)ir_num(0);
@@ -723,14 +724,16 @@ static int ir_fact(const State *s, int base, int off, int size) { // the place, 
     return lo < s->nm && s->m[lo].base == base && s->m[lo].off == off && s->m[lo].size == size ? lo : ~lo;
 }
 static void ir_unfact(State *s, int i) { memmove(s->m + i, s->m + i + 1, (size_t)(--s->nm - i) * sizeof(Fact)); }
+static int ir_look(int v);
 static void ir_learn(State *s, int base, int off, int size, int cls, int val, bool dirty) {
     int i = ir_fact(s, base, off, size), mem = !dirty || i < 0 ? 0 : s->m[i].dirty ? s->m[i].mem : s->m[i].val;
+    dirty = dirty && (!mem || ir_look(mem) != ir_look(val)); // back to what it was: there is nothing to write
     if (i < 0) {
         if (s->nm == FACTS) { ir_fail("facts"); return; }
         i = ~i;
         memmove(s->m + i + 1, s->m + i, (size_t)(s->nm++ - i) * sizeof(Fact));
     }
-    s->m[i] = (Fact){base, off, val, (u8)size, (u8)cls, dirty && val != mem, 0, dirty && val != mem ? mem : 0}; // back to what it was: there is nothing to write
+    s->m[i] = (Fact){base, off, val, (u8)size, (u8)cls, dirty, 0, dirty ? mem : 0};
 }
 static int ir_known(const Know *k, u32 n, int node) {
     int lo = 0, hi = (int)n;
@@ -746,7 +749,18 @@ static void ir_know(State *s, int node, int val) {
     }
     s->k[i] = (Know){node, val};
 }
-static int ir_look(int v) { for (int i; (i = ir_known(g.now.k, g.now.nk, v)) >= 0; ) v = g.now.k[i].val; return v; }
+static int ir_look(int v) { // what is known of it here
+    for (int i; (i = ir_known(g.now.k, g.now.nk, v)) >= 0; ) v = g.now.k[i].val;
+    bool eq = N(v).op == IR_EQ;
+    if ((eq || N(v).op == IR_ULT) && ir_isn(N(v).b)) for (int i = 0; i < g.now.nk; i++) { // it is less than another number, or it is not: that may be enough
+        const Nod *n = &N(g.now.k[i].node);
+        if (n->op != IR_ULT || n->a != N(v).a || !ir_isn(n->b)) continue;
+        u64 k = (u64)N(N(v).b).k, l = (u64)N(n->b).k;
+        if (N(g.now.k[i].val).k ? eq && k >= l : eq ? k < l : k <= l) return ir_num(0);
+        if (N(g.now.k[i].val).k && !eq && l <= k) return ir_num(1);
+    }
+    return v;
+}
 static void ir_test(int c, int val) { // a condition is now known, and what follows from it
     ir_know(&g.now, c, ir_num(val));
     if (N(c).op == IR_EQ && val && ir_isk(N(c).b) && !ir_isk(N(c).a)) ir_know(&g.now, N(c).a, N(c).b);
@@ -1016,11 +1030,16 @@ static void ir_public(void) { // others may know the address of what is ours, fr
     for (int i = 0; i < s->nm; i++) if (s->m[i].dirty && s->m[i].cls != C_RC && !ir_fixed(s->m[i].base)) ir_put(s->m + i);
     for (int i = 0; i < s->nm; i++) if (s->m[i].off == OURS) ir_unfact(s, i--);
 }
+static bool ir_holds(int a, int b, int deep) { // was b read in an element of the array a, or of one that a holds? No value contains itself, so they are two
+    if (!deep || N(b).op != IR_OUT || N(b).cls != C_ELEM) return false;
+    int v = ir_root((int)(N(b).k >> 32)), p = N(v).op == IR_OUT && N(v).cls == C_ARRV ? (int)(N(v).k >> 32) : 0;
+    return p && (p == a || ir_holds(a, p, deep - 1));
+}
 static bool ir_apart(int a, int i, int b, int j) { // are they two things? Yes, if what lies in the same place of both is known to differ: a key, a type, a counter
     const State *s = &g.now;
     i &= ~15; j &= ~15;
     if (a == b) return i != j;
-    if ((ir_own(a) && !ir_within(b, a)) || (ir_own(b) && !ir_within(a, b))) return true;
+    if ((ir_own(a) && !ir_within(b, a)) || (ir_own(b) && !ir_within(a, b)) || ir_holds(a, b, 4) || ir_holds(b, a, 4)) return true;
     for (int q = ~ir_fact(s, a, i, 0); q < s->nm && s->m[q].base == a && s->m[q].off < i + 32; q++) {
         int p = ir_fact(s, b, s->m[q].off - i + j, s->m[q].size);
         if (p < 0 || s->m[p].cls != s->m[q].cls) continue;
@@ -1100,7 +1119,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     int root = N(ir_root(base)).op; // only C writes the tables of the machine
     if (cls == C_ROOM && !ir_own(base) && root == IR_VM) ir_rooms(false);
     if (!ir_own(base) && (root == IR_R || (root == IR_VM && cls != C_KNOWN && cls != C_ROOM && cls < C_FIELD))) { ir_fail("a register chosen while running"); return ir_num(0); }
-    int v = ir_node(IR_OUT, real, (int)g.spot->id, n, cls == C_ARRV ? (i64)base << 32 | size : size, size == 4 && real ? 64 : size * 8, cls);
+    int v = ir_node(IR_OUT, real, (int)g.spot->id, n, cls == C_ARRV || cls == C_ELEM ? (i64)base << 32 | size : size, size == 4 && real ? 64 : size * 8, cls);
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
         Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
