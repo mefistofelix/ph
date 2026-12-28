@@ -255,35 +255,36 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 
 | Need | Choice | Why |
 |---|---|---|
-| Event loop | **Ours**, small, based on readiness: epoll, kqueue, AFD | It has to live with other loops, and libuv hides what it waits on |
-| libuv | A guest of our loop, only if a library needs it | See below |
-| Regular files, DNS, C calls that block | The thread pool | No system says when a file on disk is ready |
+| Who waits, and in what order things run | **Ours** | It has to live with other loops: GUI, libraries |
+| Sockets, timers, processes, pipes, console, DNS, files, watching directories | **libuv** [proposed] | Solved on all five systems; about 200 KB |
+| Sockets of other libraries (curl, libpq) | `uv_poll` | Readiness; on Windows it uses AFD |
+| Any other handle on Windows | `NtAssociateWaitCompletionPacket` | libuv has nothing for it; elsewhere a descriptor is enough |
+| C calls that block | A pool of ours | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
-| File watching | A change in a directory is one more thing that gets ready | Then the files are hashed, see section 7 |
 | Embedding in a foreign loop | It waits on one descriptor, or one handle, of ours | No thread and no polling at intervals |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
 | Serializer, arrays, strings, JSON, parser | Ours | They work directly on our values |
 
 **One model: something is ready, then we read or write.** Nobody else holds a buffer of ours, so a coroutine can be cancelled at any time and
-its state can be saved. On Windows an event queue of the kernel (a completion port: nothing to do with the network) is only the place where we
-wait. What arrives there:
+its state can be saved.
 
-| Source | How it says it is ready |
-|---|---|
-| Any socket, also of another library | `AFD_POLL` on `\Device\Afd`, once per request |
-| Event, process, change in a directory | `NtAssociateWaitCompletionPacket`, once per request |
-| Pipe opened as overlapped | A read of 0 bytes, that ends when there is something to read |
-| Other threads, `ph_done` | `PostQueuedCompletionStatus` |
-| Pipe not overlapped | A thread of the pool |
+**One wait.** libuv does not say on Windows what it waits on, but it waits in one place only, `uv__poll`. We compile that file with
+`-DGetQueuedCompletionStatusEx=ph_uv_take` and give the loop our own event queue (a completion port of the kernel: nothing to do with the network).
+So we wait, for everything: what belongs to libuv is put aside, and `uv_run(UV_RUN_NOWAIT)` finds it through `ph_uv_take`. Its source is
+not touched. On the other systems `uv_backend_fd` goes in our epoll or kqueue. `uv_backend_timeout` says how long to wait.
 
-AFD and the wait packets are not documented; libuv, wepoll and others rely on the first. `ProcessSocketNotifications` is, but it only knows sockets
-and starts from Windows 11.
+Tried with libuv 1.52.1 on Windows and Linux: timers, processes, wake-ups from threads, directories, DNS; on Windows also pipes, window
+messages and handles of other kinds in the same wait. It sleeps when there is nothing to do. One byte back and forth, in µs:
 
-**Other loops.** One that can tell what it waits on and until when is a guest: we wait for both, then let it run without waiting. libuv is one: `uv_loop_t.iocp`,
-which exists because we compile it, or `uv_backend_fd`, and `uv_backend_timeout`. Windows does not let a queue wait inside another, so with libuv as a guest
-the wait is on two handles. Tried on Windows with libuv 1.52.1: timers, processes, pipes, its thread pool and wake-ups work, it sleeps when there is
-nothing to do, and one byte back and forth takes 35 to 37 µs against 34 to 35 for libuv alone and 34 to 36 for our AFD.
+| | Windows | Linux (WSL) |
+|---|---:|---:|
+| libuv alone | 34 to 35 | 50.5 |
+| libuv, we wait | 34 to 35 | 50.5 |
+| `uv_poll`, we wait | 35 to 36 | |
+| AFD or epoll called by us | 34 to 36 | 52.4 |
+
+macOS was not tried.
 
 ## 10. FFI [first version done]
 
@@ -346,7 +347,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
-4. Async on our loop, HTTP client and server (`04`, `05`).
+4. Async on our loop and libuv, HTTP client and server (`04`, `05`).
 5. Version table, watcher, reload (`05`).
 6. FFI (`06`, first version done): callbacks. Embedding.
 7. Serializer, `step`, `persist` (`07`).
