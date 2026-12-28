@@ -526,7 +526,7 @@ static struct {
     Vm *vm; Fn *f; Loop *l; void **mem, **big; u8 *room; size_t left;
     Nod *n; int nn, cn; int hash[8192];
     At *ats[1024]; int nat; Spot **s; u32 ns, cs, nid;
-    bool ok, peel; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
+    bool ok, peel, again; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
     u32 steps;
     State *last;
     State now; Fact m[FACTS + 8]; Know k[KNOWS + 8];
@@ -1061,7 +1061,11 @@ static void ir_way(u32 side, u32 bi) { // to another block of the same operation
         for (; t->i[n].op == I_PHI; n++) for (u32 q = 0; q < t->i[n].n; q += 2) if ((u32)t->i[n].a[q + 1].k == g.spot->b->text) known += ir_isk(ir_arg_of(a, t->i[n].a + q));
         if (n && known == n) {
             At p = *a;
-            if (p.path[p.np - 1]++ > 64) { ir_fail("a long loop in an operation"); return; }
+            if (p.path[p.np - 1]++ > 64) {
+                if ((g.again = ir_guessing)) memset(ir_seen(a->w->fn, a->w->fn->code + a->ins)->way, 0, sizeof(((Ways *)0)->way)); // who knows how long it is: then the region ends here
+                ir_fail("a long loop in an operation");
+                return;
+            }
             At *v = ir_place(&p);
             v->first = a->first;
             memcpy(v->e, a->e, a->code->nv * sizeof(int));
@@ -1192,7 +1196,11 @@ static void ir_block(Spot *s) {
             u32 yes = (u32)i->a[1].k, no = (u32)i->a[2].k;
             if (ir_isk(c)) { ir_way(0, t ? yes : no); break; }
             if (t && !f) f = ir_outside(a, no); else if (f && !t) t = ir_outside(a, yes);
-            if (!t && !f) { ir_eff((Eff){.op = E_EXIT, .at = a->first}); break; }
+            if (!t && !f) {
+                if (ir_guessing) ir_returns(a->w->fn, a->ins + 1);
+                ir_eff((Eff){.op = E_EXIT, .at = a->first});
+                break;
+            }
             if (t != f) {
                 ir_eff((Eff){.op = E_GUARD, .a = c, .want = (u8)(t ^ flip), .at = a->first});
                 ir_test(c, t ^ flip);

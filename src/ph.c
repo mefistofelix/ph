@@ -3923,6 +3923,7 @@ static bool aot_region(Vm *vm, Fn *f, Loop *l, u32 n, u32 at) { // its versions,
             fputs("#endif\n", w.o);
             if (!done) { fseek(w.o, start, SEEK_SET); fputs("#if 0\n", w.o); fseek(w.o, 0, SEEK_END); }
             ir_free();
+            peel += g.again;
         }
         if (!done) v->made = NULL;
         for (u32 i = 0; done && i < ir_nback; i++) aot_guess(ir_back[i].f, ir_back[i].pc); // calls it leaves out: when they return
