@@ -432,7 +432,9 @@ static Value error_new(Vm *vm, const char *type, const char *fmt, ...) {
 #define THROW(type, ...) ph_throw(vm, pc, error_new(vm, type, __VA_ARGS__))
 static const char *const type_names[] = {"null", "bool", "int", "float", "?", "string", "array", "function", "struct"};
 
+static struct { bool on, failed; } dry; // a dry run: see dry_run
 API int ph_throw(Vm *vm, Ins *pc, Value err) { // without pc it only leaves the error in vm->err
+    if (dry.on) { drop(vm, err); dry.failed = true; vm->pc = &vm->halt; return 2; }
     if (!pc) { set(vm, &vm->err, err); return 3; }
     Fn *f = FRAME(vm->r)->fn;
     vm->raised = false;
@@ -1004,6 +1006,7 @@ static int call_error(Vm *vm, Ins *pc, Value *a, Value err) { // the variables p
     vm->raised = true;
     return set(vm, a, err);
 }
+static Value native_dry(Vm *vm, const Fn *f, int n, Value *v);
 API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
     if (c->t != T_FN) return call_error(vm, pc, a, error_new(vm, "Error", "%s is not callable", type_names[c->t]));
     Clo *clo = c->f;
@@ -1027,7 +1030,7 @@ API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
         return e;
     }
     if (f->native != n_type) for (u32 i = 0; i < n; i++) if (a[2 + i].t == T_MEM) set(vm, a + 2 + i, ARR(mem_arr(vm, a[2 + i].m)));
-    Value v = f->native(vm, (int)n, a + 2);
+    Value v = dry.on ? native_dry(vm, f, (int)n, a + 2) : f->native(vm, (int)n, a + 2);
     ph_clear(vm, a + 2, n);
     if (vm->failed) { vm->failed = false; return ph_throw(vm, pc, v); }
     return set(vm, a, v);
@@ -1359,11 +1362,23 @@ static void *lib_symbol(void *lib, const char *name) {
 }
 
 static Value n_lib(Vm *vm, int n, Value *v), n_cstr(Vm *vm, int n, Value *v);
-static const struct { const char *name; Native fn; int min, max; } natives[] = {
-#define N(name, min, max) {#name, n_##name, min, max}
-    N(count, 1, 1), N(strlen, 1, 1), N(type, 1, 1), N(clock, 0, 0), N(keys, 1, 1), N(values, 1, 1), N(range, 2, 2),
-    N(lib, 2, 2), N(cstr, 1, 1), N(join, 2, 2), N(html, 1, 1), N(json, 1, 1), N(error, 2, 2), N(ob_start, 0, 0), N(ob_get_clean, 0, 0),
+static const struct { const char *name; Native fn; int min, max; u32 gives; bool pure; } natives[] = { // gives: T_UNDEF if it depends. pure: it touches nothing else
+#define N(name, min, max, gives, pure) {#name, n_##name, min, max, gives, pure}
+    N(count, 1, 1, T_INT, true), N(strlen, 1, 1, T_INT, true), N(type, 1, 1, T_STR, true), N(clock, 0, 0, T_FLT, false), N(keys, 1, 1, T_UNDEF, true),
+    N(values, 1, 1, T_UNDEF, true), N(range, 2, 2, T_UNDEF, true), N(lib, 2, 2, T_UNDEF, true), N(cstr, 1, 1, T_STR, false), N(join, 2, 2, T_STR, true), N(html, 1, 1, T_STR, true),
+    N(json, 1, 1, T_STR, true), N(error, 2, 2, T_UNDEF, true), N(ob_start, 0, 0, T_NULL, false), N(ob_get_clean, 0, 0, T_STR, false),
 };
+static Value native_dry(Vm *vm, const Fn *f, int n, Value *v) { // what a native function would give
+    bool run = natives[f->id].pure;
+    for (int i = 0; i < n; i++) {
+        run &= v[i].t != T_UNDEF;
+        if (v[i].t == T_INT) v[i].i = v[i].i > 100 ? 100 : v[i].i < -100 ? -100 : v[i].i; // it is only an example
+    }
+    if (run) return f->native(vm, n, v);
+    u32 t = natives[f->id].gives;
+    return t == T_STR ? str_lit(vm, "text") : t == T_FLT ? FLT(1.5) : (Value){.i = t == T_INT, .t = t};
+}
+static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none; } // in a dry run, all the functions of C
 // Functions that call ph code are written in ph: no C frame in between.
 static const char prelude[] =
     "fn array_map($f, $a) { $r = []; foreach ($a as $k => $v) $r[$k] = $f($v); return $r }\n"
@@ -2352,7 +2367,7 @@ static Value n_lib(Vm *vm, int n, Value *v) {
     bool text = v[1].t == T_STR;
     if (!text && (!t || t->kind != K_FILE)) RAISE("TypeError", "lib(): argument 2: expected C declarations or the name of a header");
     const char *name = v[0].t == T_STR ? v[0].s->s : "";
-    void *lib = lib_open(name);
+    void *lib = dry.on ? (void *)c_nothing : lib_open(name);
     if (!lib) RAISE("Error", "cannot load the library %s", name);
     if (text) {
         Unit u = {.file = "lib", .names = t = type_new(vm, "lib", K_FILE)};
@@ -2362,7 +2377,7 @@ static Value n_lib(Vm *vm, int n, Value *v) {
     if (from) EACH(from, i, x) {
         if (x->t != T_FN || !x->f->fn->c) continue;
         Fn *f = x->f->fn;
-        void *at = lib_symbol(lib, f->name);
+        void *at = dry.on ? lib : lib_symbol(lib, f->name);
         if (!at) {
             if (!text) continue; // headers describe more than each version of a library has
             drop(vm, ARR(a));
@@ -3603,8 +3618,9 @@ static const char *const op_names[] = {OPS(X, XK)};
 // each kind of data it met, and Ins.fn of its first instruction says who runs it. Interpreter, JIT and executables call each other
 // without knowing it: they all do pc->fn(vm, r, pc).
 typedef struct Past { struct Past *next; Fn *f; struct Ways *w; } Past; // what the instructions of a function did, by the time this version was made
-typedef struct { Op made; Past *past; u64 *kinds; u32 tries; } Version; // of a region, for one kind of data
-typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver, heat, met; bool once; } Loop; // once: not a loop
+enum { VARIES = 254, ANY };
+typedef struct { Op made; Past *past, *first; u64 *kinds; u32 tries; bool dry; } Version; // of a region, for one kind of data: see ir_kind; ANY: nobody knows, VARIES: from one turn to the next. dry: from a dry run, where first is all that happened and past what did after the first turn
+typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver, heat, met; bool once, asked; } Loop; // once: not a loop. asked: for an executable
 static Loop *loop_find(Fn *f, Ins *pc) {
     for (u32 i = 0; i < f->nloops; i++) if (f->code + f->loops[i].start == pc) return f->loops + i;
     return NULL;
@@ -3631,7 +3647,6 @@ static bool ir_reads(const Ins *in, u32 k, const Fn *f) { // may it read registe
     u32 op = base_op[in->op];
     if (k == f->nregs) return (op > O_LREF && op <= O_LPOP) || op == O_AS;
     bool b = k == in->b, c = k == in->c && op == in->op;
-    if (k >= f->nlocals && k < f->nheld) return true; // an error releases them
     switch (op) {
     case O_JMP: case O_LAPP: case O_LGET: case O_NEWARR: case O_LIT: return false;
     case O_FILL: return k == in->a || c;
@@ -3663,7 +3678,7 @@ static bool *ir_alive(Fn *f, u32 ins) {
                 u32 to = jumps(in->op) ? i + (u32)(int)(int16_t)in->a : f->ncode, op = base_op[in->op];
                 bool ends = op == O_JMP || op == O_RET || op == O_RETR || op == O_THROW || op == O_HALT;
                 bool v = (!ends && a[(i + 1) * n + k]) || a[to * n + k];
-                v = ir_reads(in, k, f) || (v && !ir_writes(in, k, f)) || (f->ntries && k < f->nlocals);
+                v = ir_reads(in, k, f) || (k >= f->nlocals && k < f->nheld) || (v && !ir_writes(in, k, f)) || (f->ntries && k < f->nlocals);
                 if (v && !a[i * n + k]) more = a[i * n + k] = true;
             }
         }
@@ -3676,7 +3691,7 @@ static u64 ir_kind(Value *v) { // what a loop was compiled for: an array, packed
 }
 static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
     bool *alive = ir_alive(f, l->start);
-    for (u32 i = 0; i < f->nregs; i++) if (alive[i] && ir_kind(r + i) != v->kinds[i]) return false;
+    for (u32 i = 0; i < f->nregs; i++) if (alive[i] && v->kinds[i] != ANY && v->kinds[i] != VARIES && ir_kind(r + i) != v->kinds[i]) return false;
     return true;
 }
 
@@ -3828,7 +3843,7 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
     ir_past = &v->past;
     u32 n = 0;
-    for (; n < 5000 && turns && ir_step(vm, r, pc); n++) {
+    for (; n < 5000 && turns && ir_step(vm, r, pc, NULL); n++) {
         turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
         Fn *in = turns && *r >= at ? FRAME(*r)->fn : NULL;
         Loop *x = in ? loop_find(in, *pc) : NULL;
@@ -3967,16 +3982,18 @@ static bool is_entry(Fn *f, u32 i) { // where execution comes in, besides the re
 static bool aot_made(const Loop *l) { for (u32 i = 0; l && i < l->nver; i++) if (l->ver[i].made) return true; return false; }
 static bool aot_guess(Fn *f, const Ins *pc) { // a region the run did not find worth a version, or there was no run
     Loop *l = loop_find(f, f->code + (pc - f->code));
-    if (!l || l->nver || (l->once && !strcmp(f->name, "{main}"))) return false; // what is there runs once
-    l->ver[l->nver++] = (Version){.made = f->code->fn, .kinds = calloc(f->nregs, sizeof(u64))};
-    return true;
+    if (!l || l->asked || aot_made(l) || (l->once && !strcmp(f->name, "{main}"))) return false; // what is there runs once
+    if (!l->nver) { l->ver[l->nver++] = (Version){.dry = true, .kinds = malloc(f->nregs * sizeof(u64))}; for (u32 i = 0; i < f->nregs; i++) l->ver->kinds[i] = ANY; }
+    for (Version *v = l->ver; v < l->ver + l->nver; v++) v->made = f->code->fn;
+    return l->asked = true;
 }
 static bool aot_region(Vm *vm, Fn *f, Loop *l, u32 n, u32 at) { // its versions, in functions fn<n>_<at>_<version>
     bool any = false;
     for (Version *v = l->ver; v < l->ver + l->nver; v++) {
         bool done = false;
-        ir_guessing = v->past ? NULL : vm;
+        ir_guessing = v->dry;
         ir_past = v->past ? &v->past : &ir_guesses;
+        ir_turn1 = v->first ? &v->first : NULL;
         for (int peel = 1; peel >= 0 && v->made && !done; peel--) {
             char name[64];
             snprintf(name, sizeof name, "fn%u_%u_%u", n, at, (u32)(v - l->ver));
@@ -3986,7 +4003,7 @@ static bool aot_region(Vm *vm, Fn *f, Loop *l, u32 n, u32 at) { // its versions,
 #ifdef PH_IRDEBUG
             if (getenv("PH_IRHIST")) { u32 h[O_COUNT] = {0}, n[O_COUNT] = {0}; for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live) h[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op]++; for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live && !g.s[i]->bi && g.s[i]->at == g.s[i]->at->first) n[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op]++; for (u32 i = 0; i < O_COUNT; i++) if (h[i]) fprintf(stderr, "hist %s %u %u\n", op_names[i], h[i], n[i]); }
             if (getenv("PH_IRHISB")) for (u32 i = 0; i < g.ns; i++) if (g.s[i]->live && !strcmp(op_names[g.s[i]->at->w->fn->code[g.s[i]->at->ins].op], getenv("PH_IRHISB"))) fprintf(stderr, "b %u at %u np %u ins %u\n", g.s[i]->b ? g.s[i]->b->text : 9999, g.s[i]->at->id, g.s[i]->at->np, g.s[i]->at->ins);
-            if (getenv("PH_IRWHY")) fprintf(stderr, "%s %s:%u-%u peel %d %s: %u instructions, %u blocks, %u steps, %u nodes, %ld kbytes\n", name, f->name, l->start, l->end, peel, done ? "made" : g.why, g.nat, g.ns, g.steps, g.nn, (ftell(w.o) - start) / 1024);
+            if (getenv("PH_IRWHY")) fprintf(stderr, "%s %s:%u-%u peel %d %s (%s:%u %s): %u instructions, %u blocks, %u steps, %u nodes, %ld kbytes\n", name, f->name, l->start, l->end, peel, done ? "made" : g.why, g.at->w->fn->name, g.at->ins, op_names[g.at->w->fn->code[g.at->ins].op], g.nat, g.ns, g.steps, g.nn, (ftell(w.o) - start) / 1024);
             static int made; if (done && getenv("PH_IRMAX")) { if (made++ >= atoi(getenv("PH_IRMAX"))) done = false; else if (made == atoi(getenv("PH_IRMAX"))) fprintf(stderr, "last: %s %s:%u-%u peel %d\n", name, f->name, l->start, l->end, peel); }
 #endif
             fputs("#endif\n", w.o);
@@ -4032,7 +4049,7 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
         for (u32 fi = 0; fi < nfns; fi++) for (u32 i = 0; i < vm->fns[fi]->nloops; i++) {
             Loop *l = vm->fns[fi]->loops + i;
             if (!done[fi]) done[fi] = calloc(vm->fns[fi]->nloops, 1);
-            if (!l->nver || done[fi][i]) continue;
+            if (!aot_made(l) || done[fi][i]) continue;
             more = done[fi][i] = true;
             enter[fi][l->start] |= aot_region(vm, vm->fns[fi], l, num[fi], i);
         }
@@ -4067,7 +4084,7 @@ static void aot_write(Vm *vm, FILE *o, u32 nfns, u32 ntypes) { // functions and 
         Fn *f = vm->fns[fi];
         Loop *l = f->loops + i;
         for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made) {
-            for (u32 j = 0; j < f->nregs; j++) if (v->kinds[j] >> 8 && !ir_guessed(v->kinds[j] >> 8)) v->made = NULL; // gives it a name. Without, it is a type that only exists later
+            for (u32 j = 0; j < f->nregs; j++) if (v->kinds[j] >> 8 && !ir_guessed(v->kinds[j] >> 8)) v->kinds[j] = ANY; // gives it a name. Without, it is a type that only exists later
         }
     }
     for (u32 i = 1; i < ir_names.nn; i++) aot_name((int)i);
@@ -4150,10 +4167,13 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
             if (f->nmin == f->nparams && !f->ncap) f->exact = f->nparams | (f->refs ? REFS : 0);
             if (f == top.fn) for (u32 j = 0; j < u->nvars; j++) emit(&g, O_GET_K, j + 1, 0, constant(&g, str_lit(vm, u->vars[j])));
             list(&g, t->body);
+            bool end = !f->ncode || (base_op[f->code[f->ncode - 1].op] != O_RET && base_op[f->code[f->ncode - 1].op] != O_RETR); // can it get there?
+            for (u32 j = 0; j < f->ncode; j++) end |= jumps(f->code[j].op) && j + (u32)(int)(int16_t)f->code[j].a == f->ncode;
+            for (u32 j = 0; j < f->ntries; j++) end |= f->tries[j].target == f->ncode;
             u32 r = reserve(&g, 1);
-            if (f->ret) converted(&g, &(Node){.kind = N_LIT}, f->ret, r, r);
-            else emit(&g, O_MOV_K, r, 0, constant(&g, NIL));
-            emit(&g, f->refs ? O_RETR : O_RET, r, 0, 0);
+            if (end && f->ret) converted(&g, &(Node){.kind = N_LIT}, f->ret, r, r);
+            else if (end) emit(&g, O_MOV_K, r, 0, constant(&g, NIL));
+            if (end) emit(&g, f->refs ? O_RETR : O_RET, r, 0, 0);
             for (u32 j = 0; j < f->ncode; j++) f->code[j].fn = interp[f->code[j].op];
         }
         ok = true;
@@ -4270,7 +4290,7 @@ static bool run(Vm *vm, Fn *f) { // false: unhandled error in vm->err
     vm->failed = false;
 #if defined PH_JIT && !defined PH_AOT
     IRSHOW
-    for (Ins *pc = f->code; ir_all; ) if (!ir_step(vm, &r, &pc)) { if (pc) { pc->fn = interp[pc->op]; fprintf(stderr, "cannot: %s\n", op_names[pc->op]); exit(70); } goto ran; }
+    for (Ins *pc = f->code; ir_all; ) if (!ir_step(vm, &r, &pc, NULL)) { if (pc) { pc->fn = interp[pc->op]; fprintf(stderr, "cannot: %s\n", op_names[pc->op]); exit(70); } goto ran; }
 #endif
     f->code->fn(vm, r, f->code);
 ran:
@@ -4400,6 +4420,7 @@ int main(int argc, char **argv) {
         if (!o) { fprintf(stderr, "ph: cannot write %s\n", argv[i + 1]); return 73; }
         if (try && !run(vm, f)) fputs("ph: the run ended with an error\n", stderr);
         finish(vm);
+        dry_program(vm, f, nfns);
         aot_write(vm, o, nfns, ntypes);
         fclose(o);
         return 0;

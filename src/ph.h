@@ -167,7 +167,7 @@ struct Vm {
     struct Unit **units; u32 nunits;
     void **own; u32 nown;   // blocks that live as long as the VM
     Type *root;             // names that every file sees
-    Type *base[T_MEM];      // types of the values without one
+    Type *base[T_MEM + 1];  // types of the values without one. The last is null
     Str **ob; u32 nob;
     Ins halt;
     Value err; bool failed;

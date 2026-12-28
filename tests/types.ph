@@ -66,3 +66,5 @@ foreach ($x as $k => $v) echo $k, "=", $v, " "
 fn area($s: In) => $s.a * $s.b
 fn grow(ref $s: In) { $s.a++; $s.b++ }
 $plain = ["b" => 3, "a" => 2]; echo area($plain), area([4, 5]); grow(ref $x); echo json($x), "\n"
+memdef Plain { double x; }
+$lay: Plain = [1]; ob_start(); try { $lay.nope() } catch (Error $e) { $m = $e.message } ob_get_clean(); echo $m, "\n"

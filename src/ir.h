@@ -382,93 +382,53 @@ static u64 ir_pure(const Inst *i, const u64 *x, Mk mk) {
     return i->flag & NEGATE ? mk(IR_XOR, v, KK(1)) : v;
 }
 static i64 ir_hole(const Ins *in, u8 hole) { return hole == 'A' ? in->a * 16 : hole == 'B' ? in->b * 16 : hole == 'C' ? in->c * 16 : hole == 'J' ? (int16_t)in->a * 16 : 0; }
-static void ir_guess(Vm *vm, Fn *f, Ways *ways);
-static Vm *ir_guessing; // nothing was seen: see ir_guess
-static Past *ir_guesses, **ir_past = &ir_guesses; // of the version that is being made
+static void ir_guess(int op, Ways *w);
+static bool ir_guessing; // it was only tried: see dry_run
+static Past *ir_guesses, **ir_past = &ir_guesses, **ir_turn1; // of the version that is being made
+static bool ir_met(const Ways *w) { return w->set | w->way[0] | w->way[1] | w->way[2]; }
 static Ways *ir_seen(Fn *f, const Ins *pc) {
-    Past *s = *ir_past;
+    Past *s = *ir_past, *all = ir_guesses;
     while (s && s->f != f) s = s->next;
-    if (!s) { s = malloc(sizeof *s); *s = (Past){*ir_past, f, calloc(f->ncode, sizeof(Ways))}; *ir_past = s; if (ir_guessing) ir_guess(ir_guessing, f, s->w); }
-    return s->w + (pc - f->code);
+    if (!s) { s = malloc(sizeof *s); *s = (Past){*ir_past, f, calloc(f->ncode, sizeof(Ways))}; *ir_past = s; }
+    Ways *w = s->w + (pc - f->code);
+    if (!ir_guessing || dry.on) return w;
+    while (all && all->f != f) all = all->next;
+    if (!ir_met(w) && all) *w = all->w[pc - f->code];
+    if (!ir_met(w)) ir_guess(pc->op, w);
+    return w;
 }
-static u32 ir_news; // how many things were seen for the first time
-static void ir_went(Ways *w, int way) { u64 bit = 1ull << way % 64; ir_news += !(w->way[way / 64] & bit); w->way[way / 64] |= bit; }
-// Without having seen it run, what an instruction may do: what the C says is likely, and what does not have to call; and a variable that is always given
-// the same type has it.
-static u32 ir_type_of(Vm *vm, const Fn *f, const Ins *in, const u8 *t) { // of what it puts in register a. T_UNDEF: who knows; 255: that depends on what is not known yet
-    u32 op = base_op[in->op];
-    bool k = op != in->op;
-    u32 b = in->b < f->nregs ? t[in->b] : T_UNDEF, c = k ? f->k[in->c].t : in->c < f->nregs ? t[in->c] : T_UNDEF;
-    if (op == O_MOV || op == O_LIT) return c;
-    if (op == O_TAKE) return b;
-    if (op == O_AS) return k ? base_of(vm, vm->types[f->k[in->c].i]) : T_UNDEF;
-    if (op == O_BOOL || op == O_NOT || (op >= O_EQ && op <= O_GE)) return T_BOOL;
-    if (op >= O_AND && op <= O_SHR) return T_INT;
-    if (op >= O_ADD && op <= O_POW) return b == 255 || c == 255 ? 255 : (b != T_INT && b != T_FLT) || (c != T_INT && c != T_FLT) ? T_UNDEF : op != O_DIV && b == T_INT && c == T_INT ? T_INT : T_FLT;
-    return T_UNDEF;
-}
-static int ir_operand(const Code *c, int id, i64 *off) { // the hole of the register an address is in
-    for (u32 b = 0; b < c->nb; b++) for (u32 j = 0; j < c->b[b].n; j++) {
-        const Inst *i = c->b[b].i + j;
-        if (i->out != id || i->op != I_GEP || i->bits || i->a[1].id >= 0) continue;
-        *off += i->a[1].k;
-        return i->a[0].id == 1 ? i->a[1].hole : i->a[1].hole ? 0 : ir_operand(c, i->a[0].id, off);
-    }
-    return 0;
-}
-static void ir_guess(Vm *vm, Fn *f, Ways *ways) {
-    u8 t[f->nregs + 1];
-    memset(t, 255, sizeof t);
-    memset(t, T_UNDEF, f->nparams);
-    for (u32 i = 0; i < f->ncode && base_op[f->code[i].op] == O_AS; i++) t[f->code[i].b] = (u8)ir_type_of(vm, f, f->code + i, t); // declared
-    bool layouts = false; // they are where they are declared
-    for (u32 i = 0; i < f->ncode; i++) layouts |= f->code[i].op == O_AS_K && vm->types[f->k[f->code[i].c].i]->ct;
+static void ir_went(Ways *w, int way) { w->way[way / 64] |= 1ull << way % 64; }
+// Of an instruction that was never seen, the ways it may take: what the C says is likely, and what does not have to call.
+static void ir_guess(int op, Ways *w) {
+    Code *c = ir_code(op);
+    if (!c) return;
+    bool calls[c->nb];
+    memset(calls, 0, sizeof calls);
     for (bool more = true; more; ) {
         more = false;
-        for (u32 i = 0; i < f->ncode; i++) for (u32 r = 0; r < f->nregs; r++) if (ir_writes(f->code + i, r, f)) {
-            u32 now = ir_type_of(vm, f, f->code + i, t), both = now == 255 || now == t[r] ? t[r] : t[r] == 255 ? now : T_UNDEF;
-            if (both != t[r]) { t[r] = (u8)both; more = true; }
+        for (u32 b = c->nb; b--; ) if (!calls[b]) {
+            const Block *x = c->b + b;
+            const Inst *last = x->i + x->n - 1;
+            bool y = last->op == I_BR ? calls[last->a[1].k] && calls[last->a[2].k] : last->op == I_JMP && calls[last->a[0].k];
+            for (u32 j = 0; j < x->n; j++) y |= x->i[j].op == I_CALL && strcmp(x->i[j].fn, "ph_free");
+            more |= calls[b] = y;
         }
     }
-    for (u32 n = 0; n < f->ncode; n++) {
-        const Ins *in = f->code + n;
-        Code *c = ir_code(in->op);
-        if (!c) continue;
-        bool calls[c->nb];
-        memset(calls, 0, sizeof calls);
-        for (bool more = true; more; ) {
-            more = false;
-            for (u32 b = c->nb; b--; ) if (!calls[b]) {
-                const Block *x = c->b + b;
-                const Inst *last = x->i + x->n - 1;
-                bool y = last->op == I_BR ? calls[last->a[1].k] && calls[last->a[2].k] : last->op == I_JMP && calls[last->a[0].k];
-                for (u32 j = 0; j < x->n; j++) y |= x->i[j].op == I_CALL && strcmp(x->i[j].fn, "ph_free");
-                more |= calls[b] = y;
-            }
-        }
-        for (u32 b = 0; b < c->nb; b++) for (u32 j = 0; j < c->b[b].n; j++) {
-            const Inst *i = c->b[b].i + j;
-            if (i->mark < 0) continue;
-            i64 off = 0;
-            if (i->op == I_SELECT) { ir_went(ways + n, i->mark); ir_went(ways + n, i->mark + 1); }
-            else if (i->op == I_BR) for (int side = 0; side < 2; side++) {
-                if (!side && !layouts && j && i[-1].op == IR_EQ && i[-1].out == i->a[0].id && i[-1].a[1].id < 0 && !(i[-1].flag & NEGATE) && (i[-1].a[1].k == T_MEM || i[-1].a[1].k == T_UNDEF)) continue;
-                if (!(i->cls >> side & 1) && (!calls[i->a[1 + side].k] || calls[i->a[2 - side].k])) ir_went(ways + n, i->mark + side);
-            }
-            else if (i->op == I_LOAD && i->cls == C_TAG) {
-                int hole = ir_operand(c, i->a[0].id, &off);
-                u32 r = hole == 'A' ? in->a : hole == 'B' ? in->b : in->c;
-                if (hole && off == 8 && r < f->nlocals && t[r] < T_MEM && t[r] != T_UNDEF && t[r] != T_NULL) { ways[n].set |= 1u << i->mark; ways[n].val[i->mark] = t[r]; }
-            }
+    for (u32 b = 0; b < c->nb; b++) for (u32 j = 0; j < c->b[b].n; j++) {
+        const Inst *i = c->b[b].i + j;
+        if (i->op == I_SELECT) { ir_went(w, i->mark); ir_went(w, i->mark + 1); }
+        else if (i->op == I_BR) for (int side = 0; side < 2; side++) {
+            if (!side && j && i[-1].op == IR_EQ && i[-1].out == i->a[0].id && i[-1].a[1].id < 0 && !(i[-1].flag & NEGATE) && (i[-1].a[1].k == T_MEM || i[-1].a[1].k == T_UNDEF)) continue; // only if one comes by
+            if (!(i->cls >> side & 1) && (!calls[i->a[1 + side].k] || calls[i->a[2 - side].k])) ir_went(w, i->mark + side);
         }
     }
 }
-static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and remembers what it saw. False: the program ends, or it cannot
+static bool ir_step(Vm *vm, Value **r, Ins **pc, Ways *seen) { // runs an instruction and notes what it sees, there or in ir_past. False: the program ends, or it cannot
     if ((*pc)->op == O_HALT) { *pc = NULL; return false; } // there is no function around it
     Code *c = ir_code((*pc)->op);
     Ins *in = *pc;
     if (!c) return false;
-    Ways *seen = ir_seen(FRAME(*r)->fn, in);
+    if (!seen) seen = ir_seen(FRAME(*r)->fn, in);
     u64 v[c->nv], x[8], phi[16];
     v[0] = (u64)vm; v[1] = (u64)*r; v[2] = (u64)in;
 #define GET_(arg) ((arg).id >= 0 ? v[(arg).id] : (u64)((arg).k + ir_hole(in, (arg).hole)))
@@ -490,8 +450,8 @@ static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and re
                 else memcpy(&z, p, i->bits / 8);
                 v[i->out] = z;
                 if (i->mark < 0) continue;
-                if (!(seen->set >> i->mark & 1)) { seen->set |= 1u << i->mark; seen->val[i->mark] = z; ir_news++; }
-                else if (seen->val[i->mark] != z && !(seen->many >> i->mark & 1)) { seen->many |= 1u << i->mark; ir_news++; }
+                if (!(seen->set >> i->mark & 1)) { seen->set |= 1u << i->mark; seen->val[i->mark] = z; }
+                else if (seen->val[i->mark] != z) seen->many |= 1u << i->mark;
             } else if (i->op == I_STORE) {
                 if (i->bits == 32 && i->flag & REAL) *(float *)x[1] = (float)ir_double(x[0]);
                 else memcpy((void *)x[1], x, i->bits / 8);
@@ -512,6 +472,173 @@ static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and re
             }
         }
     }
+}
+// ---- A dry run, for an executable made without running the program. Every instruction is executed, by the same C, in the order they are written and not
+// in that in which they would run, on the values that come by; then again, now and then jumping, as long as a loop shows something new. What it does is noted
+// as if it had run: the types, the shape of records, which function a name is. Nothing gets out: what would touch the world is not called, and a value that
+// nobody can know is T_UNDEF. A wrong guess costs speed, never the result.
+typedef struct Try_ { struct Try_ *up; Fn *f; Version **in; bool *again; } Try_; // a function that is being tried. in: for each region the version it is in. again: after its first turn
+static struct { Try_ *top; struct { Value gives, made; u32 times; u8 *met; } *f; u32 n, steps, news, chance; Value lost; } tries; // of each function: a result, a closure of it, how many times it was tried, the instructions it went through
+enum { TRY_STEPS = 200000, TRY_TIMES = 16, TRY_UP = 4 };
+static bool unknown(const Value *v) { return v->t == T_UNDEF && !v->i; }
+static bool dry_chance(void) { return (tries.chance = tries.chance * 1103515245 + 12345) >> 16 & 1; }
+static bool dry_add(Ways *to, const Ways *w) { // is there anything new?
+    Ways old = *to;
+    for (u32 i = 0; i < 3; i++) to->way[i] |= w->way[i];
+    for (u32 i = 0; i < 14; i++) if (w->set >> i & 1) {
+        if (!(to->set >> i & 1)) to->val[i] = w->val[i];
+        if (to->val[i] != w->val[i] || w->val[i] == T_UNDEF) to->many |= 1u << i;
+        to->set |= 1u << i;
+    }
+    to->many |= w->many;
+    return memcmp(&old, to, sizeof old);
+}
+static void dry_note(Fn *f, const Ins *in, const Ways *seen) { // for the regions it is in, and for who does not know in which
+    ir_past = &ir_guesses;
+    tries.news += dry_add(ir_seen(f, in), seen);
+    int up = TRY_UP;
+    for (Try_ *t = tries.top; t && up--; t = t->up) for (u32 j = 0; j < t->f->nloops; j++) if (t->in[j]) {
+        ir_past = &t->in[j]->first; tries.news += dry_add(ir_seen(f, in), seen);
+        if (t->again[j]) { ir_past = &t->in[j]->past; tries.news += dry_add(ir_seen(f, in), seen); }
+    }
+}
+static Version *dry_version(Fn *f, Loop *l, Value *r, Version *in) { // in: where it already is
+    u64 kinds[f->nregs];
+    bool *alive = ir_alive(f, l->start);
+    for (u32 i = 0; i < f->nregs; i++) kinds[i] = !alive[i] || unknown(r + i) ? ANY : ir_kind(r + i);
+    if (in) for (u32 i = 0; i < f->nregs; i++) if (in->kinds[i] < VARIES && (kinds[i] & 15) != (in->kinds[i] & 15)) in->kinds[i] = VARIES; // an array of another kind is for another version
+    for (Version *v = l->ver; v < l->ver + l->nver; v++) {
+        u32 i = 0;
+        while (i < f->nregs && (v->kinds[i] == VARIES || v->kinds[i] == kinds[i])) i++;
+        if (i == f->nregs) return v;
+    }
+    if (l->nver == 4 || (l->nver && !l->ver->dry)) return NULL; // it did run
+    l->ver[l->nver] = (Version){.dry = true, .kinds = memcpy(malloc(sizeof kinds), kinds, sizeof kinds)};
+    return l->ver + l->nver++;
+}
+static void dry_room(Vm *vm) { // running may load files, that have functions
+    tries.f = realloc(tries.f, vm->nfns * sizeof *tries.f);
+    memset(tries.f + tries.n, 0, (vm->nfns - tries.n) * sizeof *tries.f);
+    while (tries.n < vm->nfns) tries.f[tries.n++].gives.t = T_UNDEF;
+}
+static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then returns
+    Fn *f = FRAME(vm->r)->fn;
+    u32 nregs = f->nregs, id = f->id;
+    if (id >= tries.n) dry_room(vm);
+    if (!f->loops) loops_find(f);
+    if (!tries.f[id].met) tries.f[id].met = calloc(f->ncode, 1);
+    tries.f[id].times++;
+    Version *in[f->nloops];
+    u32 news[f->nloops], quiet[f->nloops];
+    bool again[f->nloops];
+    memset(in, 0, sizeof in); memset(again, 0, sizeof again); memset(news, 0, sizeof news); memset(quiet, 0, sizeof quiet);
+    for (u32 j = f->nlocals; j < nregs; j++) vm->r[j] = (Value){.t = T_UNDEF}; // there may be anything
+    Try_ t = {tries.top, f, in, again};
+    tries.top = &t;
+    for (u32 i = 0, next; i < f->ncode; i = next) {
+        Ins *p = f->code + i, *pc = p;
+        Value *r = vm->r, *a = r + p->a, *b = r + p->b, *c = r + p->c;
+        u32 op = base_op[p->op], to = jumps(p->op) ? i + (u32)(int)(int16_t)p->a : i + 1, base = (u32)(r - vm->stack);
+        bool k = op != p->op, call = op == O_CALL || op == O_CALLR || op == O_TCALL, leaves = op == O_RET || op == O_RETR || op == O_TCALL, out = false;
+        for (u32 j = 0; j < f->nloops; j++) {
+            Loop *l = f->loops + j;
+            bool inside = i >= l->start && i <= l->end;
+            if (!inside && !l->once) in[j] = NULL; else if (i == l->start && (!l->once || !i)) { again[j] = in[j]; in[j] = dry_version(f, l, r, in[j]); }
+            out |= !l->once && inside && to > l->end;
+        }
+        // Where to go after it.
+        next = i + 1;
+        Loop *l = to <= i ? loop_find(f, f->code + to) : NULL;
+        if (l) {
+            u32 j = (u32)(l - f->loops);
+            if (news[j] != tries.news) quiet[j] = 0; else quiet[j]++;
+            news[j] = tries.news;
+            if (quiet[j] < 2 && tries.steps < TRY_STEPS) next = to;
+        } else if (to > i + 1 && !out && ((tries.f[id].met[i] && dry_chance()) || (op == O_JMP && to == i + 2 && f->code[i + 1].op == O_CALL))) next = to; // the last is that of METHOD
+        tries.f[id].met[i] = 1;
+        if (op == O_THROW) continue;
+        // On what nobody knows it does nothing, unless it only moves it.
+        bool gives = ir_writes(p, p->a, f) || call || op == O_AS || op == O_IS || op == O_ISA || op == O_LPOP, lost, note = true;
+        if (call) lost = !k && (unknown(c) || c->t != T_FN);
+        else if (op == O_METHOD) lost = unknown(b + 2);
+        else if (op == O_MOV || op == O_TAKE || op == O_FREE || op == O_LIT || op == O_FILL || op == O_PUSH || op == O_CLOSURE || leaves) lost = false;
+        else if (op == O_AS) { if (unknown(b)) { b->t = T_NULL; note = false; } lost = false; }
+        else lost = (ir_reads(p, p->a, f) && !jumps(p->op) && op < O_LREF && unknown(a)) || (ir_reads(p, p->b, f) && unknown(b)) || (!k && op != O_LPUT && ir_reads(p, p->c, f) && unknown(c)) || ((op == O_FE || op == O_FKEY) && unknown(b + 1)) || (op > O_LREF && op <= O_LPOP && vm->ref && unknown(vm->ref));
+        if (op == O_LREF && unknown(a)) lost = true;
+        Fn *f2 = call ? (k ? f->k + p->c : c)->t == T_FN ? (k ? f->k + p->c : c)->f->fn : NULL : NULL;
+        if (f2 && f2->id >= tries.n) dry_room(vm);
+        if (f2 && f2->code && (tries.f[f2->id].times >= TRY_TIMES || tries.steps >= TRY_STEPS)) { // enough
+            for (u32 j = 0; j < p->b; j++) if (op != O_CALLR || !IS_REF(f2, j)) leave(vm, a + 2 + j);
+            a[1].t = T_NULL;
+            if (op != O_TCALL) set(vm, a, copy(tries.f[f2->id].gives));
+            continue;
+        }
+        Value *q = r;
+        if (leaves && !lost) { // on a copy of the frame, there may be more to see in this one
+            q = r + nregs + 2;
+            if (q + nregs > vm->top) lost = true;
+            else { for (u32 j = 0; j < nregs; j++) q[j] = share(r + j); *FRAME(q) = (Frame){f, &vm->halt, f->k, nregs + 2, FRAME(r)->nargs}; vm->r = q; }
+        }
+        if (op == O_GET && !k && !lost && b->t == T_ARR && c->t == T_INT && b->a->count && !b->a->names) { Str *s; Value *v = arr_at(b->a, c->i, NULL); if (!v) { i64 first = key_of(b->a, 0, &s); if (!s) c->i = first; } } // one that is there
+        dry.failed = false;
+#ifdef PH_IRDEBUG
+        if (getenv("PH_IRTRY")) fprintf(stderr, "%s:%u %s ...\n", f->name, i, op_names[p->op]);
+#endif
+        if (op == O_METHOD && !lost) { Value self = copy(b[2]); ir_step(vm, &q, &pc, &(Ways){0}); lost = dry.failed; q = vm->r; pc = p; set(vm, b + 2, self); } // the second time it is found at once
+        Value *of = lost || !k ? NULL : op == O_GET ? b : op == O_METHOD ? b + 2 : op == O_LIDX ? vm->ref : NULL;
+        if (of) named(of, f->k + p->c); // so is a key
+        if (!lost) {
+            Ways seen = {0};
+            tries.steps++;
+            for (Value *top = NULL; !lost && top != vm->top; ) { top = vm->top; lost = !ir_step(vm, &q, &pc, &seen) || dry.failed; } // again if the stack grew
+            if (jumps(p->op) && op != O_METHOD && op != O_JARG) ir_guess(p->op, &seen); // it may go either way
+            if (!lost && note) dry_note(f, p, &seen);
+        }
+#ifdef PH_IRDEBUG
+        if (getenv("PH_IRTRY")) fprintf(stderr, "%*s%s:%u %s%s a %u b %u c %u\n", (int)tries.steps % 1, "", f->name, i, op_names[p->op], lost ? dry.failed ? " FAILED" : " lost" : "", r[p->a < nregs ? p->a : 0].t, b->t, k ? f->k[p->c].t : c->t);
+#endif
+        if (!lost && call && f2->code) dry_run(vm);
+        r = vm->r = vm->stack + base; a = r + p->a; b = r + p->b; c = r + p->c;
+        if (leaves) {
+            Value v = r[nregs];
+            if (!lost && !unknown(&v) && (unknown(&tries.f[id].gives) || dry_chance())) { drop(vm, tries.f[id].gives); tries.f[id].gives = v; }
+            r[nregs].t = r[nregs + 1].t = T_NULL;
+            for (u32 j = 0; r + 2 * nregs + 2 <= vm->top && j < nregs; j++) leave(vm, r + nregs + 2 + j); // what RETR leaves
+            continue;
+        }
+        if (lost) {
+            Value none = {.t = T_UNDEF};
+            if (op == O_METHOD) b->i = 0, b->t = T_UNDEF;
+            else if (op == O_FE) { set(vm, c, none); set(vm, b + 1, none); }
+            else if (gives) set(vm, a, none);
+            else if (op >= O_LREF && op <= O_LPOP) { tries.lost = none; vm->ref = &tries.lost; }
+        } else if (op == O_METHOD || op == O_JARG || op == O_JNN) next = (u32)(pc - f->code);
+        else if (op == O_FE && !b[1].i) { set(vm, c, (Value){.t = T_UNDEF}); set(vm, b + 1, (Value){.t = T_UNDEF}); } // it is empty
+        else if (op == O_CLOSURE) set(vm, &tries.f[a->f->fn->id].made, copy(*a));
+    }
+    tries.top = t.up;
+    Value *r = vm->r;
+    for (u32 i = 0; i < nregs; i++) if (!IS_REF(f, i)) leave(vm, r + i);
+    r[-2] = copy(tries.f[id].gives); r[-1].t = T_NULL;
+    vm->r = r - FRAME(r)->delta;
+}
+static void dry_program(Vm *vm, Fn *main, u32 nfns) {
+    dry.on = ir_guessing = true;
+    dry_room(vm);
+    GROW(vm, vm->ob, vm->nob);
+    vm->ob[vm->nob++] = vm->out; vm->out = str_new(vm, "", 0);
+    for (u32 i = 0; i <= 2 * nfns; i++) { // the program, then the closures it made and did not call, then what nobody called
+        Fn *f = i ? vm->fns[(i - 1) % nfns] : main;
+        Value *r = vm->stack + 2, *made = &tries.f[f->id].made;
+        if (!f->code || tries.f[f->id].times || !strcmp(f->file, "prelude") || (i && i <= nfns && made->t != T_FN)) continue;
+        for (u32 j = 0; j < f->nregs; j++) r[j] = (Value){.t = i && j < f->nparams ? T_UNDEF : T_NULL};
+        for (u32 j = 0; made->t == T_FN && j < f->ncap; j++) r[f->cap[j].to] = copy(made->f->cap[j]);
+        *FRAME(r) = (Frame){f, &vm->halt, f->k, 0, f->nparams};
+        vm->r = r;
+        dry_run(vm);
+    }
+    drop(vm, STR(vm->out)); vm->out = vm->ob[--vm->nob];
+    dry.on = false;
 }
 // ---- Optimizer
 // Rules. 1: variables, arrays, fields are memory, and what is known of it is not read again. 2: what is known follows the ways, and where
@@ -540,6 +667,13 @@ static struct {
     State *last;
     State now; Fact m[FACTS + 8]; Know k[KNOWS + 8];
 } g;
+static Ways *ir_ways(const At *a) { // seen by an instruction, in the turn it is in
+    Past **past = ir_past;
+    if (ir_turn1 && (g.l->once || !g.peel || a->path[1] == 1)) ir_past = ir_turn1;
+    Ways *w = ir_seen(a->w->fn, a->w->fn->code + a->ins);
+    ir_past = past;
+    return w;
+}
 static bool ir_fail(const char *why) { if (g.ok) g.why = why; return g.ok = false; }
 enum { ROOM = 1 << 18 };
 static struct { void **mem; u32 n; } ir_kept; // memory of the last time: new pages cost more than the work done in them
@@ -1106,7 +1240,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     if (ir_isk(base) && N(base).a) { // constants and functions do not change. A number is no address: we are where it never goes
         if (cls != C_RC && cls != C_CHAIN && cls != C_INS) return ir_as(ir_constant(base, off, size, cls), real);
         if (cls == C_CHAIN && i->mark >= 0) { // where a key was found the last time: any number will do, what is there is looked at
-            Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
+            Ways *w = ir_ways(g.at);
             if (w->set >> i->mark & 1 && !(w->many >> i->mark & 1)) return ir_num((i64)w->val[i->mark]);
         }
     }
@@ -1128,7 +1262,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     int v = ir_node(IR_OUT, real, (int)g.spot->id, n, cls == C_ARRV || cls == C_ELEM ? (i64)base << 32 | size : size, size == 4 && real ? 64 : size * 8, cls);
     ir_eff((Eff){.op = E_LOAD, .size = (u8)size, .real = real, .cls = (u8)cls, .out = v, .a = base, .off = off});
     if (i->mark >= 0 && !s->spent) {
-        Ways *w = ir_seen(g.at->w->fn, g.at->w->fn->code + g.at->ins);
+        Ways *w = ir_ways(g.at);
         int k = w->set >> i->mark & 1 && !(w->many >> i->mark & 1) ? (cls == C_NAMES ? ir_guessed_names : ir_guessed)(w->val[i->mark]) : 0;
         if (k) { // always the same: checked once, then it is a number
             ir_eff((Eff){.op = E_GUARD, .a = MK(IR_EQ, v, k), .want = 1, .at = g.at->first});
@@ -1195,7 +1329,7 @@ static void ir_way(u32 side, u32 bi, bool open) { // to another block of the sam
             while (p.np > p.own && p.path[p.np - 2] < head) p.np -= 2;
             if (p.np == p.own || p.path[p.np - 2] != head) { if (p.np + 2 > PATH) { ir_fail("too deep"); return; } p.path[p.np++] = head; p.path[p.np++] = 0; }
             if (++p.path[p.np - 1] > 64) {
-                if ((g.again = ir_guessing)) memset(ir_seen(a->w->fn, a->w->fn->code + a->ins)->way, 0, sizeof(((Ways *)0)->way)); // who knows how long it is: then the region ends here
+                if ((g.again = ir_guessing)) memset(ir_ways(a)->way, 0, sizeof(((Ways *)0)->way)); // who knows how long it is: then the region ends here
                 ir_fail("a long loop in an operation");
                 return;
             }
@@ -1218,7 +1352,7 @@ static bool ir_inner(const At *a) { // is it in a loop that has no others inside
     return false;
 }
 static bool ir_spared(At *a) { // can this instruction do without calling C, knowing what is known here?
-    const Ways *w = ir_seen(a->w->fn, a->w->fn->code + a->ins);
+    const Ways *w = ir_ways(a);
     bool met[128] = {true};
     for (bool more = true; more; ) {
         more = false;
@@ -1323,7 +1457,7 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
         Fn *f = i >= 0 && ir_isk(g.now.m[i].val) ? (Fn *)(uintptr_t)N(g.now.m[i].val).k : NULL;
         u32 again = 0;
         for (Win *p = w; p; p = p->up) again += p->fn == f;
-        if (f && in == f->code && (a->callee || (w->depth < 6 && (!ir_guessing || (!again && g.nat < 60)) && (!again || (g.peel && again < 3 && g.nat < 150))))) {
+        if (f && in == f->code && (a->callee || (w->depth < 6 && (!again || (g.peel && again < 3 && g.nat < 150))))) {
             from = NULL;
             to = a->callee;
             if (!to || to->fn != f || to->base != off) { to = a->callee = ir_room(sizeof *to); *to = (Win){f, w, a, off, w->depth + 1}; }
@@ -1383,7 +1517,7 @@ static void ir_block(Spot *s) {
         else if (i->op == I_BR || i->op == I_SELECT) {
             int c = x[0], flip = 0;
             while (N(c).op == IR_XOR && ir_isk(N(c).b) && N(N(c).b).k == 1) { c = ir_look(N(c).a); flip ^= 1; }
-            u64 *w = ir_seen(a->w->fn, a->w->fn->code + a->ins)->way;
+            u64 *w = ir_ways(a)->way;
             bool t = w[i->mark / 64] >> i->mark % 64 & 1, f = w[(i->mark + 1) / 64] >> (i->mark + 1) % 64 & 1;
             if (g.now.spent) t = f = true;
             if (ir_isk(c)) f = !(t = (N(c).k != 0) ^ flip);
