@@ -1389,15 +1389,12 @@ typedef struct Node Node;
 enum { N_LIT, N_VAR, N_REG, N_ARR, N_IDX, N_BIN, N_NOT, N_ASSIGN, N_INC, N_AND, N_OR, N_COAL, N_TERN, N_CALL, N_FN, N_ISSET,
        N_STATE, N_IS, N_UNIT, S_AS, S_EXPR, S_ECHO, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_RETURN, S_BREAK, S_CONTINUE, S_BLOCK, S_TRY, S_THROW, S_UNSET };
 // Children in a, b, c, d; lists linked by next. op: operation, variable slot or another integer.
-struct Node { u8 kind; bool post, sure; int op; u32 line; Node *a, *b, *c, *d, *next; Value v; Fn *fn; const char *name; };
+struct Node { u8 kind; bool post; int op; u32 line; Node *a, *b, *c, *d, *next; Value v; Fn *fn; const char *name; };
 
 typedef struct Scope { // function being parsed
     struct Scope *up;
     Fn *fn;
-    const char **names; u32 nnames;
-    bool *assigned; u32 *line;
-    Type **types;            // declared with $x: T
-    bool *sure; int nest;    // and not inside a block, deeper than nest: from there on it is always a T
+    struct { const char *name; u32 line; bool assigned; Type *type; } *vars; u32 nvars; // type: declared with $x: T
     bool method, writes;     // $this is the first parameter; it is modified
 } Scope;
 // A file, loaded once. Its variables come from whoever includes it, as an array in register 0.
@@ -1555,32 +1552,21 @@ static Node *literal(Parser *p, Value v) { // takes ownership of v
 }
 
 static int local_find(Scope *s, const char *name, u32 len) {
-    for (u32 i = 0; i < s->nnames; i++) if (strlen(s->names[i]) == len && !memcmp(s->names[i], name, len)) return (int)i;
+    for (u32 i = 0; i < s->nvars; i++) if (strlen(s->vars[i].name) == len && !memcmp(s->vars[i].name, name, len)) return (int)i;
     return -1;
 }
 static int local(Parser *p, const char *name, u32 len) {
     Scope *s = p->scope;
     int i = local_find(s, name, len);
     if (i >= 0) return i;
-    if (s->nnames >= 30000) fail(p, p->tline, "too many variables");
+    if (s->nvars >= 30000) fail(p, p->tline, "too many variables");
     char *copy = alloc(p, len + 1);
     memcpy(copy, name, len);
-    if (!(s->nnames & (s->nnames - 1))) { // doubles at every power of two
-        u32 cap = s->nnames ? s->nnames * 2 : 1;
-        const char **names = alloc(p, cap * sizeof *names); bool *as = alloc(p, cap); u32 *line = alloc(p, cap * sizeof *line);
-        Type **types = alloc(p, cap * sizeof *types);
-        bool *sure = alloc(p, cap);
-        if (s->nnames) {
-            memcpy(sure, s->sure, s->nnames);
-            memcpy(types, s->types, s->nnames * sizeof *types);
-            memcpy(names, s->names, s->nnames * sizeof *names); memcpy(as, s->assigned, s->nnames);
-            memcpy(line, s->line, s->nnames * sizeof *line);
-        }
-        s->names = names; s->assigned = as; s->line = line; s->types = types; s->sure = sure;
-    }
-    s->names[s->nnames] = copy;
-    s->line[s->nnames] = p->tline;
-    return (int)s->nnames++;
+    u32 size = s->nvars * sizeof *s->vars;
+    if (!(s->nvars & (s->nvars - 1))) s->vars = memcpy(alloc(p, size * 2 + sizeof *s->vars), s->vars ? (void *)s->vars : "", size); // doubles at every power of two
+    s->vars[s->nvars].name = copy;
+    s->vars[s->nvars].line = p->tline;
+    return (int)s->nvars++;
 }
 static Node *var_node(Parser *p, const char *name, u32 len) { // a local, or a state of the file if no scope around has it
     Node *n = node(p, N_VAR, NULL, NULL);
@@ -1594,7 +1580,7 @@ static Node *var_node(Parser *p, const char *name, u32 len) { // a local, or a s
         if (v) { n->kind = N_STATE; n->op = (int)v->i; return n; }
     }
     n->op = local(p, name, len);
-    n->sure = p->scope->sure[n->op];
+
     return n;
 }
 static Node *variable(Parser *p) {
@@ -1612,7 +1598,7 @@ static void lvalue(Parser *p, Node *n) { // checks that it can be assigned and m
     n = root(n);
     if (n->kind == N_STATE) return;
     if (n->kind != N_VAR) fail(p, n->line, "this expression cannot be assigned");
-    p->scope->assigned[n->op] = true;
+    p->scope->vars[n->op].assigned = true;
     if (n->op == 0) p->scope->writes = true;
 }
 static Node *expr(Parser *p, int min);
@@ -2407,25 +2393,25 @@ NATIVE(cstr) { // the text at an address that C returned
 // Links the variables the inner function uses and the outer one owns: copied by value.
 static void capture(Parser *p, Scope *in) {
     Scope *out = in->up;
-    for (u32 i = in->fn->nparams; out && i < in->nnames; i++) {
+    for (u32 i = in->fn->nparams; out && i < in->nvars; i++) {
         bool known = false;
         for (Scope *s = out; s && !known; s = s->up) {
-            int j = local_find(s, in->names[i], (u32)strlen(in->names[i]));
-            known = j >= 0 && s->assigned[j];
-            if (known && !in->types[i]) in->types[i] = s->types[j];
+            int j = local_find(s, in->vars[i].name, (u32)strlen(in->vars[i].name));
+            known = j >= 0 && s->vars[j].assigned;
+            if (known && !in->vars[i].type) in->vars[i].type = s->vars[j].type;
             if (!s->up && p->unit->loose && s->fn == p->unit->main->fn) known = true; // it may come from whoever includes the file
         }
         if (!known) continue;
         Fn *f = in->fn;
         GROW(p->vm, f->cap, f->ncap);
-        f->cap[f->ncap++] = (Cap){(u16)local(p, in->names[i], (u32)strlen(in->names[i])), (u16)i};
-        in->assigned[i] = true;
+        f->cap[f->ncap++] = (Cap){(u16)local(p, in->vars[i].name, (u32)strlen(in->vars[i].name)), (u16)i};
+        in->vars[i].assigned = true;
     }
 }
 static void scope_end(Parser *p, Scope *s, Node *body) {
     bool loose = p->unit->loose && s->fn == p->unit->main->fn;
-    for (u32 i = 0; i < s->nnames && !loose; i++)
-        if (!s->assigned[i]) fail(p, s->line[i], "variable $%s is never assigned", s->names[i]);
+    for (u32 i = 0; i < s->nvars && !loose; i++)
+        if (!s->vars[i].assigned) fail(p, s->vars[i].line, "variable $%s is never assigned", s->vars[i].name);
     GROW(p->vm, p->todo, p->ntodo);
     p->todo[p->ntodo++] = (Todo){*s, body};
 }
@@ -2435,10 +2421,10 @@ static Node *function(Parser *p, const char *name, bool closure, bool method) {
     Node *n = node(p, N_FN, NULL, NULL), *first = NULL, **tail = &first;
     int depth = p->depth;
     p->scope = &s;
-    s.nest = p->nest + 1;
+
     p->depth = 1;
     expect(p, '(');
-    if (method) { local(p, "this", 4); s.assigned[0] = true; s.fn->nparams = s.fn->nmin = 1; }
+    if (method) { local(p, "this", 4); s.vars[0].assigned = true; s.fn->nparams = s.fn->nmin = 1; }
     while (p->tok != ')') {
         bool ref = eat_word(p, "ref");
         if (p->tok != T_VAR) unexpected(p, "a variable");
@@ -2446,21 +2432,21 @@ static Node *function(Parser *p, const char *name, bool closure, bool method) {
         if (local_find(&s, p->at, p->len) >= 0) fail(p, v->line, "duplicate parameter");
         v->op = local(p, p->at, p->len);
         next(p);
-        s.assigned[v->op] = true;
+        s.vars[v->op].assigned = true;
         s.fn->nparams++;
         if (ref && v->op >= 64) fail(p, v->line, "too many parameters before a ref one");
         if (ref) s.fn->refs |= 1ull << v->op;
-        if (eat(p, ':')) s.types[v->op] = type_name(p);
+        if (eat(p, ':')) s.vars[v->op].type = type_name(p);
         if (!ref && eat(p, '=')) {
             optional = true;
             Node *d = node(p, N_ASSIGN, v, expr(p, 0));
             d->post = true; // default value
             Node *st = node(p, S_EXPR, d, NULL);
             *tail = st; tail = &st->next;
-            if (s.nnames != s.fn->nparams) fail(p, v->line, "a default value cannot use other variables");
+            if (s.nvars != s.fn->nparams) fail(p, v->line, "a default value cannot use other variables");
         } else if (optional) fail(p, v->line, "required parameter after an optional one");
         else s.fn->nmin++;
-        if (s.types[v->op]) { Node *as = node(p, S_AS, NULL, NULL); as->op = v->op; *tail = as; tail = &as->next; s.sure[v->op] = true; }
+        if (s.vars[v->op].type) { Node *as = node(p, S_AS, NULL, NULL); as->op = v->op; *tail = as; tail = &as->next; }
         if (!eat(p, ',')) break;
     }
     expect(p, ')');
@@ -2543,12 +2529,11 @@ static Node *quoted(Parser *p) { // the current token is the quote; reads up to 
                 e = var_node(p, p->at, p->len);
                 s = after - 1;
             } else {
-                int depth = p->depth;
-                p->depth = 1;
+                p->depth++;
                 next(p);
                 e = expr(p, 0);
                 if (p->tok != '}') unexpected(p, "}");
-                p->depth = depth;
+                p->depth--;
                 s = p->at;
             }
             n = binary(p, O_CONCAT, n, e);
@@ -2577,8 +2562,7 @@ static Node *quoted(Parser *p) { // the current token is the quote; reads up to 
 }
 static Node *array(Parser *p) {
     Node *n = node(p, N_ARR, NULL, NULL), **tail = &n->a;
-    int depth = p->depth;
-    p->depth = 1;
+    p->depth++;
     next(p);
     while (p->tok != ']') {
         Node *item = node(p, N_ARR, NULL, expr(p, 0)); // a key, b value
@@ -2586,26 +2570,26 @@ static Node *array(Parser *p) {
         *tail = item; tail = &item->next;
         if (!eat(p, ',')) break;
     }
-    p->depth = depth;
+    p->depth--;
     expect(p, ']');
     return n;
 }
 static Node *include(Parser *p, bool loose);
+static Node *paren(Parser *p) { // ( expression )
+    p->depth++;
+    expect(p, '(');
+    Node *n = expr(p, 0);
+    p->depth--;
+    expect(p, ')');
+    return n;
+}
 static Node *primary(Parser *p) {
     Node *n;
     if (p->tok == T_VAR) return variable(p);
     if (p->tok == T_LIT) { n = literal(p, p->lit); next(p); return n; }
     if (p->tok == T_QUOTE) return quoted(p);
     if (p->tok == '[') return array(p);
-    if (p->tok == '(') {
-        int depth = p->depth;
-        p->depth = 1;
-        next(p);
-        n = expr(p, 0);
-        p->depth = depth;
-        expect(p, ')');
-        return n;
-    }
+    if (p->tok == '(') return paren(p);
     if (p->tok != T_NAME) unexpected(p, "an expression");
     if (eat_word(p, "true")) return literal(p, BOOL(1));
     if (eat_word(p, "false")) return literal(p, BOOL(0));
@@ -2614,10 +2598,8 @@ static Node *primary(Parser *p) {
     if (eat_word(p, "include")) return include(p, true);
     if (is(p, "isset") || is(p, "empty")) {
         bool isset = is(p, "isset");
-        next(p); expect(p, '(');
-        n = node(p, isset ? N_ISSET : N_NOT, expr(p, 0), NULL);
-        expect(p, ')');
-        return n;
+        next(p);
+        return node(p, isset ? N_ISSET : N_NOT, paren(p), NULL);
     }
     n = node(p, N_CALL, NULL, NULL);
     n->name = word(p, "a name");
@@ -2644,9 +2626,8 @@ static Node *primary(Parser *p) {
 }
 static Node *arguments(Parser *p, Node *call) {
     Node **tail = &call->b;
-    int depth = p->depth;
     call->post = true; // arguments already read
-    p->depth = 1;
+    p->depth++;
     next(p);
     while (p->tok != ')') {
         *tail = node(p, S_EXPR, NULL, NULL);
@@ -2658,7 +2639,7 @@ static Node *arguments(Parser *p, Node *call) {
         if (!eat(p, ',')) break;
     }
     if (call->op > 200) fail(p, call->line, "too many arguments");
-    p->depth = depth;
+    p->depth--;
     expect(p, ')');
     return call;
 }
@@ -2678,11 +2659,10 @@ static Node *postfix(Parser *p) {
         }
         if (p->nl && !p->depth) return n; // [ or ( at the start of a line begins another statement
         if (p->tok == '[') {
-            int depth = p->depth;
-            p->depth = 1;
+            p->depth++;
             next(p);
             n = node(p, N_IDX, n, p->tok == ']' ? NULL : expr(p, 0));
-            p->depth = depth;
+            p->depth--;
             expect(p, ']');
         } else if (p->tok == '(') {
             n = arguments(p, n->kind == N_CALL && n->name && !n->post ? n : node(p, N_CALL, n, NULL));
@@ -2761,10 +2741,9 @@ static Node *expr(Parser *p, int min) { // one loop for every precedence
         next(p);
         if (op == N_TERN && level == 2) {
             Node *n = node(p, N_TERN, a, NULL);
-            int depth = p->depth;
-            p->depth = 1;
+            p->depth++;
             if (p->tok != ':') n->b = expr(p, 1);
-            p->depth = depth;
+            p->depth--;
             expect(p, ':');
             n->c = expr(p, 3);
             a = fold(p, n);
@@ -2786,14 +2765,6 @@ static Node *block(Parser *p) {
     }
     p->nest--;
     next(p);
-    return n;
-}
-static Node *paren(Parser *p) { // ( expression )
-    p->depth++;
-    expect(p, '(');
-    Node *n = expr(p, 0);
-    p->depth--;
-    expect(p, ')');
     return n;
 }
 static Node *body(Parser *p) { p->nest++; Node *n = statement(p); p->nest--; return n ? n : node(p, S_BLOCK, NULL, NULL); }
@@ -2956,15 +2927,15 @@ static Node *statement(Parser *p) {
         Node *v = variable(p);
         expect(p, ':');
         if (v->kind != N_VAR) fail(p, v->line, "a state cannot have a type yet");
-        Type *t = type_name(p), **known = &p->scope->types[v->op];
+        Type *t = type_name(p), **known = &p->scope->vars[v->op].type;
         if (*known && *known != t) fail(p, v->line, "the variable is already a %s", (*known)->name);
-        p->scope->types[v->op] = t;
+        p->scope->vars[v->op].type = t;
         lvalue(p, v);
         n->kind = S_EXPR;
         n->a = node(p, N_ASSIGN, v, NULL);
         n->a->b = eat(p, '=') ? expr(p, 0) : literal(p, NIL);
         end_statement(p);
-        p->scope->sure[v->op] |= p->nest == p->scope->nest;
+
         return n;
     }
     n->kind = S_EXPR;
@@ -3163,19 +3134,10 @@ static void convert(Gen *g, Type *t, u32 reg, u32 to) {
     g->f->k[k].x = base < T_MEM ? base + 1 : 0; // op_AS looks at this first
     emit(g, O_AS_K, to, reg, k);
 }
-static u32 surely(Gen *g, Node *n) { // the tag its value always has, if that is easy to see, or T_NULL
-    if (n->kind == N_LIT) return n->v.t;
-    if (n->kind == N_VAR) { u32 b = n->sure ? base_of(g->vm, g->s->types[n->op]) : T_NULL; return b < T_MEM ? b : T_NULL; }
-    if (n->kind != N_BIN || !n->b) return T_NULL;
-    u32 a = surely(g, n->a), b = surely(g, n->b);
-    if ((a != T_INT && a != T_FLT) || (b != T_INT && b != T_FLT)) return T_NULL;
-    if (n->op == O_ADD || n->op == O_SUB || n->op == O_MUL) return a == T_FLT || b == T_FLT ? T_FLT : T_NULL; // two ints may overflow
-    return n->op >= O_AND && n->op <= O_SHR && a == T_INT && b == T_INT ? T_INT : T_NULL;
-}
+
 static void converted(Gen *g, Node *n, Type *t, u32 reg, u32 to) { // the value of n as a t. In reg until it is one
     Value v;
-    u32 has = surely(g, n);
-    if (n->kind == N_BIN && has && has == base_of(g->vm, t)) { ex(g, n, (int)to); return; }
+
     if (t->ct && record(g, n, t->ct, t, reg)) { if (to != reg) emit(g, O_TAKE, to, reg, 0); return; }
     if (n->kind == N_LIT && base_of(g->vm, t) < T_MEM) { // now, if it can be
         v = copy(n->v);
@@ -3189,7 +3151,7 @@ static void converted(Gen *g, Node *n, Type *t, u32 reg, u32 to) { // the value 
 
 static u32 assign(Gen *g, Node *n, int dst) {
     Node *t = n->a, *v = n->b;
-    Type *type = t->kind == N_VAR ? g->s->types[t->op] : NULL;
+    Type *type = t->kind == N_VAR ? g->s->vars[t->op].type : NULL;
     if (type) { // converted apart: if it cannot be, the variable keeps its value
         u32 tmp = reserve(g, 1);
         Node old = *t, *value = v;
@@ -3268,7 +3230,7 @@ static void ref_take(Gen *g, Path *p, u32 reg) {
 }
 static void ref_back(Gen *g, Path *p, u32 reg) {
     if (!p->n && !p->state) {
-        if (g->s->types[p->slot]) convert(g, g->s->types[p->slot], reg, reg);
+        if (g->s->vars[p->slot].type) convert(g, g->s->vars[p->slot].type, reg, reg);
         emit(g, O_TAKE, p->slot, reg, 0);
         return;
     }
@@ -3384,8 +3346,13 @@ static u32 ex(Gen *g, Node *n, int dst) {
         if (l != d) release_reg(g, n->a, l);
         break;
     }
-    case N_NOT: { u32 r = left(g, n->a, d); emit(g, O_NOT, d, r, 0); if (r != d) release_reg(g, n->a, r); break; }
-    case N_ISSET: { u32 r = left(g, n->a, d); emit(g, O_NID_K, d, r, constant(g, NIL)); if (r != d) release_reg(g, n->a, r); break; }
+    case N_NOT: case N_ISSET: case N_IS: {
+        u32 r = left(g, n->a, d);
+        if (n->kind == N_NOT) emit(g, O_NOT, d, r, 0);
+        else emit(g, n->kind == N_IS ? O_IS_K : O_NID_K, d, r, constant(g, n->kind == N_IS ? INT(n->op) : NIL));
+        if (r != d) release_reg(g, n->a, r);
+        break;
+    }
     case N_INC: { // $x++ whose result is used: the old value, then the increment
         u32 r = left(g, n->a, d);
         if (r != d) emit(g, O_MOV, d, 0, r);
@@ -3416,7 +3383,7 @@ static u32 ex(Gen *g, Node *n, int dst) {
         break;
     }
     case N_STATE: emit(g, O_SREF_K, 0, 0, constant(g, INT(n->op))); emit(g, O_LGET, d, 0, 0); break;
-    case N_IS: { u32 r = left(g, n->a, d); emit(g, O_IS_K, d, r, constant(g, INT(n->op))); if (r != d) release_reg(g, n->a, r); break; }
+
     case N_UNIT: { // runs a file: as a function that receives the variables around it
         Unit *u = g->vm->units[n->op];
         u32 base = d + 1 == g->top ? d : reserve(g, 1);
@@ -3511,7 +3478,7 @@ static void st(Gen *g, Node *n) {
     g->line = n->line;
     switch (n->kind) {
     case N_UNIT: ex(g, n, -2); break;
-    case S_AS: convert(g, g->s->types[n->op], (u32)n->op, (u32)n->op); break;
+    case S_AS: convert(g, g->s->vars[n->op].type, (u32)n->op, (u32)n->op); break;
     case S_BLOCK: list(g, n->a); break;
     case S_EXPR:
         if (n->a->kind == N_ASSIGN && n->a->post) { // optional parameter
@@ -3523,7 +3490,7 @@ static void st(Gen *g, Node *n) {
     case S_ECHO: r = operand(g, n->a, &k); emit(g, O_ECHO + k, 0, 0, r); free_operand(g, n->a, r, k); break;
     case S_UNSET:
         if (n->a->kind == N_VAR) {
-            Type *t = g->s->types[n->a->op];
+            Type *t = g->s->vars[n->a->op].type;
             emit(g, O_FREE, (u32)n->a->op, 0, 0);
             if (t && base_of(g->vm, t) < T_MEM) convert(g, t, (u32)n->a->op, (u32)n->a->op);
             break;
@@ -3561,12 +3528,12 @@ static void st(Gen *g, Node *n) {
     }
     case S_FOREACH: {
         u32 it = reserve(g, 2), start;
-        bool simple = n->c->kind == N_VAR && !g->s->types[n->c->op];
+        bool simple = n->c->kind == N_VAR && !g->s->vars[n->c->op].type;
         u32 val = simple ? (u32)n->c->op : reserve(g, 1);
         ex(g, n->a, (int)it);
         emit(g, O_MOV_K, it + 1, 0, constant(g, INT(0)));
         start = emit(g, O_FE, 0, it, val);
-        if (n->b && n->b->kind == N_VAR && !g->s->types[n->b->op]) emit(g, O_FKEY, (u32)n->b->op, it, 0);
+        if (n->b && n->b->kind == N_VAR && !g->s->vars[n->b->op].type) emit(g, O_FKEY, (u32)n->b->op, it, 0);
         else if (n->b) { u32 t = reserve(g, 1); emit(g, O_FKEY, t, it, 0); assign_from(g, n->b, t); emit(g, O_FREE, t, 0, 0); }
         if (!simple) { assign_from(g, n->c, val); emit(g, O_FREE, val, 0, 0); }
         int brk = loop_body(g, n->d, (int)start);
@@ -5082,7 +5049,7 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
     if (!setjmp(p->fail)) {
         p->scope = &top;
         local(p, "", 0); // the variables of whoever includes the file
-        top.assigned[0] = true;
+        top.vars[0].assigned = true;
         top.fn->nparams = 1;
         next(p);
         Node *n = node(p, S_BLOCK, NULL, NULL), **tail = &n->a;
@@ -5093,19 +5060,19 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
             if (e->k && e->k->s[0] != '$' && as_type(&e->v) && !as_type(&e->v)->known) fail(p, as_type(&e->v)->line, "type %s is never defined", e->k->s);
         }
         if (u->loose) {
-            u->nvars = top.nnames - 1;
+            u->nvars = top.nvars - 1;
             u->vars = keep(vm, u->nvars * sizeof *u->vars + 1);
             u->needs = keep(vm, u->nvars + 1);
             for (u32 i = 0; i < u->nvars; i++) {
-                u->vars[i] = strcpy(keep(vm, strlen(top.names[i + 1]) + 1), top.names[i + 1]);
-                u->needs[i] = !top.assigned[i + 1];
+                u->vars[i] = strcpy(keep(vm, strlen(top.vars[i + 1].name) + 1), top.vars[i + 1].name);
+                u->needs[i] = !top.vars[i + 1].assigned;
             }
         }
         for (u32 i = 0; i < p->ntodo; i++) {
             Todo *t = &p->todo[i];
             Fn *f = t->s.fn;
-            Gen g = {.p = p, .vm = vm, .f = f, .s = &t->s, .nloc = t->s.nnames, .top = t->s.nnames};
-            f->nregs = f->nlocals = f->nheld = (u16)t->s.nnames;
+            Gen g = {.p = p, .vm = vm, .f = f, .s = &t->s, .nloc = t->s.nvars, .top = t->s.nvars};
+            f->nregs = f->nlocals = f->nheld = (u16)t->s.nvars;
             if (f->nmin == f->nparams && !f->ncap && !f->refs) f->exact = f->nparams;
             if (f == top.fn) for (u32 j = 0; j < u->nvars; j++) emit(&g, O_GET_K, j + 1, 0, constant(&g, str_lit(vm, u->vars[j])));
             list(&g, t->body);
