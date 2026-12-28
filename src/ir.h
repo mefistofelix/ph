@@ -657,7 +657,7 @@ static At *ir_go(At *from, Win *w, u32 ins) { // where an instruction of w goes 
         Loop *l = NULL;
         for (u32 i = 0; i < w->fn->nloops; i++) {
             Loop *x = w->fn->loops + i;
-            if (x->start > ins || x->end < ins) continue;
+            if (x->once || x->start > ins || x->end < ins) continue;
             u32 size = x->end - x->start + 1;
             if ((!best || size < best) && (!l || size > l->end - l->start + 1)) l = x;
         }
@@ -669,7 +669,7 @@ static At *ir_go(At *from, Win *w, u32 ins) { // where an instruction of w goes 
             for (u32 i = at; i + 2 < from->np; i += 2) if (from->path[i] == l->start) turn = from->path[i + 1];
             if (ins == l->start && from->ins >= ins && turn < 2) turn++;
         }
-        if (turn == 1 && !g.peel) for (u32 i = 0; i < w->fn->nloops; i++) { Loop *x = w->fn->loops + i; if (x != l && x->start >= l->start && x->end <= l->end) turn = 2; }
+        if (turn == 1 && !g.peel) for (u32 i = 0; i < w->fn->nloops; i++) { Loop *x = w->fn->loops + i; if (x != l && !x->once && x->start >= l->start && x->end <= l->end) turn = 2; }
         if (p.np + 6 > PATH) { ir_fail("too deep"); return from; }
         p.path[p.np++] = (u16)l->start; p.path[p.np++] = turn;
     }
@@ -838,7 +838,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     bool real = i->flag & REAL;
     int at = ir_fact(s, base, off, size);
     if (at >= 0) return ir_as(ir_look(s->m[at].val), real);
-    if (ir_isk(base)) { // constants and functions do not change
+    if (ir_isk(base) && (u64)N(base).k >> 16) { // constants and functions do not change. A small number is no address: we are where it never goes
         if (cls != C_RC && cls != C_CHAIN && cls != C_INS) { u64 z = 0; memcpy(&z, (void *)(uintptr_t)(N(base).k + off), (size_t)size); return ir_as(ir_num((i64)z), real); }
     }
     int lo = ir_fact(s, base, off, 4), hi = ir_fact(s, base, off + 4, 4), all = ir_fact(s, base, off, 8);
@@ -998,6 +998,9 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     if (!strcmp(i->fn, "ph_clear") && ir_isk(x[2]) && N(x[2]).k <= 32) for (int k = 0, b, o; k < (int)N(x[2]).k; k++) { ir_split(x[1], &b, &o); if (N(b).op == IR_R) ir_learn(s, b, o + k * 16 + 8, 4, C_TAG, ir_num(T_NULL), false); }
     if (i->out >= 0) g.at->e[i->out] = out;
 }
+typedef struct { Fn *f; Ins *pc; } Return;
+static Return ir_back[64]; // where the calls that are left out return
+static u32 ir_nback;
 static void ir_tail(int r, int pc) { // the operation ends: the registers and the instruction that come after
     At *a = g.at, *from = a;
     Win *w = a->w, *to = NULL;
@@ -1009,9 +1012,9 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
     if (in && !to && off > w->base) { // a call
         int i = ir_fact(&g.now, base, off - 32, 8);
         Fn *f = i >= 0 && ir_isk(g.now.m[i].val) ? (Fn *)(uintptr_t)N(g.now.m[i].val).k : NULL;
-        bool again = false;
-        for (Win *p = w; p; p = p->up) again |= p->fn == f;
-        if (f && !again && w->depth < 6 && in == f->code) {
+        u32 again = 0;
+        for (Win *p = w; p; p = p->up) again += p->fn == f;
+        if (f && in == f->code && (a->callee || (w->depth < 6 && (!again || (g.peel && again < 3 && g.nat < 150))))) {
             from = NULL;
             to = a->callee;
             if (!to || to->fn != f || to->base != off) { to = a->callee = ir_room(sizeof *to); *to = (Win){f, w, a, off, w->depth + 1}; }
@@ -1022,6 +1025,7 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
         if (g.ok) ir_send(0, t, 0);
         return;
     }
+    if (!to && off > w->base && ir_nback < 64) ir_back[ir_nback++] = (Return){w->fn, w->fn->code + a->ins + 1};
     ir_flush(false);
     ir_eff((Eff){.op = to && !to->up ? E_LEAVE : E_DYN, .a = r, .b = pc, .pc = in, .at = a});
 }
@@ -1114,7 +1118,7 @@ static void ir_free(void) {
     free(g.n); free(g.s);
 }
 static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
-    memset(&g, 0, sizeof g);
+    memset(&g, 0, sizeof g); ir_nback = 0;
     g.vm = vm; g.f = f; g.l = l; g.ok = true; g.peel = peel;
     ir_node(0, false, 0, 0, 0, 0, 0); // 0 is no node
     g.hash[0] = 0; memset(g.hash, 0, sizeof g.hash);
@@ -1462,7 +1466,7 @@ static void ir_exit(const At *a) { // writes what is still only in registers, an
     m.nu = 0;
     for (u32 i = 0; i < a->st->nm && g.ok; i++) { const Fact *f = a->st->m + i; if (f->dirty) ir_write_back(f->base, f->off, f->size, ir_part(f->val, f->size)); }
     Exit *x = calloc(1, sizeof *x);
-    *x = (Exit){g.l, m.v, g.f, a->w->fn->code + a->ins, a->w->base, 0, g.peel && a->path[1] == 1};
+    *x = (Exit){g.l, m.v, g.f, a->w->fn->code + a->ins, a->w->base, 0, g.l->once ? !a->w->up && a->ins == g.l->start : g.peel && a->path[1] == 1};
     ir_out(U_SETX, 0, 0, (i64)(uintptr_t)x);
     ir_out(U_LEFT, 0, 0, 0);
     m.cold = false;

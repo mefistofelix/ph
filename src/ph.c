@@ -3551,7 +3551,7 @@ typedef struct { Rec *rec; u32 n, first, nk; Value *k; Known *how; u8 *types; Op
 enum { VERSIONS = 4 };
 typedef struct Past { struct Past *next; Fn *f; struct Ways *w; } Past; // what the instructions of a function did, by the time this version was made
 typedef struct { Op made; Past *past; u64 *kinds; u32 tries; } Version; // of a loop, for one kind of data
-typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole; } Loop; // whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
+typedef struct Loop { u32 start, end; Op normal; Version ver[4]; u32 nver; List list[VERSIONS]; u32 nlist, heat, tries, left, late; bool plain, whole, once; } Loop; // once: not a loop but a function, or what comes after a call: up to the next loop. whole: a function, see there. one list for each way the data was. Where the last cannot get in, the one before it tries. late: times the types came one turn later
 static void loop_forget(Loop *l) {
     while (l->nlist) { List *q = l->list + --l->nlist; free(q->rec); free(q->k); free(q->how); free(q->types); }
 }
@@ -3754,6 +3754,7 @@ static Loop *loop_find(Fn *f, Ins *pc) {
     for (u32 i = 0; i < f->nloops; i++) if (f->code + f->loops[i].start == pc) return f->loops + i;
     return NULL;
 }
+static bool calls(int op) { op = base_op[op]; return op == O_CALL || op == O_CALLR || op == O_METHOD; } // is there more to do when it returns?
 static bool loop_op(int op) {
     return op <= O_FREE || (op >= O_ADD && op <= O_SHR_K) || op == O_JMP || op == O_JF || op == O_JT
         || (op >= O_JEQ && op <= O_JNGE_K) || op == O_RET || op == O_JNN || op == O_FE || op == O_FKEY || op == O_GET || op == O_GET_K
@@ -3928,6 +3929,15 @@ static void loops_find(Fn *f) { // from the end: the first jump back seen is the
         if (j <= i) continue;
         f->loops = realloc(f->loops, (f->nloops + 1) * sizeof(Loop));
         f->loops[f->nloops++] = (Loop){.start = s, .end = i};
+    }
+    for (u32 i = 0, n = f->nloops; IR_ON && i < f->ncode; i++) if ((!i || calls(f->code[i - 1].op)) && !loop_find(f, f->code + i)) {
+        Loop o = {.start = i, .end = f->ncode - 1, .once = true};
+        for (u32 j = 0; j < n; j++) {
+            Loop *l = f->loops + j;
+            if (l->start > i ? l->start <= o.end : l->end >= i && l->end < o.end) o.end = l->start > i ? l->start - 1 : l->end;
+        }
+        f->loops = realloc(f->loops, (f->nloops + 1) * sizeof(Loop));
+        f->loops[f->nloops++] = o;
     }
     bool own = false;
     for (u32 i = 0; i < f->ncode; i++) own |= (f->code[i].op == O_CALL_K || f->code[i].op == O_TCALL_K) && f->k[f->code[i].c].t == T_FN && f->k[f->code[i].c].f->fn == f && f->code[i].b == f->nparams;
@@ -4768,7 +4778,7 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
     Ins *head = f->code + l->start;
     Value *at = *r;
     ir_past = &v->past;
-    for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *pc == head && *r <= at;
+    for (u32 n = 0; n < 5000 && turns && ir_step(vm, r, pc); n++) turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
     Op made = NULL;
     for (int peel = 1; peel >= 0 && !made; peel--) {
 #ifdef PH_IRDEBUG
@@ -4788,7 +4798,13 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
         ir_free();
     }
-    if (made) v->made = made;
+    if (made) {
+        v->made = made;
+        for (u32 i = 0; i < ir_nback; i++) { // calls it does not contain: when they return
+            Loop *b = loop_find(ir_back[i].f, ir_back[i].pc);
+            if (b && b->once && ir_back[i].pc->fn == b->normal && !b->nver) ir_back[i].pc->fn = loop_head;
+        }
+    }
     head->fn = v->made ? v->made : l->normal;
 }
 static CC int ir_left(Vm *vm, Value *r, Ins *exit) { // the code of a loop leaves here: what comes now it had not seen
@@ -4875,7 +4891,7 @@ static void jit_fn(Fn *f) {
     for (u32 i = 0; i < f->nloops; i++) {
         Loop *l = f->loops + i;
         l->normal = (Op)at[l->start];
-        f->code[l->start].fn = loop_head;
+        if (!l->once || !l->start) f->code[l->start].fn = loop_head;
     }
     free(at);
 }
