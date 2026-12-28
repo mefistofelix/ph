@@ -299,17 +299,10 @@ How something of a library makes our descriptor ready. There are four ways, and 
 | shows nothing: it has threads of its own, or it blocks | the bell, that `ph_done` rings from any thread | tokio, Turso, audio, a `blocking` call |
 | never tells: no descriptor, no callback, no call that waits | the same bell: a thread of the pool calls it every few ms, and rings when there is something [decided] | few, and old |
 
-**Layers [proposed].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does not know who rang.
+**One function for all: `ph_done(ticket, value)` [decided].** A program uses many libraries at once, each with its own way; all of them end in one queue, and who takes from it does
+not know who rang. It puts the value in the queue and calls `uv_async_send`, from any thread: no layers in between, no code for each system.
 
-| Layer | What it knows |
-|---|---|
-| a library, through its callback or its `.ph` file | only `ph_done(ticket, value)`, from any thread |
-| the core of ph | tickets, the queue, and one function `ring()` it was given. It does not know libuv |
-| the loop | libuv: `ring` is `uv_async_send`, sockets are `uv_poll`, then timers and processes |
-| the host | watch this descriptor, and call me at that time |
-
-`uv_async_send` cannot take the place of `ph_done`: it carries no value, and many calls may become one. As a bell it is as fast as the ones of the system, and there is no code for
-each of them. Its handle must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
+The handle of that bell must never be `uv_unref`: with nothing else active `uv_run` does not read it, the descriptor stays ready for ever, and the main thread runs for nothing.
 
 Six libraries at once on Windows and in GTK (a socket, timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool), 110,091 events:
 none lost, twice, or out of order, all on the main thread; the GUI waited 11 ms at most in GTK, 32 on Windows, where its own timer takes 16.
