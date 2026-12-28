@@ -45,6 +45,9 @@ enum { FIELDS = 15 };
 typedef struct Names { u32 rc, n; Str *k[FIELDS]; } Names; // of a record, that may use only the first. Shared by all those made in the same order: see arr_name
 struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; Names *names; u32 keyed, room; Value in[1]; }; // type: null for most. room: how many in
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
+#define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))
+#define FIRST(a) ((Value *)((u8 *)(a) + offsetof(Arr, in))) // not a->in: the compiler would believe there is only one
+typedef struct Room { struct Room *next; } Room; // of memory, free
 // A value whose type has a layout: C memory, plus the table of the extra fields if there are any.
 struct Mem { u32 rc, shape; Type *type; Value extra; u8 data[1]; }; // shape: same number, same layout
 typedef struct { Str *name; struct Ctype *t; u32 off; } Field;
@@ -152,7 +155,7 @@ struct Vm {
     Fn **fns; u32 nfns;
     Value words;            // the literal strings, as keys
     i64 live;               // allocated blocks: must go back to zero
-    void *spare[21];        // free small blocks, by size in units of 16 bytes
+    Room *spare[21];       // free small ones, by size in units of 16 bytes
     Names *names[64];       // the last ones made, by the last name: see arr_name
     Names **held; u32 nheld; // those that compiled code compares with
     char msg[512];
@@ -174,6 +177,7 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_append, (Vm *, Ins *)) \
     H(int, ph_find, (Vm *, Value *, bool)) \
     H(int, ph_newarr, (Vm *, Value *)) \
+    H(int, ph_lit, (Vm *, Value *, Value *)) \
     H(int, ph_next, (Vm *, Value *, Value *)) \
     H(int, ph_closure, (Vm *, Value *, Value *)) \
     H(int, ph_grow, (Vm *, Ins *, u32)) \
@@ -199,6 +203,23 @@ INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
 INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) ++*(u32 *)i; return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
 INL void release(Vm *vm, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(vm, (Value){.rc = rc, .t = t}); }
+INL void dispose(Vm *vm, u32 *rc, u32 t) { // the same, where records often end
+    if (t < T_STR || --*rc) return;
+#ifdef PH_IR // the optimizer sees the end of what it saw the beginning of, and may need neither
+    Arr *a = (Arr *)rc;
+    if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || a->names->rc > 1)) {
+        _Pragma("clang loop unroll(disable) vectorize(disable)")
+        for (u32 i = 0; i < a->n; i++) release(vm, a->v[i].rc, a->v[i].t);
+        if (a->names) a->names->rc--;
+        Room *b = (Room *)a, **spare = vm->spare + ARR_SIZE(a->room) / 16;
+        b->next = *spare;
+        *spare = b;
+        vm->live--;
+        return;
+    }
+#endif
+    ph_free(vm, (Value){.rc = rc, .t = t});
+}
 INL void drop(Vm *vm, Value v) { release(vm, v.rc, v.t); }
 INL void leave(Vm *vm, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(vm, rc, t); } } // a register that is not used any more
 INL int set(Vm *vm, Value *a, Value v) {
@@ -207,6 +228,7 @@ INL int set(Vm *vm, Value *a, Value v) {
     release(vm, rc, t);
     return 0;
 }
+INL int move(Vm *vm, Value *a, Value v) { u32 *rc = a->rc, t = a->t; a->i = v.i; a->t = v.t; dispose(vm, rc, t); return 0; } // the same, see dispose
 INL int set_int(Vm *vm, Value *a, i64 i) { return set(vm, a, (Value){.i = i, .t = T_INT}); }
 INL int set_flt(Vm *vm, Value *a, double d) { // stores a double, or clang merges it with set_int and integers go through xmm
     u32 *rc = a->rc, t = a->t;
@@ -226,7 +248,7 @@ INL Found *found(Vm *vm, Type *t, Str *name, u32 kind) { return vm->found + ((((
     XK(MOV) X(TAKE) X(FREE) X(BOOL) X(NOT) \
     XK(ADD) XK(SUB) XK(MUL) XK(DIV) XK(IDIV) XK(MOD) XK(POW) XK(AND) XK(OR) XK(XOR) XK(SHL) XK(SHR) \
     XK(EQ) XK(NE) XK(ID) XK(NID) XK(LT) XK(LE) XK(GT) XK(GE) XK(CMP) \
-    XK(CONCAT) XK(ECHO) XK(GET) X(NEWARR) XK(PUSH) XK(PUT) \
+    XK(CONCAT) XK(ECHO) XK(GET) X(NEWARR) XK(PUSH) XK(PUT) XK(LIT) XK(FILL) \
     X(LREF) XK(LIDX) X(LAPP) XK(LFIND) XK(LDEL) XK(LPUT) X(LGET) X(LPOP) \
     XK(SREF) XK(AS) XK(IS) XK(CALLR) X(RETR) X(LAND) \
     X(JMP) X(JF) X(JT) X(JNN) X(JARG) X(FE) XK(METHOD) \
@@ -240,9 +262,9 @@ enum { OPS(X, XK) O_COUNT };
 
 #define OP(name) INL int op_##name(Vm *vm, Value *r, Ins *pc, Value *a, Value *b, Value *c)
 
-OP(MOV) { return set(vm, a, share(c)); }
-OP(TAKE) { Value v = *b; b->t = T_NULL; return set(vm, a, v); }
-OP(FREE) { Value v = *a; a->t = T_NULL; drop(vm, v); return 0; }
+OP(MOV) { return move(vm, a, share(c)); }
+OP(TAKE) { Value v = {.i = b->i, .t = b->t}; b->t = T_NULL; return move(vm, a, v); }
+OP(FREE) { u32 *rc = a->rc, t = a->t; a->t = T_NULL; dispose(vm, rc, t); return 0; }
 OP(BOOL) { return set_bool(vm, a, truth(b)); }
 OP(NOT) { return set_bool(vm, a, !truth(b)); }
 
@@ -474,6 +496,22 @@ OP(GET) {
     return ph_get(vm, pc, a, b, c);
 }
 OP(NEWARR) { return ph_newarr(vm, a); }
+OP(LIT) { // a copy of a constant, a record or a short list, that nobody else has: FILL then puts the values that are not constant
+    Arr *k = c->a;
+    Room **spare = vm->spare + ARR_SIZE(k->n) / 16, *block = *spare;
+    if (UNLIKELY(!block)) return ph_lit(vm, a, c);
+    *spare = block->next;
+    vm->live++;
+    Arr *x = (Arr *)block;
+    Names *names = k->names;
+    x->rc = 1; x->n = x->count = x->cap = x->room = k->n; x->next = k->next; x->h = NULL; x->type = NULL; x->keyed = k->keyed;
+    if ((x->names = names)) names->rc++;
+    Value *v = x->v = FIRST(x);
+    _Pragma("clang loop unroll(disable) vectorize(disable)")
+    for (u32 i = 0; i < k->n; i++) { Value y = share(k->v + i); v[i].i = y.i; v[i].t = y.t; }
+    return move(vm, a, (Value){.a = x, .t = T_ARR});
+}
+OP(FILL) { Value *v = a->a->v + pc->b, x = share(c); v->i = x.i; v->t = x.t; return 0; }
 OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, share(c)); }
 OP(PUT) { vm->ref = a; int e = ph_index(vm, pc, b); return e ? e : set(vm, vm->ref, share(c)); }
 
@@ -595,7 +633,7 @@ OP(RET) {
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     while (i < nheld && r[i].t < T_STR) i++;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (; UNLIKELY(i < nheld); i++) leave(vm, r + i); // the caller reuses these registers
+    for (; UNLIKELY(i < nheld); i++) { u32 *rc = r[i].rc, u = r[i].t; r[i].t = T_NULL; dispose(vm, rc, u); } // the caller reuses these registers
     Ins *ret = FRAME(r)->ret;
     u32 delta = FRAME(r)->delta;
     r[-2].i = v; r[-2].t = t;

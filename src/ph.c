@@ -66,16 +66,17 @@ enum { SMALL = 0 }; // leave every block to the sanitizer
 enum { SMALL = 320 }; // up to a list of 16 elements
 #endif
 static void *take(Vm *vm, size_t size) { // size is a multiple of 16
-    void **p = size <= SMALL ? vm->spare[size / 16] : NULL;
+    Room *p = size <= SMALL ? vm->spare[size / 16] : NULL;
     if (!p) return mem(vm, NULL, size);
-    vm->spare[size / 16] = *p;
+    vm->spare[size / 16] = p->next;
     vm->live++;
     return p;
 }
 static void give(Vm *vm, void *p, size_t size) {
     if (size > SMALL) { unmem(vm, p); return; }
-    *(void **)p = vm->spare[size / 16];
-    vm->spare[size / 16] = p;
+    Room *b = p;
+    b->next = vm->spare[size / 16];
+    vm->spare[size / 16] = b;
     vm->live--;
 }
 INL void put(char *d, const char *s, size_t n) { // memcpy without the call for short text
@@ -86,8 +87,6 @@ INL void put(char *d, const char *s, size_t n) { // memcpy without the call for 
 }
 
 #define STR_SIZE(cap) (offsetof(Str, s) + (cap) + 1) // cap is chosen so that this is a multiple of 16
-#define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))
-#define FIRST(a) ((Value *)((u8 *)(a) + offsetof(Arr, in))) // not a->in: the compiler would believe there is only one
 #define ARR_UNIT(a) ((a)->h ? sizeof(Entry) + 2 * sizeof(u32) : sizeof(Value)) // one block: the elements, then the index
 
 static void mem_free(Vm *vm, Mem *m);
@@ -301,13 +300,13 @@ static void arr_tohash(Vm *vm, Arr *a) {
     if (k) unname(vm, k);
     arr_link(a);
 }
-static Arr *arr_dup(Vm *vm, Arr *a) {
-    Arr *b = arr_make(vm, a->h ? 0 : a->cap);
-    b->n = a->n; b->count = a->count; b->cap = a->cap; b->next = a->next; b->type = a->type; b->names = a->names; b->keyed = a->keyed;
+static Arr *arr_dup(Vm *vm, Arr *a, u32 cap) {
+    Arr *b = arr_make(vm, a->h ? 0 : cap);
+    b->n = a->n; b->count = a->count; b->cap = cap; b->next = a->next; b->type = a->type; b->names = a->names; b->keyed = a->keyed;
     if (a->names) a->names->rc++;
-    if (a->h) b->v = take(vm, a->cap * ARR_UNIT(a));
+    if (a->h) b->v = take(vm, cap * ARR_UNIT(a));
     memcpy(b->v, a->v, a->n * (a->h ? sizeof(Entry) : sizeof(Value)));
-    if (a->h) { b->h = (u32 *)(ENTRY(b) + a->cap); memcpy(b->h, a->h, a->cap * 2 * sizeof(u32)); }
+    if (a->h) { b->h = (u32 *)(ENTRY(b) + cap); memcpy(b->h, a->h, cap * 2 * sizeof(u32)); }
     for (u32 i = 0; i < a->n; i++) {
         copy(a->h ? ENTRY(a)[i].v : a->v[i]);
         if (a->h && ENTRY(a)[i].k) ENTRY(a)[i].k->rc++;
@@ -913,7 +912,7 @@ API int ph_get(Vm *vm, Ins *pc, Value *a, Value *b, Value *c) { // what is missi
 static Arr *writable(Vm *vm, Value *p) { // null becomes an array, a shared array is copied
     if (p->t == T_NULL) set(vm, p, ARR(arr_new(vm)));
     if (p->t != T_ARR) return NULL;
-    if (p->a->rc > 1) { Arr *a = arr_dup(vm, p->a); p->a->rc--; p->a = a; }
+    if (p->a->rc > 1) { Arr *a = arr_dup(vm, p->a, p->a->cap); p->a->rc--; p->a = a; }
     return p->a;
 }
 API int ph_next(Vm *vm, Value *b, Value *c) { // foreach over deleted elements
@@ -968,6 +967,7 @@ API int ph_find(Vm *vm, Value *key, bool del) {
     if (del) arr_del(vm, a, i, s); else vm->ref = arr_at(a, i, s);
     return 0;
 }
+API int ph_lit(Vm *vm, Value *a, Value *c) { return set(vm, a, ARR(arr_dup(vm, c->a, c->a->n))); }
 API int ph_newarr(Vm *vm, Value *a) { return set(vm, a, ARR(arr_new(vm))); }
 API int ph_closure(Vm *vm, Value *a, Value *proto) {
     Fn *f = proto->f->fn;
@@ -2990,7 +2990,7 @@ static u32 ex(Gen *g, Node *n, int dst);
 static void release_reg(Gen *g, Node *n, u32 reg) { if (reg >= g->nloc && heapy(n)) emit(g, O_FREE, reg, 0, 0); }
 static u32 operand(Gen *g, Node *n, int *k);
 static void free_operand(Gen *g, Node *n, u32 reg, int k);
-// A literal with string keys, or for a variable with a layout, is a constant with holes: it is copied, then the holes are
+// A record, a short list, or a literal for a variable with a layout, is a constant with holes: it is copied, then the holes are
 // filled. False if this is not one, or if it could fail in another order than usual: nothing was emitted.
 static bool calm(Node *n) { // it changes nothing
     if (!n || n->kind == N_LIT || n->kind == N_VAR) return true;
@@ -3009,7 +3009,7 @@ static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
         if (ok) set(vm, arr_slot(vm, a, i, s), v); else drop(vm, v);
     }
     Value made = ARR(a);
-    ok = ok && a->count == items && holes <= 32 && (t || a->keyed);
+    ok = ok && a->count == items && holes <= 32 && (t || a->keyed || a->n <= 16);
     if (ok && t) {
         Mem *m = mem_new(vm, type);
         ok = !mem_store(vm, NULL, m->data, t, &made, NULL);
@@ -3018,7 +3018,8 @@ static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
     if (!ok) { drop(vm, made); return false; }
     u32 top = g->top, reg[32], at = 0;
     int k[32];
-    if (!t) emit(g, O_MOV_K, d, 0, constant(g, made));
+    bool small = !t && !a->h && a->n <= 16;
+    if (!t) emit(g, small ? O_LIT_K : O_MOV_K, d, 0, constant(g, made));
     for (int fill = t ? 0 : 1; fill < 2; fill++) { // a layout converts what it is given, and that may fail: only after all the values
         if (fill && t) emit(g, O_MOV_K, d, 0, constant(g, made));
         at = items = 0;
@@ -3026,13 +3027,14 @@ static bool record(Gen *g, Node *n, Ctype *t, Type *type, u32 d) {
             Value v, key = it->a ? it->a->v : t && t->kind == C_STRUCT ? STR(t->f[items].name) : INT(items);
             if (folded(g, it->b, &v)) { drop(vm, v); continue; }
             if (!fill || !t) reg[at] = operand(g, it->b, k + at);
-            if (fill) {
+            if (small) { emit(g, O_FILL + k[at], d, items, reg[at]); free_operand(g, it->b, reg[at], k[at]); }
+            else if (fill) {
                 emit(g, O_LREF, d, 0, 0);
                 emit(g, O_LIDX_K, 0, 0, constant(g, copy(key)));
                 emit(g, O_LPUT + k[at], 0, 0, reg[at]);
                 free_operand(g, it->b, reg[at], k[at]);
-                if (!t) g->top = top;
             }
+            if (!t) g->top = top;
             at++;
         }
     }
@@ -3621,7 +3623,8 @@ static bool ir_reads(const Ins *in, u32 k, const Fn *f) { // may it read registe
     bool b = k == in->b, c = k == in->c && op == in->op;
     if (k >= f->nlocals && k < f->nheld) return true; // an error releases them
     switch (op) {
-    case O_JMP: case O_LAPP: case O_LGET: case O_NEWARR: return false;
+    case O_JMP: case O_LAPP: case O_LGET: case O_NEWARR: case O_LIT: return false;
+    case O_FILL: return k == in->a || c;
     case O_FREE: case O_RET: case O_LREF: case O_THROW: case O_LAND: return k == in->a;
     case O_MOV: case O_LIDX: case O_LPUT: case O_LFIND: case O_LDEL: case O_ECHO: return c;
     case O_TAKE: case O_BOOL: case O_NOT: case O_JF: case O_JT: case O_JNN: return b;
@@ -3637,7 +3640,7 @@ static bool ir_reads(const Ins *in, u32 k, const Fn *f) { // may it read registe
 static bool ir_writes(const Ins *in, u32 k, const Fn *f) { // does it certainly replace register k?
     u32 op = base_op[in->op];
     if (k == f->nregs) return op == O_LREF || op == O_SREF || op == O_PUSH || op == O_PUT;
-    return k == in->a && (op == O_MOV || op == O_TAKE || op == O_BOOL || op == O_NOT || (op >= O_ADD && op <= O_GET) || op == O_LGET || op == O_FKEY) && op != O_ECHO;
+    return k == in->a && op != O_FILL && (op == O_MOV || op == O_TAKE || op == O_BOOL || op == O_NOT || (op >= O_ADD && op <= O_GET) || op == O_LGET || op == O_FKEY || op == O_LIT) && op != O_ECHO;
 }
 static bool *ir_alive(Fn *f, u32 ins) {
     u32 n = f->nregs + 1u;
@@ -4317,7 +4320,7 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     unmem(vm, vm->fns);
     unmem(vm, vm->stack);
     i64 live = vm->live;
-    for (u32 i = 0; i < 21; i++) for (void **p = vm->spare[i], **nx; p; p = nx) { nx = *p; free(p); }
+    for (u32 i = 0; i < 21; i++) for (Room *p = vm->spare[i], *nx; p; p = nx) { nx = p->next; free(p); }
     free(vm);
     return live;
 }
