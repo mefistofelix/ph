@@ -1274,12 +1274,14 @@ static bool c_pass(Vm *vm, Fn *f, Regs *q, Loan *l, Ctype *t, Value *v, u32 i, b
     c_push(q, bits, false);
     return true;
 }
-static Value c_result(Vm *vm, Ctype *t, u8 *p) {
+API Str *ph_text(Vm *vm, u64 at) { return str_lit(vm, (char *)(uintptr_t)at).s; }
+static Value c_result(Vm *vm, Csig *c, u8 *p) {
+    Ctype *t = c->ret;
     if (t->kind == C_VOID) return NIL;
     if (!t->of || t->kind != C_U64) return mem_load(vm, p, t);
     char *s;
     memcpy(&s, p, sizeof s);
-    return !s ? NIL : t->of->text || (t->fixed && !strcmp(t->of->name, "unsigned char")) ? str_lit(vm, s) : INT((i64)(intptr_t)s); // text is copied, any other pointer is an address
+    return !s ? NIL : c->text ? str_lit(vm, s) : INT((i64)(intptr_t)s); // text is copied, any other pointer is an address
 }
 static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     Value *v = a + 2;
@@ -1323,7 +1325,7 @@ static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
     Value r = NIL;
     if (!ok) { if (back) drop(vm, MEM(back)); }
     else if (back) { if (c_whole(c->ret)) memcpy(back->data, out, c->ret->size); r = MEM(back); }
-    else r = c_result(vm, c->ret, (u8 *)out);
+    else r = c_result(vm, c, (u8 *)out);
     for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) ph_clear(vm, v + i, 1);
     if (ok) return set(vm, a, r);
     r = vm->err; vm->err = NIL;
@@ -2218,7 +2220,8 @@ static Csig *signature(Parser *p, Ctype *ret) { // from the open parenthesis
     }
     expect(p, ')');
     c->arg = memcpy(keep(p->vm, (c->n + 1) * sizeof *arg), arg, c->n * sizeof *arg);
-    c->easy = !c->more && c->n <= C_SLOTS && !ret->any && (ret->kind < C_ANY || ret->kind == C_VOID) && !(ret->of && ret->of->size == 1); // that may be text
+    c->easy = !c->more && c->n <= C_SLOTS && !ret->any && (ret->kind < C_ANY || ret->kind == C_VOID);
+    c->text = ret->of && ret->kind == C_U64 && (ret->of->text || (ret->fixed && !strcmp(ret->of->name, "unsigned char")));
     for (u32 i = 0; i < c->n; i++) c->easy &= arg[i]->kind < C_ANY && !arg[i]->any;
     return c;
 }

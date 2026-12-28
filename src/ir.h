@@ -672,6 +672,8 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     if (kb && op == IR_OVS && k != INT64_MIN) return ir_mk(IR_OVA, (u64)a, (u64)ir_num(-k));
     if (op == IR_XOR && a == b) return (u64)ir_num(0);
     if (kb && op == IR_XOR && N(a).op == IR_XOR && ir_isn(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k ^ k));
+    if (op == IR_OR && N(a).op == IR_AND && N(b).op == IR_AND && N(a).a == N(b).a && ir_isn(N(a).b) && ir_isn(N(b).b)) return ir_mk(IR_AND, (u64)N(a).a, (u64)ir_num(N(N(a).b).k | N(N(b).b).k)); // two pieces of the same
+    if (kb && op == IR_SHL && N(a).op == IR_AND && ir_isn(N(a).b) && !(~(u64)N(N(a).b).k << (k & 63))) return ir_mk(op, (u64)N(a).a, (u64)b);
     int ba = N(a).bits, bb = N(b).bits;
     if (kb && op == IR_AND) {
         if (!((u64)k & ((u64)k + 1)) && ba <= bb) return (u64)a; // a mask that takes nothing away
@@ -1261,7 +1263,7 @@ static const Inst *ir_straight(const int *x, int *to) {
 static void ir_call(const Inst *i, const int *x, u32 n) {
     State *s = &g.now;
     bool c = !strcmp(i->fn, "ph_jump"), frees = !strcmp(i->fn, "ph_free"), named = !strcmp(i->fn, "ph_named"), mild = frees || named;
-    static const char *const milds[] = {"ph_arith", "ph_concat", "ph_get", "ph_test", "ph_branch", "ph_compare", "ph_truth", "ph_same_c", "ph_is", "ph_isa", "ph_echo", "ph_clear"};
+    static const char *const milds[] = {"ph_arith", "ph_concat", "ph_get", "ph_test", "ph_branch", "ph_compare", "ph_truth", "ph_same_c", "ph_is", "ph_isa", "ph_echo", "ph_clear", "ph_text"};
     for (u32 j = 0; j < sizeof milds / sizeof *milds; j++) mild |= !strcmp(i->fn, milds[j]);
     ir_late(false);
     if (!frees || ir_ours(x[1])) ir_public();
@@ -1473,7 +1475,7 @@ enum { INTS = 9, REGS = 17, PLACES = REGS + SLOTS, AFAR = 60000, NEVER = 65535 }
 typedef struct { int v; u16 next; bool cold; } Use; // cold: only if it leaves here
 typedef struct { u8 op, size; bool want, dead; int def, a, b, off; u16 next; u8 nu; Use *u; At *at; const Inst *in; int *args; } Mop;
 typedef struct { int at[PLACES]; } Places;
-typedef struct Blk { Spot *in, *out; Mop *op; u32 n, cap, depth, index; u64 *avail; u16 *next, most[2]; int label; bool cold, done; Places *st; } Blk; // cold: see State
+typedef struct Blk { Spot *in, *out; Mop *op; u32 n, cap, depth, index; u64 *avail; u16 *next, most[2]; int label; bool cold, done, calls; Places *st; } Blk; // cold: see State
 typedef struct { int label, fix, reg, by; i64 k; Places st; At *at; Edge *e; } Cold; // code out of the way: something has to be put right before leaving, or before going on
 typedef struct { u32 id; i64 k; int next, away; const char *fn; } Out;
 typedef struct { Loop *l; Version *v; Fn *f; Ins *pc; int off; u32 count; bool first; } Exit; // first: in the turn before the loop
@@ -1577,6 +1579,7 @@ static void ir_list(Blk *b) {
                 if (e->in->n > 6 && e->in->n != DIRECT) ir_fail("arguments");
                 for (u32 j = 0; j < e->in->n; j++) ir_compute(b, e->args[j]);
                 for (u32 j = 0; j < e->in->n; j++) if (!ir_isk(e->args[j])) ir_hot(e->args[j]);
+                b->calls = true;
                 ir_add(b, (Mop){.op = M_CALL, .def = e->out, .in = e->in, .args = e->args});
                 break;
             case E_LEAVE: case E_DYN: ir_compute(b, e->a); ir_compute(b, e->b); ir_hot(e->a); ir_hot(e->b); ir_add(b, (Mop){.op = M_GO, .a = e->a, .b = e->b}); break;
@@ -1949,6 +1952,8 @@ static void ir_arrive(Edge *e) { // the first way to reach a block decides where
     t->st = ir_room(sizeof *t->st);
     memset(t->st, 0, sizeof *t->st);
     u16 most[2] = {t->most[0], t->most[1]};
+    bool calls = false; // then what changes at every turn goes in the registers that calls keep, all the rest to memory, once
+    if (s->head) for (u32 i = t->index; i < m.nb && m.b[i]->depth >= t->depth; i++) calls |= m.b[i]->calls && !m.b[i]->cold;
     if (s->head) for (u32 i = t->index; i < m.nb && m.b[i]->depth >= t->depth; i++) for (int q = 0; q < 2; q++) if (m.b[i]->most[q] > most[q]) most[q] = m.b[i]->most[q];
     #define WANTED(v) (N(v).id && t->next[N(v).id] != NEVER)
     for (int p = 0; p < PLACES; p++) {
@@ -1957,14 +1962,14 @@ static void ir_arrive(Edge *e) { // the first way to reach a block decides where
         bool phi = N(v).op == IR_PHI && N(v).a == (int)s->id;
         if (phi) continue;
         if (s->head && p < REGS && t->next[N(v).id] >= 1000 && (ir_isk(v) || ir_slot(v) >= 0)) continue; // the loop does not use it, and it can be had again
-        bool real = N(v).real, full = s->head && !ir_isk(v) && most[real] > (real ? REGS - INTS : INTS);
+        bool real = N(v).real, full = s->head && !ir_isk(v) && (calls || most[real] > (real ? REGS - INTS : INTS));
         if (p < REGS && full && ir_slot(v) < 0) { int q = REGS; while (q < PLACES && (t->st->at[q] || m.s.at[q])) q++; if (q < PLACES) { t->st->at[q] = v; if (t->next[N(v).id] >= 1000) continue; } } // it will have to leave its register: better once, before the loop
-        t->st->at[p] = v;
+        if (!calls || p > 1) t->st->at[p] = v;
     }
     for (u32 i = 0; i < s->nphi; i++) {
         int v = s->phi[i].node, a = ir_phi_arg(e, s->phi + i), p;
         if (!WANTED(v)) continue;
-        p = ir_reg(a);
+        p = calls && !N(v).real && !t->st->at[0] ? 0 : calls && !N(v).real && !t->st->at[1] ? 1 : ir_reg(a);
         if (p < 0 || p >= REGS || ir_fixed(a) || t->st->at[p]) for (p = N(v).real ? REGS : INTS; p-- > (N(v).real ? INTS : 0) && t->st->at[p]; ) {}
         if (p < (N(v).real ? INTS : 0)) for (p = REGS; p < PLACES && t->st->at[p]; p++) {}
         if (p == PLACES) { ir_fail("slots"); return; }

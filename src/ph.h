@@ -81,7 +81,7 @@ typedef struct Ins { Op fn; u16 op, a, b, c; } Ins;
 typedef Value (*Native)(Vm *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
 typedef struct { u32 start, end, target, reg; } Try;
-typedef struct { Ctype *ret, **arg; u32 n; bool more, easy; } Csig; // more: ... at the end. easy: see c_easy
+typedef struct { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // more: ... at the end. easy: see c_easy
 typedef struct Cfn { void *at; Csig *sig; } Cfn;
 typedef struct Fn {
     const char *name, *file;
@@ -202,6 +202,7 @@ enum { E_INDEX, E_FOREACH };
     H(int, ph_grow, (Vm *, Ins *, u32)) \
     H(int, ph_call, (Vm *, Ins *, Value *, Value *)) \
     H(u64, ph_jump, (void *, Regs *, u32, u32)) \
+    H(Str *, ph_text, (Vm *, u64)) \
     H(void, ph_clear, (Vm *, Value *, u32)) \
     H(Value *, ph_named, (Value *, Value *)) \
     H(int, ph_isa, (Vm *, Value *, Value *, Value *)) \
@@ -451,10 +452,13 @@ INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
     }
     u32 kind = s->ret->kind;
     u64 out = ph_jump(c->at, q, kind, used);
+    u32 cut = 64 - 8 * s->ret->size; // above a small integer there may be anything
+    Value x = kind == C_VOID || (s->ret->of && !out) ? (Value){0} : s->text ? (Value){.s = ph_text(vm, out), .t = T_STR} : kind == C_F32 || kind == C_F64 ? c_get((u8 *)&out, C_F64)
+        : kind == C_BOOL ? (Value){.i = (u8)out != 0, .t = T_BOOL} : kind == C_U64 && out >> 63 ? (Value){.d = (double)out, .t = T_FLT}
+        : (Value){.i = kind & 1 ? (i64)(out << cut >> cut) : (i64)(out << cut) >> cut, .t = T_INT};
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) leave(vm, v + i);
     if (field) a->t = T_NULL;
-    Value x = kind == C_VOID || (s->ret->of && !out) ? (Value){0} : kind == C_F32 || kind == C_F64 ? c_get((u8 *)&out, C_F64) : c_get((u8 *)&out, (int)kind);
     set(vm, a, x);
     return true;
 }
