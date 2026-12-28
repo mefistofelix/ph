@@ -426,7 +426,7 @@ static bool ir_step(Vm *vm, Value **r, Ins **pc) { // runs an instruction and re
 // without a register stays in memory.
 // A node is a value: a number, a leaf (what a load gives, a meeting of ways) or an operation on nodes. The same operation is the same node.
 typedef struct { u8 op, real, cls, bits; int a, b, next, id; i64 k; } Nod;
-typedef struct { int base, off, val; u8 size, cls, dirty, zero; } Fact; // memory at base + off. dirty: not written yet
+typedef struct { int base, off, val; u8 size, cls, dirty, zero; int mem; } Fact; // memory at base + off. dirty: not written yet, there is still mem (0: who knows)
 typedef struct { int node, val; } Know;
 enum { FACTS = 512, KNOWS = 512, LATE = 12, PATH = 28, MAX_AT = 1500, MAX_SPOT = 6000 };
 typedef struct { Fact *m; Know *k; Fact late[LATE]; u16 nm, nk, nlate; bool spent; } State; // late: writes to the heap wait for the end of the operation. spent: something has been done, it cannot begin again
@@ -516,11 +516,13 @@ static u64 ir_mk(int op, u64 x, u64 y) {
     if (kb && op == IR_AND) {
         if (!((u64)k & ((u64)k + 1)) && ba <= bb) return (u64)a; // a mask that takes nothing away
         if (N(a).op == IR_AND && ir_isk(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num(N(N(a).b).k & k));
+        if (N(a).op == IR_ADD && ir_isk(N(a).b) && N(N(a).a).op == IR_AND && N(N(a).a).b == b && !((u64)k & ((u64)k + 1))) return ir_mk(op, ir_mk(IR_ADD, (u64)N(N(a).a).a, (u64)N(a).b), (u64)b);
         if (N(a).op == IR_OR && N(N(a).a).op == IR_SHL && ir_isk(N(N(a).a).b) && N(N(N(a).a).b).k >= bb) return ir_mk(op, (u64)N(a).b, (u64)b); // two halves put together
         if (N(a).op == IR_OR && N(N(a).b).op == IR_SHL && ir_isk(N(N(a).b).b) && N(N(N(a).b).b).k >= bb) return ir_mk(op, (u64)N(a).a, (u64)b);
     }
     if (op == IR_EQ) {
         if (a == b) return (u64)ir_num(1);
+        if (kb && !k && N(a).op == IR_OUT && N(a).cls == C_RC) return (u64)ir_num(0); // what is there has somebody that holds it
         if (kb && N(a).op == IR_ADD && ir_isk(N(a).b)) return ir_mk(op, (u64)N(a).a, (u64)ir_num((i64)((u64)k - (u64)N(N(a).b).k)));
         if (kb && N(a).op == IR_AND && ir_isk(N(a).b) && N(N(a).a).op == IR_ADD && ir_isk(N(N(a).a).b)) { // a narrow sum
             u64 m = (u64)N(N(a).b).k;
@@ -563,13 +565,13 @@ static int ir_fact(const State *s, int base, int off, int size) { // the place, 
 }
 static void ir_unfact(State *s, int i) { memmove(s->m + i, s->m + i + 1, (size_t)(--s->nm - i) * sizeof(Fact)); }
 static void ir_learn(State *s, int base, int off, int size, int cls, int val, bool dirty) {
-    int i = ir_fact(s, base, off, size);
+    int i = ir_fact(s, base, off, size), mem = !dirty || i < 0 ? 0 : s->m[i].dirty ? s->m[i].mem : s->m[i].val;
     if (i < 0) {
         if (s->nm == FACTS) { ir_fail("facts"); return; }
         i = ~i;
         memmove(s->m + i + 1, s->m + i, (size_t)(s->nm++ - i) * sizeof(Fact));
     }
-    s->m[i] = (Fact){base, off, val, (u8)size, (u8)cls, dirty, 0};
+    s->m[i] = (Fact){base, off, val, (u8)size, (u8)cls, dirty && val != mem, 0, dirty && val != mem ? mem : 0}; // back to what it was: there is nothing to write
 }
 static int ir_known(const Know *k, u32 n, int node) {
     int lo = 0, hi = (int)n;
@@ -724,10 +726,15 @@ static int ir_join(Spot *s, Phi p, int *v) { // the value itself if it is the sa
     s->phi[s->nphi++] = p;
     return p.node;
 }
+static bool ir_changed(const At *a, const Fact *f) { // since the operation began. If not, it can still begin again after f is written
+    const State *was = a->first->st;
+    int i = was ? ir_fact(was, f->base, f->off, f->size) : -1;
+    return i < 0 || was->m[i].val != f->val;
+}
 static void ir_meet(Spot *s) {
     State *old = s->head ? s->st : NULL, *a = s->in[0]->st;
     if (!s->head) s->nphi = 0; // only the beginning of a loop waits for what comes back
-    u32 n = s->nin, before = s->nphi;
+    u32 n = s->nin;
     if (n == 1 && !s->nphi) { ir_thaw(a); return; }
     int v[n]; // what lies there may be another kind of thing, coming from there: then nothing is known
     g.now = (State){.m = g.m, .k = g.k, .spent = a->spent};
@@ -736,19 +743,24 @@ static void ir_meet(Spot *s) {
         const Fact *f = a->m + i;
         if (old && ir_fact(old, f->base, f->off, f->size) < 0) continue;
         bool all = true, dirty = f->dirty;
+        int mem = dirty ? f->mem : f->val;
         v[0] = f->val;
         for (u32 j = 1; j < n && all; j++) {
             int q = ir_fact(s->in[j]->st, f->base, f->off, f->size);
-            if ((all = q >= 0 && s->in[j]->st->m[q].cls == f->cls)) { v[j] = s->in[j]->st->m[q].val; dirty |= s->in[j]->st->m[q].dirty; }
+            if ((all = q >= 0 && s->in[j]->st->m[q].cls == f->cls)) { const Fact *h = s->in[j]->st->m + q; v[j] = h->val; dirty |= h->dirty; if (mem != (h->dirty ? h->mem : h->val)) mem = 0; }
         }
-        if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v); }
+        if (all) { g.now.m[g.now.nm] = *f; g.now.m[g.now.nm].dirty = dirty; g.now.m[g.now.nm].mem = dirty ? mem : 0; g.now.m[g.now.nm++].val = ir_join(s, (Phi){.kind = 1, .base = f->base, .off = f->off, .size = f->size}, v); }
     }
     for (u32 i = 0; i < a->nk; i++) {
         bool all = !old || ir_known(old->k, old->nk, a->k[i].node) >= 0;
         for (u32 j = 1; j < n && all; j++) { int q = ir_known(s->in[j]->st->k, s->in[j]->st->nk, a->k[i].node); all = q >= 0 && s->in[j]->st->k[q].val == a->k[i].val; }
         if (all) g.now.k[g.now.nk++] = a->k[i];
     }
-    (void)before;
+    for (u32 j = 0; j < n; j++) for (int i = 0; i < s->in[j]->st->nm; i++) { // written on the way here, because it is not known any more: see ir_owed
+        const Fact *f = s->in[j]->st->m + i;
+        int q = f->dirty ? ir_fact(&g.now, f->base, f->off, f->size) : 0;
+        if (f->dirty && (q < 0 || !g.now.m[q].dirty)) g.now.spent |= ir_changed(s->at, f);
+    }
 }
 
 // ---- One block of an operation, with what is known where it begins.
@@ -759,11 +771,16 @@ static void ir_late(bool end) { // the writes that were waiting
     if (s->nlate && !end) s->spent = true;
     s->nlate = 0;
 }
-static void ir_flush(void) { // the frame and the machine, as whoever looks at them expects
-    State *s = &g.now;
-    for (u32 i = 0; i < s->nm; i++) if (s->m[i].dirty) { ir_eff((Eff){.op = E_STORE, .size = s->m[i].size, .a = s->m[i].base, .off = s->m[i].off, .b = s->m[i].val}); s->m[i].dirty = 0; }
-}
 static bool ir_own(int base) { return N(base).op == IR_R || N(base).op == IR_VM; } // memory that only we write
+static void ir_put(Fact *f) { // writes it now
+    g.now.spent |= ir_changed(g.at, f);
+    ir_eff((Eff){.op = E_STORE, .size = f->size, .a = f->base, .off = f->off, .b = f->val});
+    f->dirty = 0; f->mem = 0;
+}
+static void ir_flush(bool heap) { // the frame and the machine, as whoever looks at them expects; or only the counters
+    State *s = &g.now;
+    for (u32 i = 0; i < s->nm; i++) if (s->m[i].dirty && !(heap && ir_own(s->m[i].base))) ir_put(s->m + i);
+}
 static void ir_write(int base, int off, int size, int cls, int val) {
     State *s = &g.now;
     int at = ir_fact(s, base, off, size);
@@ -773,13 +790,13 @@ static void ir_write(int base, int off, int size, int cls, int val) {
         if (N(hi).op != IR_SHL) { int t = hi; hi = lo; lo = t; }
         if (N(hi).op == IR_SHL && ir_isk(N(hi).b) && N(N(hi).b).k == 32 && N(lo).bits <= 32) { ir_write(base, off, 4, cls, lo); ir_write(base, off + 4, 4, cls, N(hi).a); return; }
     }
-    bool own = ir_own(base);
+    bool own = ir_own(base), waits = own || cls == C_RC; // a counter waits too: what is taken for a moment and left again is never counted
     int root = N(ir_root(base)).op;
     if (!own && (root == IR_R || root == IR_VM)) { ir_fail("a register chosen while running"); return; }
     for (int i = 0; i < s->nm; i++) {
         Fact *f = s->m + i;
         if (f->base == base) {
-            if (f->off >= off + size || f->off + f->size <= off) continue;
+            if (f->off >= off + size || f->off + f->size <= off || (f->off == off && f->size == size)) continue;
             if (f->dirty && f->size == 8 && size == 4) { // one half of what was there stays
                 int hi = f->off == off ? MK(IR_SHR, ir_as(f->val, false), ir_num(32)) : MK(IR_AND, ir_as(f->val, false), ir_num(0xFFFFFFFF)), o = f->off == off ? off + 4 : off - 4, c = f->cls;
                 ir_unfact(s, i);
@@ -788,10 +805,10 @@ static void ir_write(int base, int off, int size, int cls, int val) {
                 continue;
             }
             ir_unfact(s, i--);
-        } else if (!own && !ir_own(f->base) && f->cls == cls && !(cls == C_TAG && ir_isk(val) && f->val == val)) ir_unfact(s, i--);
+        } else if (!own && !ir_own(f->base) && f->cls == cls && !(cls == C_TAG && ir_isk(val) && f->val == val)) { if (f->dirty) ir_put(f); ir_unfact(s, i--); }
     }
-    ir_learn(s, base, off, size, cls, val, own);
-    if (own) return;
+    ir_learn(s, base, off, size, cls, val, waits);
+    if (waits) return;
     for (u32 i = 0; i < s->nlate; i++) if (s->late[i].base == base && s->late[i].off == off && s->late[i].size == size) { s->late[i].val = val; return; }
     if (s->nlate == LATE) ir_late(false);
     s->late[s->nlate++] = (Fact){base, off, val, (u8)size, (u8)cls, 0, 0};
@@ -812,7 +829,10 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
         return ir_as(MK(IR_OR, MK(IR_SHL, h, ir_num(32)), l), real);
     }
     for (u32 j = 0; j < s->nlate; j++) if (s->late[j].cls == cls && (s->late[j].base != base || !(s->late[j].off >= off + size || s->late[j].off + s->late[j].size <= off))) { ir_late(false); break; }
-    for (int j = 0; j < s->nm; j++) if (s->m[j].dirty && s->m[j].base == base && !(s->m[j].off >= off + size || s->m[j].off + s->m[j].size <= off)) { ir_fail("part of a value"); return ir_num(0); }
+    for (int j = 0; j < s->nm; j++) { // part of it is not there yet, or it may be the same counter
+        Fact *f = s->m + j;
+        if (f->dirty && (f->base == base ? f->off < off + size && off < f->off + f->size : cls == C_RC && f->cls == C_RC && !ir_own(base) && !ir_own(f->base))) ir_put(f);
+    }
     int root = N(ir_root(base)).op; // only C writes the tables of the machine
     if (!ir_own(base) && (root == IR_R || (root == IR_VM && cls != C_KNOWN && cls < C_FIELD))) { ir_fail("a register chosen while running"); return ir_num(0); }
     int v = ir_node(IR_OUT, real, (int)g.spot->id, n, (i64)size, size == 4 && real ? 64 : size * 8, cls);
@@ -855,8 +875,8 @@ static void ir_begin(At *a) { // an operation begins: what does not depend on ho
         // Nobody reads it any more, and it owns nothing: a temporary never does by now, a variable if it is a number.
         int t = ir_fact(s, r, w->base + k * 16 + 8, 4);
         if (k < (int)w->fn->nlocals && !(t >= 0 && ir_isk(s->m[t].val) && N(s->m[t].val).k < T_STR)) continue;
-        if (part == 8 && f->size == 4) { if (f->dirty || !ir_isk(f->val)) { f->val = ir_num(T_NULL); f->dirty = true; } }
-        else if (part >= 8 && f->size == 8) { *f = (Fact){r, w->base + k * 16 + 8, ir_num(T_NULL), 4, C_TAG, true, 0}; }
+        if (part == 8 && f->size == 4) { if (f->dirty || !ir_isk(f->val)) { if (!f->dirty) f->mem = f->val; f->val = ir_num(T_NULL); f->dirty = f->mem != f->val; if (!f->dirty) f->mem = 0; } }
+        else if (part == 8 && f->size == 8 && t < 0) { *f = (Fact){r, w->base + k * 16 + 8, ir_num(T_NULL), 4, C_TAG, true, 0, 0}; }
         else ir_unfact(s, i--);
     }
 }
@@ -937,7 +957,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     static const char *const milds[] = {"ph_arith", "ph_concat", "ph_get", "ph_test", "ph_branch", "ph_compare", "ph_truth", "ph_same_c", "ph_is", "ph_isa", "ph_echo", "ph_clear"};
     for (u32 j = 0; j < sizeof milds / sizeof *milds; j++) mild |= !strcmp(i->fn, milds[j]);
     ir_late(false);
-    if (!frees) ir_flush();
+    ir_flush(frees); // what is freed releases what it holds
     int out = i->out >= 0 ? ir_node(IR_OUT, false, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
     ir_eff((Eff){.op = E_CALL, .out = out, .in = i, .args = memcpy(ir_room(i->n * sizeof(int)), x, i->n * sizeof(int))});
     s->spent = true;
@@ -982,7 +1002,7 @@ static void ir_tail(int r, int pc) { // the operation ends: the registers and th
         if (g.ok) ir_send(0, t, 0);
         return;
     }
-    ir_flush();
+    ir_flush(false);
     ir_eff((Eff){.op = to && !to->up ? E_LEAVE : E_DYN, .a = r, .b = pc, .pc = in, .at = a});
 }
 static void ir_block(Spot *s) {
@@ -1022,7 +1042,7 @@ static void ir_block(Spot *s) {
             if (i->flag & REAL && i->bits == 32 && at >= 0) ir_unfact(&g.now, at); // rounded
         } else if (i->op == I_CALL) ir_call(i, x, n);
         else if (i->op == I_TAIL) { ir_tail(x[0], x[1]); break; }
-        else if (i->op == I_RET) { ir_flush(); ir_eff((Eff){.op = E_END}); break; } // of the program
+        else if (i->op == I_RET) { ir_flush(false); ir_eff((Eff){.op = E_END}); break; } // of the program
         else if (i->op == I_JMP) { ir_way(0, (u32)i->a[0].k); break; }
         else if (i->op == I_SELECT && ir_isk(x[0])) a->e[i->out] = ir_as(x[N(x[0]).k ? 1 : 2], i->flag & REAL);
         else if (i->op == I_BR) {
@@ -1139,7 +1159,7 @@ static int ir_part(int v, int size) { // what has to be computed to store so man
     while (N(v).op == IR_AND && ir_isk(N(v).b) && !(~N(N(v).b).k & ((1ll << size * 8) - 1))) v = N(v).a;
     return v;
 }
-static void ir_all_cold(const At *a) { for (u32 i = 0; i < a->st->nm; i++) if (a->st->m[i].dirty) ir_cold(ir_part(a->st->m[i].val, a->st->m[i].size)); }
+static void ir_all_cold(const At *a) { for (u32 i = 0; i < a->st->nm; i++) if (a->st->m[i].dirty) { ir_cold(ir_part(a->st->m[i].val, a->st->m[i].size)); ir_cold(a->st->m[i].base); } }
 static void ir_add(Blk *b, Mop o) {
     o.nu = (u8)m.nu;
     if (m.nu > 250) ir_fail("too many values");
@@ -1821,7 +1841,11 @@ static void ir_show(void) {
             if (e->op == E_CALL) { printf(" %d = %s(", e->out, e->in->fn); for (u32 q = 0; q < e->in->n; q++) { if (q) printf(", "); ir_say(e->args[q]); } printf(")"); }
             puts("");
         }
-        printf("      ->"); for (int j = 0; j < 2; j++) if (s->out[j].to) printf(" %u", s->out[j].to->id); puts("");
+        printf("      ->"); for (int j = 0; j < 2; j++) if (s->out[j].to) {
+            printf(" %u", s->out[j].to->id);
+            for (u32 q = 0; q < s->out[j].st->nm; q++) if (ir_owed(s->out + j, q)) { const Fact *f = s->out[j].st->m + q; printf(" {"); ir_say(f->base); printf("+%d.%d=", f->off, f->size); ir_say(f->val); printf("}"); }
+        }
+        puts("");
     }
 }
 #endif
