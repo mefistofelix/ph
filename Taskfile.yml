@@ -24,12 +24,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src {{.B}}/timelib.a {{.B}}/pcre2.a -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2]
+    deps: [stencils, timelib, pcre2, sqlite]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -98,6 +98,18 @@ tasks:
             -Ideps/pcre2/src -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DPCRE2_EXPORT= -DHAVE_MEMMOVE=1 -DSUPPORT_PCRE2_8=1 -DSUPPORT_UNICODE=1 -DSUPPORT_JIT=1
             -DHEAP_LIMIT=20000000 -DLINK_SIZE=2 -DMATCH_LIMIT=10000000 -DMATCH_LIMIT_DEPTH=10000000 -DMAX_NAME_COUNT=10000 -DMAX_NAME_SIZE=128
             -DMAX_VARLOOKBEHIND=255 -DNEWLINE_DEFAULT=2 -DPARENS_NEST_LIMIT=250
+
+  sqlite: # databases
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: sqlite
+          FILES: deps/sqlite/sqlite3.c
+          URL: https://www.sqlite.org/2026/sqlite-amalgamation-3530200.zip
+          OPTIONS: >-
+            -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
+            -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
 
   lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files
     internal: true

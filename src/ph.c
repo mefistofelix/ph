@@ -499,10 +499,17 @@ API int ph_throw(Vm *vm, Ins *pc, Value err) { // without pc it only leaves the 
         f = FRAME(vm->r)->fn;
     }
 }
+#define THING(v) (*(void **)DATA((v).m))
 static Arr *mem_arr(Vm *vm, Mem *m);
 API int ph_fail(Vm *vm, Ins *pc, int code, Value *v) {
     const char *t = type_names[v->t];
-    if (code == E_FOREACH && v->t == T_MEM) { set(vm, v, ARR(mem_arr(vm, v->m))); return ph_next(vm, v, vm->r + pc->c); }
+    if (code == E_FOREACH && v->t == T_MEM) {
+        Type *k = v->m->type;
+        Value x = k->each ? k->each(vm, THING(*v)) : ARR(mem_arr(vm, v->m));
+        if (vm->failed) { vm->failed = false; return ph_throw(vm, pc, x); }
+        set(vm, v, x);
+        return ph_next(vm, v, vm->r + pc->c);
+    }
     if (code == E_INDEX) return THROW("Error", "cannot write an element into %s", t);
     return THROW("TypeError", "foreach needs an array, not %s", t);
 }
@@ -555,6 +562,7 @@ static void mem_values(Vm *vm, u8 *p, Ctype *t, bool add) { // counts the ph val
     else for (u32 i = 0; i < t->n; i++) { Part q = part(t, i); mem_values(vm, p + q.off, q.t, add); }
 }
 static void mem_free(Vm *vm, Mem *m) {
+    if (m->type->end) m->type->end(vm, THING(MEM(m)));
     mem_values(vm, m->data, m->type->ct, false);
     drop(vm, m->extra);
     give(vm, m, MEM_SIZE(m->type->ct));
@@ -566,6 +574,16 @@ static Mem *mem_copy(Vm *vm, u8 *p, Type *type, Value extra) {
     m->extra = copy(extra);
     return m;
 }
+// ---- Things of C: a database, a connection, a document. The value holds what a library made. Who copies it has the same one, and it ends when nobody
+// has it. Its methods are in the tables of the library, "PDO.exec". each: the array that foreach goes through, or an error with vm->failed.
+[[maybe_unused]] static Type *thing_type(Vm *vm, const char *name, void (*end)(Vm *, void *), Value (*each)(Vm *, void *)) {
+    Type *t = type_new(vm, name, K_MEMORY);
+    t->known = true; t->end = end; t->each = each;
+    t->ct = keep(vm, sizeof(Ctype));
+    *t->ct = (Ctype){.name = name, .shape = t->id + 1, .kind = C_STRUCT, .size = sizeof(void *), .align = sizeof(void *), .any = true, .type = t};
+    return t;
+}
+[[maybe_unused]] static Value thing(Vm *vm, Type *t, void *p) { Value v = MEM(mem_new(vm, t)); THING(v) = p; return v; }
 static bool mem_field(u8 **p, Ctype **t, i64 i, Str *s) { // from a struct or an array to one of its elements
     if ((*t)->kind == C_ARRAY && !s && (u64)i < (*t)->n) { *t = (*t)->of; *p += i * (*t)->size; return true; }
     if ((*t)->kind == C_STRUCT && s) for (Field *f = (*t)->f, *end = f + (*t)->n; f < end; f++)
@@ -659,6 +677,7 @@ static bool mem_enter(Vm *vm, Value *key, i64 i, Str *s, Mem **whole) {
     Value *v = vm->ref;
     *whole = NULL;
     if (v != &vm->cell) {
+        if (v->m->type->end) { vm->at.t = v->m->type->ct; return false; } // it has no fields
         if (v->m->rc > 1) set(vm, v, MEM(mem_copy(vm, v->m->data, v->m->type, v->m->extra)));
         *whole = v->m;
         vm->at.p = v->m->data; vm->at.t = v->m->type->ct;
@@ -721,6 +740,7 @@ API int ph_is(Vm *vm, Value *a, Value *b, Value *type) {
     return set_bool(vm, a, type_is(type_of(b), t, 0) || vm->base[b->t] == t);
 }
 static void adopt(Vm *vm, Arr *a, Value *v, Str *s);
+static Value *std_method(Vm *vm, Type *t, const char *name);
 static Value *method_of(Vm *vm, Value *self, Str *name) {
     Value *f = type_method(type_of(self), name, 0);
     return f ? f : type_method(vm->base[self->t], name, 0);
@@ -737,6 +757,7 @@ API int ph_method(Vm *vm, Ins *pc, Value *base, Value *name) {
         set(vm, base + 2, (Value){.t = T_UNDEF});
         return 1;
     }
+    if (!f && t && t->end) f = std_method(vm, t, name->s->s);
     if (!f || f->t != T_FN) return THROW("Error", "%s has no method %s", t ? t->name : type_names[base[2].t], name->s->s);
     *known = (Found){any, name->s, f, base[2].t}; // forgotten when a file adds names
     base[0] = *f; // not counted: methods are never freed
@@ -833,7 +854,7 @@ static bool same(Value *b, Value *c) { // ===
         }
         return true;
     case T_MEM:
-        return b->m == c->m || (same_layout(b->m->type->ct, c->m->type->ct) && mem_same(b->m->data, c->m->data, b->m->type->ct)
+        return b->m == c->m || (!b->m->type->end && same_layout(b->m->type->ct, c->m->type->ct) && mem_same(b->m->data, c->m->data, b->m->type->ct)
             && same(&b->m->extra, &c->m->extra));
     }
     return b->i == c->i;
@@ -1158,7 +1179,7 @@ API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
         drop(vm, called);
         return e;
     }
-    if (f->native != n_type) for (u32 i = 0; i < n; i++) if (a[2 + i].t == T_MEM) set(vm, a + 2 + i, ARR(mem_arr(vm, a[2 + i].m)));
+    if (f->native != n_type) for (u32 i = 0; i < n; i++) if (a[2 + i].t == T_MEM && !a[2 + i].m->type->end) set(vm, a + 2 + i, ARR(mem_arr(vm, a[2 + i].m)));
     if (f->params && !std_args(vm, f, &n, a + 2)) {
         for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) ph_clear(vm, a + 2 + i, 1);
         if (loose) drop(vm, called);
@@ -5420,7 +5441,7 @@ static const StdConst *std_const(const char *name, size_t n) {
 static Value std_value(Vm *vm, const StdConst *c) { return c->text ? str_lit(vm, c->text) : c->v; }
 static u32 std_kinds(const char *s, size_t n) { // int|string, ?array
     static const struct { const char *name; u32 bits; } kinds[] = {{"int", 1 << T_INT}, {"float", 1 << T_FLT}, {"string", 1 << T_STR}, {"bool", 1 << T_BOOL}, {"false", 1 << T_BOOL}, {"true", 1 << T_BOOL}, {"null", 1 << T_NULL}, {"void", 1 << T_NULL},
-        {"array", 1 << T_ARR}, {"callable", 1 << T_FN | 1 << T_STR}, {"mixed", 0xFFFF}};
+        {"array", 1 << T_ARR}, {"callable", 1 << T_FN | 1 << T_STR}, {"object", 1 << T_MEM}, {"mixed", (1 << (T_MEM + 1)) - 1}};
     u32 bits = 0;
     if (n && *s == '?') { bits = 1 << T_NULL; s++; n--; }
     for (size_t k; n; s += k, n -= k) {
@@ -5498,6 +5519,17 @@ static Value *std_get(Vm *vm, const char *name) { // it comes into being now
     }
     return NULL;
 }
+static Value *std_method(Vm *vm, Type *t, const char *name) { // of a thing of C
+    size_t n = strlen(t->name), m = strlen(name);
+    EACH_STD(fns, std) {
+        const char *s = std->sig + (*std->sig == '!');
+        if (!std->fn || strncmp(s, t->name, n) || s[n] != '.' || strncmp(s + n + 1, name, m) || s[n + 1 + m] != '(') continue;
+        define(vm, t, strcpy(keep(vm, m + 1), name), std_make(vm, std));
+        memset(vm->found, 0, sizeof vm->found); // the names may have moved
+        return names_get(t, name);
+    }
+    return NULL;
+}
 static Clo *fn_called(Vm *vm, const char *name) { // a function given by its name, as a text
     Value *v = names_get(vm->root, name);
     if (!v) v = std_get(vm, name);
@@ -5529,10 +5561,10 @@ static bool std_as(Vm *vm, u32 kinds, Value *v) { // converts as PHP does
     return true;
 }
 static bool std_args(Vm *vm, Fn *f, u32 *count, Value *v) { // the arguments of a native function, as it wants them. False: the error is in vm->err
-    u32 n = *count, most = f->nparams;
+    u32 n = *count, most = f->nparams, self = most && !strcmp(f->params->name, "this"); // is not counted
     if (n < f->nmin || (n > most && !f->more)) {
         u32 want = n < f->nmin ? f->nmin : most;
-        set(vm, &vm->err, error_new(vm, "ArgumentCountError", "%s() expects %s %u argument%s, %u given", f->name, f->nmin == most && !f->more ? "exactly" : n < f->nmin ? "at least" : "at most", want, want == 1 ? "" : "s", n));
+        set(vm, &vm->err, error_new(vm, "ArgumentCountError", "%s() expects %s %u argument%s, %u given", f->name, f->nmin == most && !f->more ? "exactly" : n < f->nmin ? "at least" : "at most", want - self, want - self == 1 ? "" : "s", n - self));
         return false;
     }
     for (u32 i = 0; i < n; i++) {
@@ -5541,7 +5573,7 @@ static bool std_args(Vm *vm, Fn *f, u32 *count, Value *v) { // the arguments of 
         if (LIKELY(p->kinds >> v[i].t & 1)) continue;
         if (std_as(vm, p->kinds, v + i)) continue;
         bool named = !(f->more && i >= most - 1);
-        set(vm, &vm->err, error_new(vm, "TypeError", "%s(): Argument #%u%s%s%s must be of type %s, %s given", f->name, i + 1, named ? " ($" : "", named ? p->name : "", named ? ")" : "", p->type, v[i].t == T_BOOL ? v[i].i ? "true" : "false" : type_names[v[i].t]));
+        set(vm, &vm->err, error_new(vm, "TypeError", "%s(): Argument #%u%s%s%s must be of type %s, %s given", f->name, i + 1 - self, named ? " ($" : "", named ? p->name : "", named ? ")" : "", p->type, v[i].t == T_MEM ? v[i].m->type->name : v[i].t == T_BOOL ? v[i].i ? "true" : "false" : type_names[v[i].t]));
         return false;
     }
     for (; n < most - f->more; n++) v[n] = copy(f->params[n].def);

@@ -1,0 +1,77 @@
+same one: 3
+equal: [true,true,false,false,false]
+no method: Error: PDO has no method nothing
+read a field: null
+isset: false
+read an element: null
+write a field: Error: PDO has no field x
+write an element: Error: PDO has no field k
+append: Error: cannot write an element into struct
+unset fine
+json: []
+count: TypeError: count(): Argument #1 ($value) must be of type array, PDO given
+text: "Struct"
+sum: TypeError: arithmetic on struct
+too few: ArgumentCountError: PDO.exec() expects exactly 1 argument, 0 given
+too many: ArgumentCountError: PDO.exec() expects exactly 1 argument, 3 given
+in an array: 3
+0=1 1=2 2=3 
+1
+[1,2,3]
+NULL not array
+object(PDO)
+PDO Object
+
+[[],1]
+array(2) {
+  [0]=>
+  object(PDO)
+  [1]=>
+  int(1)
+}
+Array
+(
+    [0] => PDO Object
+
+    [1] => 1
+)
+a:1:{i:0;i:1;}2
+in 1
+eq
+2
+3
+same
+7
+end
+TypeError: count(): Argument #1 ($value) must be of type array, PDO given
+TypeError: strlen(): Argument #1 ($string) must be of type string, PDO given
+TypeError: array_keys(): Argument #1 ($array) must be of type array, PDO given
+["object","PDO",true,false]
+"a:1:{i:0;a:0:{}}"
+1
+PDOException: SQLSTATE[HY000]: General error: 1 malformed JSON
+PDOException: SQLSTATE[HY000]: General error: 1 malformed JSON
+array(1) {
+  [0]=>
+  array(2) {
+    ["x"]=>
+    int(1)
+    ["y"]=>
+    int(2)
+  }
+}
+Array
+(
+    [0] => Array
+        (
+            [x] => 1
+            [y] => 2
+        )
+
+)
+[
+  [
+    'x': 1,
+    'y': 2,
+  ],
+]a:1:{i:0;a:2:{s:1:"x";i:1;s:1:"y";i:2;}}array

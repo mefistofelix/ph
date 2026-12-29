@@ -220,7 +220,8 @@ STD(lcg_value) { u64 x; chance(&x, 8); return FLT((double)(x >> 11) / 9007199254
 // ------------------------------------------------------------------------------- types and text
 
 STD(gettype) { static const char *const t[] = {"NULL", "boolean", "integer", "double", "", "string", "array", "object", "object"}; return str_lit(vm, t[v->t]); }
-STD(get_debug_type) { return str_lit(vm, v->t == T_FN ? "Closure" : type_names[v->t]); }
+STD(get_debug_type) { return str_lit(vm, v->t == T_FN ? "Closure" : v->t == T_MEM ? v->m->type->name : type_names[v->t]); }
+STD(is_object) { return BOOL(v->t == T_MEM || v->t == T_FN); }
 STD(is_int) { return BOOL(v->t == T_INT); }
 STD(is_float) { return BOOL(v->t == T_FLT); }
 STD(is_string) { return BOOL(v->t == T_STR); }
@@ -1231,6 +1232,8 @@ STD(ob_get_level) { i64 k = 0; for (Echo *o = vm->out; o->up; o = o->up) k++; re
 STD(flush) { finish(vm); return NIL; }
 
 static Str *shown(Vm *vm, Str *s, Value *v, u32 in) { // print_r
+    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(vm, v->m)); s = shown(vm, s, &a, in); drop(vm, a); return s; }
+    if (v->t == T_MEM) return str_puts(vm, str_puts(vm, s, v->m->type->name), " Object\n");
     if (v->t != T_ARR) return str_text(vm, s, v);
     s = str_fill(vm, str_puts(vm, s, "Array\n"), ' ', in);
     s = str_puts(vm, s, "(\n");
@@ -1240,7 +1243,9 @@ static Str *shown(Vm *vm, Str *s, Value *v, u32 in) { // print_r
 STD(print_r) { Str *s = shown(vm, str_new(vm, "", 0), v, 0); if (v[1].i) return STR(s); echo(vm, s); return YES; }
 static Str *dumped(Vm *vm, Str *s, Value *v, u32 in) { // var_dump
     char b[80];
+    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(vm, v->m)); s = dumped(vm, s, &a, in); drop(vm, a); return s; }
     s = str_fill(vm, s, ' ', in);
+    if (v->t == T_MEM) return str_puts(vm, str_puts(vm, str_puts(vm, s, "object("), v->m->type->name), ")\n");
     if (v->t == T_ARR) {
         s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, "array(%u) {\n", v->a->count));
         EACH(v->a, i, x) {
@@ -1259,6 +1264,7 @@ static Str *dumped(Vm *vm, Str *s, Value *v, u32 in) { // var_dump
 }
 STD(var_dump) { for (int i = 0; i < n; i++) echo(vm, dumped(vm, str_new(vm, "", 0), v + i, 0)); return NIL; }
 static Str *source(Vm *vm, Str *s, Value *v, u32 in) { // var_export: in the syntax of ph
+    if (v->t == T_MEM) { Value a = ARR(mem_arr(vm, v->m)); s = source(vm, s, &a, in); drop(vm, a); return s; }
     if (v->t == T_NULL || v->t == T_BOOL) return str_puts(vm, s, !v->t ? "null" : v->i ? "true" : "false");
     if (v->t == T_STR) {
         s = str_add(vm, s, "'", 1);
@@ -1474,6 +1480,7 @@ STD(json_last_error_msg) { return str_lit(vm, json_message(std_of(vm)->json)); }
 static Str *packed(Vm *vm, Str *s, Value *v) {
     char b[80];
     #define PUT(...) s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, __VA_ARGS__))
+    if (v->t == T_MEM) { Value a = ARR(mem_arr(vm, v->m)); s = packed(vm, s, &a); drop(vm, a); return s; }
     if (v->t == T_NULL || v->t == T_FN) return str_puts(vm, s, "N;");
     if (v->t == T_BOOL || v->t == T_INT) { PUT("%c:%lld;", v->t == T_INT ? 'i' : 'b', (long long)v->i); return s; }
     if (v->t == T_FLT) return str_puts(vm, str_text(vm, str_puts(vm, s, "d:"), v), ";");
@@ -1909,7 +1916,7 @@ static const Std std_fns[] = {
     {"mt_getrandmax(): int", f_mt_getrandmax}, {"getrandmax(): int", f_mt_getrandmax}, {"!random_int(int $min, int $max): int", f_random_int}, {"!random_bytes(int $length): string", f_random_bytes}, {"!lcg_value(): float", f_lcg_value},
     // types
     {"gettype(mixed $value): string", f_gettype}, {"get_debug_type(mixed $value): string", f_get_debug_type}, {"is_int(mixed $value): bool", f_is_int}, {"is_integer(mixed $value): bool", f_is_int}, {"is_long(mixed $value): bool", f_is_int}, {"is_float(mixed $value): bool", f_is_float},
-    {"is_double(mixed $value): bool", f_is_float}, {"is_string(mixed $value): bool", f_is_string}, {"is_bool(mixed $value): bool", f_is_bool}, {"is_array(mixed $value): bool", f_is_array}, {"is_iterable(mixed $value): bool", f_is_array}, {"is_countable(mixed $value): bool", f_is_array},
+    {"is_double(mixed $value): bool", f_is_float}, {"is_string(mixed $value): bool", f_is_string}, {"is_bool(mixed $value): bool", f_is_bool}, {"is_array(mixed $value): bool", f_is_array}, {"is_object(mixed $value): bool", f_is_object}, {"is_iterable(mixed $value): bool", f_is_array}, {"is_countable(mixed $value): bool", f_is_array},
     {"is_null(mixed $value): bool", f_is_null}, {"is_scalar(mixed $value): bool", f_is_scalar}, {"is_numeric(mixed $value): bool", f_is_numeric}, {"!is_callable(mixed $value): bool", f_is_callable}, {"!function_exists(string $function): bool", f_function_exists},
     {"boolval(mixed $value): bool", f_boolval}, {"intval(mixed $value, int $base = 10): int", f_intval}, {"floatval(mixed $value): float", f_floatval}, {"doubleval(mixed $value): float", f_floatval}, {"strval(mixed $value): string", f_strval},
     // text

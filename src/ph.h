@@ -79,6 +79,7 @@ struct Type {
     Value names;         // methods, or for a file everything it defines: functions, types as TYPE(), states as "$name"
     Type **list; u32 nlist;
     Ctype *ct;    // null: no layout
+    void (*end)(Vm *, void *); Value (*each)(Vm *, void *); // of a thing of C, see thing()
 };
 enum { SLOTS = 40 };
 

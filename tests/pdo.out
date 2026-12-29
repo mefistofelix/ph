@@ -1,0 +1,50 @@
+0
+[true,1,"1"]
+[true,1,"2"]
+[true,1,"3"]
+{"id":1,"0":1,"name":"one","1":"one","price":1.5,"2":1.5,"data":null,"3":null}
+{"id":2,"name":"two","price":2.0,"data":"x"}
+[3,"three",null,"è"]
+false
+4
+{"one":1,"three":3,"two":2}
+{"1":{"name":"one","price":1.5},"2":{"name":"two","price":2.0},"3":{"name":"three","price":null}}
+{"1":[["one",1.5],["three",null]],"0":[["two",2.0]]}
+{"1":[{"name":"one","1":"one","price":1.5,"2":1.5},{"name":"three","1":"three","price":null,"2":null}],"0":[{"name":"two","1":"two","price":2.0,"2":2.0}]}
+{"1":["one","three"],"0":["two"]}
+{"1":"three","0":"two"}
+["one","three","two"]
+["one","three","two"]
+[{"1":1,"x":2.5,"7":null}]
+{"1":1,"0":1,"x":2.5,"2":2.5,"7":null,"3":null}
+true
+["two","one"]
+true
+"three"
+"two"
+false
+["one"]
+[{"id":1,"name":"one"}]
+[false,true,true,3,0,true,3]
+[true,2,true,18.0]
+["'it''s'","''","sqlite"]
+[9223372036854775807,-1,1.0e+300,"","A\u0000B"]
+PDOException: There is no active transaction
+PDOException: SQLSTATE[HY000]: General error: 1 near "nothing": syntax error
+PDOException: SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: t.name
+PDOException: SQLSTATE[HY000]: General error: 1 incomplete input
+PDOException: SQLSTATE[HY000]: General error: 25 column index out of range
+PDOException: SQLSTATE[HY000]: General error: 25 column index out of range
+ValueError: PDO.query(): Argument #1 ($query) must not be empty
+ValueError: Invalid column index
+PDOException: SQLSTATE[HY000]: General error: PDO.FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns.
+ValueError: Invalid column index
+PDOException: SQLSTATE[HY000] [14] unable to open database file
+PDOException: could not find driver
+TypeError: PDO.exec(): Argument #1 ($statement) must be of type string, array given
+PDOException: There is already an active transaction
+[0,{"a":1,"b":2}]
+[1,{"a":3,"b":4}]
+true
+[]
+false
