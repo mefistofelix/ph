@@ -23,9 +23,9 @@ execution point, registers. Most requirements follow from this:
 | Garbage collection | The roots are exact, no scanning of C stacks |
 | iOS, Android | No assembly to switch stacks |
 
-Native functions that call back into ph (`array_map`, `usort`) are written in ph. One case remains: a C library
-calling a ph callback that suspends. It needs a separate native stack (fcontext), and that coroutine cannot be saved
-until the C call returns.
+Native functions that call back into ph (`array_map`, `usort`) are written in ph. A callback called by a C library is a
+coroutine like the others: if it waits, C gets null at once and it goes on later. So no native stack is ever needed; only a callback
+whose result C uses cannot wait.
 
 ## 3. One source, three forms [done on x86-64, Windows and Linux]
 
@@ -195,10 +195,38 @@ updates and more in-place writes. This is the useful idea behind V's autofree an
 else for us: its default collector is Boehm (conservative), and its documentation still calls autofree a work in
 progress.
 
-## 6. Async [decided]
+## 6. Async [done, all three forms]
 
-I/O suspends only the current coroutine; there is no `async`/`await`. Tasks switch only on I/O, waits or `yield`, so code
-between two I/O operations is atomic. A child task does not outlive its parent unless `spawn detached`.
+What waits suspends only its coroutine; there is no `async`/`await`. Coroutines switch only where one waits, so code between two waits is atomic. Everything runs on one thread.
+
+```php
+$t = spawn load($url)                   // runs until it waits, then who made it goes on. $t is a task
+$t.wait()                               // its value, or its error; $t.wait(5) throws TimeoutError after 5 seconds. $t() is $t.wait()
+$t.cancel()                             // throws Cancelled where it waits
+spawn fn() { ... }                      // also a function on the spot
+spawn load($url) with $globals          // with globals of its own
+spawn detached log($text)               // nobody waits for it
+sleep(0.1)
+$x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls $done(value)
+```
+
+- **`$globals`** belongs to the coroutine, not to the process: `$globals.user`. Without `with` a child has the same as who made it, and what one writes the other sees. `with` gives it a copy of an
+  array, usually `$globals` itself: a server does so for each request. `state` is for what all share.
+- **Children end before their parent does.** A task ends when its body and its children have. If the body fails, the children are cancelled. An error that nobody waited for goes to the parent, at its
+  next wait or at its end: never lost. `detached` has no parent: its error is printed, and the exit code of the process is 1.
+- `catch (Error $e)` does not catch `Cancelled`, or a coroutine could not be stopped; `catch (Cancelled $e)` does, to clean up. Who waits for a cancelled task gets an `Error`.
+- **When all wait and nothing can happen** the oldest one gets an error that says where each of them waits.
+- `ob_start` belongs to the coroutine; a child writes in the buffer that was open when it was made.
+- The program ends when no coroutine is left.
+
+**How it is made.** A task is something that will end with a value. A coroutine is a task with a stack; a promise, what `suspend` waits for, is a task without one. No C function of ph calls ph code
+(section 2), so to change coroutine it is enough to change the stack, the registers and the instruction: `call` already allows it, for errors and for a stack that grows. It is the same
+in the three forms, and compiled code did not change. No Boost, no assembly, nothing for each system. A coroutine takes 6 KB, and its stack grows. Making one and waiting for its value takes
+about 250 ns, a turn of `sleep(0)` through the loop 280 ns.
+
+**A callback is a coroutine.** When C calls ph (`ph_callback`), the function runs at once on a stack of its own. If it waits, C gets null and it goes on later.
+
+Left for later: channels, `parallel`.
 
 ## 7. Code: loading, versions, reload [decided]
 
@@ -255,40 +283,57 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 
 | Need | Choice | Why |
 |---|---|---|
-| Event loop | **None in ph**: who uses it gives `wake` | It has to live inside loops of others, or with none at all |
-| I/O of the `ph` command: sockets, timers, processes, pipes, console, DNS, files, directories | A library over **libuv** [proposed] | The de facto standard, solved on all five systems; about 200 KB, only where it is linked |
+| Event loop | **One of ours, small, always there**: anything else that has a loop is added to it | The same from the terminal and with a GUI, on every system |
+| Sockets, timers, processes, pipes, console, DNS, files, directories | A library over **libuv** [proposed] | The de facto standard, solved on all five systems; about 200 KB, only where it is linked |
 | C calls that block | A pool of ours, that starts when it is first used | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
 | Journal and local database | **SQLite** | One file, transactional, and users want it anyway |
 | Serializer, arrays, strings, JSON, parser | Ours | They work directly on our values |
 
-### What ph and who uses it say to each other
+### The loop [done]
 
 ```c
-typedef struct { void (*wake)(void *x); void *x; } PhHost;  // called from any thread: make the main one call ph_run
-Ph  *ph_new(const PhHost *host);                            // NULL: there is no loop
-void ph_run(Ph *);                                          // the main thread: goes on with the coroutines that can
-void ph_done(Ph *, PhTicket, PhValue);                      // any thread: this happened
+void ph_loop(ph) { while (ph_run(ph)) wait(x, fd, n); }     // wait is the only place where ph sleeps
+bool ph_run(ph);                                            // goes on with who can, never waits. False: no coroutine is left
+void ph_done(ph, ticket, value);                            // from any thread: this happened
+bool ph_add(ph, (PhLoop){.fd, .step, .wait, .x});           // something else that has a loop. Each part is optional
 ```
 
-A coroutine that waits has a ticket. `ph_done` puts the value in a queue and calls `wake`; `ph_run` takes from the queue. The queue is a list with one atomic pointer: no lock, no code for each
-system, 19 lines that were compiled without libuv.
+| Part | What it is | Who gives it |
+|---|---|---|
+| `fd` | what to look at while we sleep | libuv, any library with a descriptor |
+| `step` | goes on without waiting, and says after how many seconds it wants to be called again | libuv, curl, a game, a library that wants to be called now and then |
+| `wait` | sleeps in the loop of a GUI, for its events and for our descriptors | a GUI. `ph_new` puts the one of the terminal, and a GUI takes its place |
 
-| Who uses ph | `wake` |
-|---|---|
-| the `ph` command | `uv_async_send` |
-| a GUI, without libuv | `PostMessage`, `g_idle_add`, `CFRunLoopSourceSignal` with `CFRunLoopWakeUp` |
-| a program with a loop of its own (a game) | none: it calls `ph_run` once in each turn |
-| who only runs scripts | none, and never calls `ph_run` |
+In ph it is `loop.add(["fd" => $fd, "step" => fn() => ..., "wait" => fn($fds) => ...])`: a window of Windows was driven this way, with nothing written in C.
+From the terminal and with a GUI, on every system, the program is the same and the loop is the same: only the function in `wait` changes. ph does not know libuv, that is added like the others.
 
-Without an active loop a function that would suspend, like `sleep` or reading a socket, just blocks **[decided]**: the same script runs in both.
+| | What wakes us | `wait` of the terminal | `wait` of a GUI |
+|---|---|---|---|
+| Windows | a list: an event, a timer, the handles of the libraries; at most 62 | `WaitForMultipleObjects` | `MsgWaitForMultipleObjectsEx`, then the messages |
+| Linux, Android | one `epoll`, that holds `eventfd`, `timerfd` and the rest | `epoll_wait` | `g_main_context_iteration` for GTK |
+| macOS, iOS | one `kqueue`, that holds `EVFILT_USER`, `EVFILT_TIMER` and the rest | `kevent` | `CFRunLoopRunInMode` |
+
+The differences are in one block of `ph.c`, seven small functions for each system. Where a program cannot give us its main thread (`[NSApp run]`, the looper of Android) it does not call `ph_loop`:
+it watches the same descriptors, and calls `ph_run` when one is ready.
+
+A function of C that waits takes a ticket (`ph_ticket`) and returns: its coroutine waits until `ph_done`. `ph_done` puts the value in a list with one atomic pointer, with no lock, and wakes the loop.
+
+**A library with no descriptor** has three ways: it calls us back, and the callback calls `ph_done`, from any thread; it wants to be called now and then, and that is `step`; it never tells, and a thread
+of the pool looks every few ms, then calls `ph_done`. In ph, `$done` of `suspend` is `ph_done`.
+
+Things to know about the systems:
+- On Windows the queue of libuv must be in the list: it cannot be put inside another one (`NtAssociateWaitCompletionPacket` refuses it, 0xC00000F1).
+- On macOS timers need `NOTE_CRITICAL`: without it 20 ms became 61 to 71, to save battery; with it 23 to 24.5.
+- A deadline that has passed rings the event, it does not set a timer: that would lose half a millisecond.
 
 ### Why it is like this
 
 | Choice | Why | What was left out |
 |---|---|---|
-| ph has no loop, and does not know libuv | A GUI, a game, a server have theirs already; on macOS, iOS and Android the system loops and never gives the main thread back | A loop of ours, or libuv, in the core |
+| One loop, always there, in which others are added | A script, a server and a GUI work the same way: no function behaves differently because there is no loop | No loop at all, with `sleep` that blocks; libuv as the loop, with a special case for Windows and one for the terminal |
+| ph does not know libuv | A GUI, a game, a server have theirs already, and a program may not want it | libuv in the core |
 | ph code runs only on the main thread | No locks, and counters that are not atomic; a GUI may only be touched from there; phones give nothing else | A thread of ours that waits and wakes the GUI: it worked, but slower (44 µs against 38 on Windows, 58 against 46 on Linux) |
 | Loops take turns only because something happened | Nothing runs when nothing happens, and there is no delay. A `sleep` that ends is an event too | Time slices; a timer of 10 ms while Windows has a dialog open |
 | Something is ready, then we read or write | Nobody else holds a buffer of ours: a coroutine can be cancelled at any time, and its state can be saved | Completion: IOCP reads and writes, `io_uring` |
@@ -323,7 +368,7 @@ with each new version.
 
 | Where | Who loops | How ours gets in | What to know |
 |---|---|---|---|
-| the `ph` command | libuv | it is the loop | |
+| the terminal | **we do** | it is the loop | |
 | Windows | **we do, by hand** | `MsgWaitForMultipleObjectsEx`: messages and handles together, at most 62 | libuv shows no descriptor, but the queue in `uv_loop_t` is a handle like the others (not documented). While a window is moved, or a menu or dialog is open, Windows is in a loop of its own: we wait in `WM_ENTERIDLE`, `WM_ENTERSIZEMOVE` and `WM_WINDOWPOSCHANGED`, until there is a message for it |
 | macOS, iOS | **the system** (run loop) | `CFFileDescriptor` and `CFRunLoopTimer`, in the common modes: they also work while a dialog is open | It tells once, then it has to be asked again: *after* reading, and before running coroutines. Asked before reading, it woke for the first event and never again |
 | Android | **the system** (looper) | `ALooper_addFd`, a `timerfd` | Not tried |
@@ -354,10 +399,11 @@ wants all its calls from the same thread gets one for itself.
 
 ### Rules
 
-1. What a loop calls never runs ph code: it only says `ph_done`. `uv_run` cannot be inside itself, while a coroutine may open a dialog, that has a loop inside.
+1. What libuv calls never runs ph code: it only says `ph_done`. `uv_run` cannot be inside itself, while a coroutine may open a dialog, that has a loop inside.
 2. The next deadline is set, and Apple is asked again, before running coroutines: that dialog may last for long, and the others must go on.
-3. `ph_run` takes 512 from the queue, then calls `wake` and returns: threads that never stop kept the GUI out for hundreds of ms.
-4. When the GUI calls ph code, a click for example, libuv must run once before going back: only then it tells the kernel about a new socket. Without it nobody was ever woken.
+3. `ph_run` lets coroutines go on 512 times, four times over, then rings and returns: threads that never stop kept the GUI out for hundreds of ms.
+4. When the GUI calls ph code, a click for example, and that leaves something to do, `ph_callback` rings: libuv must run once, because only then it tells the kernel about a new socket. Without it
+   nobody was ever woken.
 5. `uv_update_time` before starting a timer from there, or `sleep` counts from the last time libuv has run.
 6. A libuv loop that is watched must always have something active (never `uv_unref` the handle of `uv_async_send`): with nothing active `uv_run` reads nothing, the descriptor stays ready for ever,
    and the main thread runs for nothing: 430,000 calls instead of 1,300.
@@ -365,7 +411,12 @@ wants all its calls from the same thread gets one for itself.
 
 ### Tried
 
-Six libraries at once: a socket, the timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool; 110,091 events. On Windows with a
+**With the engine**: a process, a timer and TCP of libuv, a call that blocks, a library that calls back from its thread, one that wants to be called every 20 ms, one that never tells, and `sleep`: the
+same program from the terminal and with a window of Windows or GTK 3, on Windows and Linux. `tests/host.c` has the kinds of library without libuv, a dialog that keeps a C function open while the others go
+on, and 200 threads. On macOS the engine is only compiled; the same system calls were run there on their own. 700 random programs that wait in the middle of loops
+give the same results as the interpreter.
+
+**Before, with a program in C in place of the engine.** Six libraries at once: a socket, the timers of a second loop, a process, a callback on the main thread, one from 4 threads, one that is only looked at by the pool; 110,091 events. On Windows with a
 window, on Linux in GTK 3, on macOS 26 and in the iOS simulator in `CFRunLoop`: none lost, twice, or out of order, all on the main thread. The GUI waited 11 ms at most in GTK, 12 on iOS, 32 on
 Windows, where its own timer takes 16, 45 on macOS, on a virtual machine. In GTK and on macOS also three downloads of curl; there and on iOS a dialog of a coroutine while the others go on;
 on macOS that was a real modal window in `[NSApp run]` of AppKit. Nothing runs in 500 ms with nothing to do.
@@ -411,7 +462,7 @@ ARM64, `blocking` calls on a thread pool.
 No global state except the JIT's code area, to be moved into a shared context before threads arrive.
 **One VM per thread, no shared memory [proposed]**: counters stay non-atomic, with no locks and no global collector. VMs
 exchange messages through the serializer. The host keeps its own loop, if it
-has one, and gives `wake` to `ph_new`. See section 9.
+has one, or gives us the main thread. See section 9.
 
 ## 12. Batteries
 
@@ -440,7 +491,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
-4. Async on our loop and libuv, HTTP client and server (`04`, `05`).
+4. Async (`04`): coroutines, `spawn`, `$globals`, `suspend`, the loop. **Done.** Then callbacks from C, `blocking`, libraries (libuv, curl), HTTP client and server (`05`), channels.
 5. Version table, watcher, reload (`05`).
 6. FFI (`06`, first version done): callbacks. Embedding.
 7. Serializer, `step`, `persist` (`07`).

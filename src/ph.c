@@ -23,6 +23,7 @@ OPS(X, XK)
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,14 @@ OPS(X, XK)
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#endif
 #endif
 
 #define INT(x) ((Value){.i = (x), .t = T_INT})
@@ -97,6 +106,7 @@ INL void put(char *d, const char *s, size_t n) { // memcpy without the call for 
 #define ARR_UNIT(a) ((a)->h ? sizeof(Entry) + 2 * sizeof(u32) : sizeof(Value)) // one block: the elements, then the index
 
 static void mem_free(Vm *vm, Mem *m);
+static void task_drop(Vm *vm, Task *t);
 static void unname(Vm *vm, Names *k) {
     if (--k->rc) return;
     for (u32 i = 0; i < k->n; i++) drop(vm, STR(k->k[i]));
@@ -116,6 +126,7 @@ API void ph_free(Vm *vm, Value v) {
         give(vm, a, ARR_SIZE(a->room));
         return;
     }
+    if (v.f->fn == vm->task) task_drop(vm, (Task *)(intptr_t)v.f->cap[0].i);
     for (u32 i = 0; i < v.f->n; i++) drop(vm, v.f->cap[i]);
     unmem(vm, v.f);
 }
@@ -433,14 +444,25 @@ static Value error_new(Vm *vm, const char *type, const char *fmt, ...) {
 static const char *const type_names[] = {"null", "bool", "int", "float", "?", "string", "array", "function", "struct"};
 
 static struct { bool on, failed; } dry; // a dry run: see dry_run
+static bool error_is(Value *e, const char *type) { Value *t = e->t == T_ARR ? arr_get(e->a, "type") : NULL; return t && t->t == T_STR && !strcmp(t->s->s, type); }
+static void where(Value *r, Ins *pc, const char **file, u32 *line) { // of an instruction, or of who called it if that is in the prelude
+    for (;; r -= FRAME(r)->delta) {
+        Fn *f = FRAME(r)->fn;
+        *file = f->file; *line = f->line[pc - f->code];
+        if (strcmp(f->file, "prelude") || !FRAME(r)->delta) return;
+        pc = FRAME(r)->ret - 1;
+    }
+}
 API int ph_throw(Vm *vm, Ins *pc, Value err) { // without pc it only leaves the error in vm->err
     if (dry.on) { drop(vm, err); dry.failed = true; vm->pc = &vm->halt; return 2; }
     if (!pc) { set(vm, &vm->err, err); return 3; }
     Fn *f = FRAME(vm->r)->fn;
     vm->raised = false;
     if (err.t == T_ARR && err.a->rc == 1 && !arr_get(err.a, "line")) {
-        arr_put(vm, err.a, "file", str_lit(vm, f->file));
-        arr_put(vm, err.a, "line", INT(f->line[pc - f->code]));
+        const char *file; u32 line;
+        where(vm->r, pc, &file, &line);
+        arr_put(vm, err.a, "file", str_lit(vm, file));
+        arr_put(vm, err.a, "line", INT(line));
     }
     for (;;) {
         Value *r = vm->r;
@@ -879,12 +901,24 @@ API int ph_concat(Vm *vm, Value *a, Value *b, Value *c) {
     } else { put(s->s, bs, bn); put(s->s + bn, cs, cn); }
     return set(vm, a, STR(s));
 }
-static void flush(Vm *vm) { if (!vm->nob) { fwrite(vm->out->s, 1, vm->out->len, stdout); vm->out->len = 0; } }
+static void flush(Vm *vm) { Str *s = vm->screen->s; fwrite(s->s, 1, s->len, stdout); s->len = 0; }
+static void finish(Vm *vm) { flush(vm); fflush(stdout); }
+static Echo *out_new(Vm *vm, Echo *up) { Echo *o = take(vm, (sizeof *o + 15) & ~(size_t)15); *o = (Echo){1, str_new(vm, "", 0), up}; return o; }
+static void out_drop(Vm *vm, Echo *o) { // a buffer left open goes in the one before it
+    for (Echo *up; !--o->rc; o = up) {
+        up = o->up;
+        if (up) up->s = str_add(vm, up->s, o->s->s, o->s->len);
+        drop(vm, STR(o->s));
+        give(vm, o, (sizeof *o + 15) & ~(size_t)15);
+        if (!up) return;
+    }
+}
 API int ph_echo(Vm *vm, Value *c) {
     char buf[40]; u32 n;
     const char *s = text(c, buf, &n);
-    vm->out = str_add(vm, vm->out, s, n);
-    if (vm->out->len > 1 << 16) flush(vm);
+    Echo *o = vm->out;
+    o->s = str_add(vm, o->s, s, n);
+    if (o->s->len > 1 << 16) flush(vm);
     return 0;
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
@@ -986,16 +1020,17 @@ API int ph_closure(Vm *vm, Value *a, Value *proto) {
 }
 API int ph_isa(Vm *vm, Value *a, Value *err, Value *type) {
     Value *t = err->t == T_ARR ? arr_get(err->a, "type") : NULL;
-    return set_bool(vm, a, !strcmp(type->s->s, "Error") || (t && t->t == T_STR && str_eq(t->s, type->s)));
+    return set_bool(vm, a, (!strcmp(type->s->s, "Error") && !error_is(err, "Cancelled")) || (t && t->t == T_STR && str_eq(t->s, type->s))); // who catches all the errors still ends when it is cancelled
 }
 static Value n_type(Vm *vm, int n, Value *v);
+enum { MARGIN = 300 }; // after the top of a stack: call arguments always fit
 API int ph_grow(Vm *vm, Ins *pc, u32 need) {
-    size_t size = vm->top - vm->stack, at = vm->r - vm->stack, old = size + 300;
+    size_t size = vm->top - vm->stack, at = vm->r - vm->stack, old = size + MARGIN;
     if (size > 1 << 25) return THROW("Error", "recursion too deep");
-    size = size * 2 + need;
+    size = old * 2 + need;
     vm->stack = mem(vm, vm->stack, size * sizeof(Value));
     memset(vm->stack + old, 0, (size - old) * sizeof(Value)); // free registers never hold garbage
-    vm->top = vm->stack + size - 300; // margin: call arguments always fit in the stack
+    vm->top = vm->stack + size - MARGIN;
     vm->r = vm->stack + at;
     vm->pc = pc;
     return 2;
@@ -1007,6 +1042,7 @@ static int call_error(Vm *vm, Ins *pc, Value *a, Value err) { // the variables p
     return set(vm, a, err);
 }
 static Value native_dry(Vm *vm, const Fn *f, int n, Value *v);
+static int co_leave(Vm *vm, Ins *pc, Value *a, u32 nargs);
 API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
     if (c->t != T_FN) return call_error(vm, pc, a, error_new(vm, "Error", "%s is not callable", type_names[c->t]));
     Clo *clo = c->f;
@@ -1030,9 +1066,16 @@ API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
         return e;
     }
     if (f->native != n_type) for (u32 i = 0; i < n; i++) if (a[2 + i].t == T_MEM) set(vm, a + 2 + i, ARR(mem_arr(vm, a[2 + i].m)));
+    if (clo->n) a[2 + n] = clo->cap[0]; // a number
     Value v = dry.on ? native_dry(vm, f, (int)n, a + 2) : f->native(vm, (int)n, a + 2);
+    if (UNLIKELY(vm->failed)) {
+        bool waits = vm->failed != true;
+        vm->failed = 0;
+        if (waits) return co_leave(vm, pc, a, n);
+        ph_clear(vm, a + 2, n);
+        return ph_throw(vm, pc, v);
+    }
     ph_clear(vm, a + 2, n);
-    if (vm->failed) { vm->failed = false; return ph_throw(vm, pc, v); }
     return set(vm, a, v);
 }
 
@@ -1136,16 +1179,17 @@ NATIVE(error) {
     return e;
 }
 NATIVE(ob_start) {
-    flush(vm);
-    GROW(vm, vm->ob, vm->nob);
-    vm->ob[vm->nob++] = vm->out;
-    vm->out = str_new(vm, "", 0);
+    vm->out = out_new(vm, vm->out);
     return NIL;
 }
 NATIVE(ob_get_clean) {
-    if (!vm->nob) return NIL;
-    Str *s = vm->out;
-    vm->out = vm->ob[--vm->nob];
+    Echo *o = vm->out;
+    if (!o->up) return NIL;
+    Str *s = o->s;
+    o->s = str_new(vm, "", 0);
+    vm->out = o->up;
+    vm->out->rc++;
+    out_drop(vm, o);
     return STR(s);
 }
 // ------------------------------------------------------------------------------ calls to C
@@ -1361,21 +1405,508 @@ static void *lib_symbol(void *lib, const char *name) {
 #endif
 }
 
+// ---------------------------------------------------------------------------- tasks and the loop
+
+// A task is something that will end with a value. A coroutine is a task with a stack: all that a call leaves is there, so to go from one to another
+// it is enough to change vm->r and vm->pc, as calls and errors do. A promise has none: it ends when somebody says so, see ph_done.
+struct Task {
+    Value *stack, *top, *r; Ins *pc;  // while another runs
+    u32 slot, id, to, nargs;          // to, nargs: of the call that waits. What it waited for goes in r[to]
+    bool co, waits, threw;            // threw: what it got is an error
+    bool over, ended, failed, seen, cancelled, outside; // over: its code has ended, not yet its children. outside: only a library can end it
+    Value got, value, late;           // what it waited for; how it ended; an error for the next time it waits
+    u32 kids, up, up_id;              // children that have not ended; who made it
+    Task *on, *waiters, *next;        // what it waits for; who waits for it; the next of the line it is in
+    Clo *handle;                      // the value that stands for it in ph. Null: nobody has it
+    Box *globals; Echo *out;
+};
+struct Timer { double at; PhTicket who; };
+enum { STACK = 65536 };               // of the first one, in values. The others begin small
+enum { FAILED = 1, WAITS };           // vm->failed: how a native function ended
+#define TASK_SIZE ((sizeof(Task) + 15) & ~(size_t)15)
+
+static double ph_now(void);
+static PhTicket ticket(Vm *vm, Task *t) { return (PhTicket){t->slot, vm->tasks[t->slot].turn}; }
+static Task *task_at(Vm *vm, PhTicket k) { Task *t = k.slot < vm->ntasks && vm->tasks[k.slot].turn == k.turn ? vm->tasks[k.slot].t : NULL; return t && !t->ended ? t : NULL; }
+static Task *parent(Vm *vm, Task *t) { Task *up = t->up < vm->ntasks ? vm->tasks[t->up].t : NULL; return up && up->id == t->up_id ? up : NULL; }
+static Task *task_new(Vm *vm) {
+    Task *t = memset(take(vm, TASK_SIZE), 0, TASK_SIZE);
+    if (!vm->hole) { GROW(vm, vm->tasks, vm->ntasks); vm->tasks[vm->ntasks] = (Slot){0}; vm->hole = ++vm->ntasks; }
+    t->slot = vm->hole - 1; t->id = ++vm->made; t->up = UINT32_MAX;
+    vm->hole = vm->tasks[t->slot].next;
+    vm->tasks[t->slot].t = t;
+    return t;
+}
+static Value task_value(Vm *vm, Task *t) {
+    if (t->handle) return copy(FN(t->handle));
+    Clo *c = t->handle = mem(vm, NULL, sizeof(Clo) + sizeof(Value));
+    *c = (Clo){.rc = 1, .n = 1, .fn = vm->task};
+    c->cap[0] = INT((i64)(intptr_t)t);
+    return FN(c);
+}
+static void box_drop(Vm *vm, Box *b) {
+    if (--b->rc) return;
+    if (vm->globals == b) { b->v = vm->state[0]; vm->state[0] = NIL; vm->globals = NULL; }
+    drop(vm, b->v);
+    give(vm, b, sizeof *b);
+}
+static void box_use(Vm *vm, Box *b) { // $globals is the first of the state variables, and becomes that of who runs
+    if (vm->globals == b) return;
+    if (vm->globals) vm->globals->v = vm->state[0];
+    vm->state[0] = b->v;
+    b->v = NIL;
+    vm->globals = b;
+}
+
+static void wake(Vm *vm, Task *t, Value v, bool threw) { // it waited, and can go on
+    vm->tasks[t->slot].turn++;
+    t->waits = false; t->on = NULL; t->got = v; t->threw = threw; t->next = NULL;
+    *vm->last = t;
+    vm->last = &t->next;
+}
+static void task_free(Vm *vm, Task *t) {
+    Slot *s = vm->tasks + t->slot;
+    *s = (Slot){NULL, s->turn + 1, vm->hole};
+    vm->hole = t->slot + 1;
+    if (t->outside && !t->ended) vm->outside--;
+    drop(vm, t->value);
+    give(vm, t, TASK_SIZE);
+}
+static void hurt(Vm *vm, Task *t, Value err);
+static void report(Vm *vm, Value *e) { // an error that has nobody to go to
+    Value null = NIL, *v[4] = {&null, &null, &null, &null};
+    static const char *const name[] = {"file", "line", "type", "message"};
+    if (e->t == T_ARR) { for (int i = 0; i < 4; i++) if (arr_get(e->a, name[i])) v[i] = arr_get(e->a, name[i]); } else v[3] = e;
+    finish(vm);
+    for (int i = 0; i < 4; i++) { char b[40]; u32 n; const char *s = text(v[i], b, &n); fprintf(stderr, "%.*s%s", (int)n, s, i == 3 ? "\n" : i ? ": " : ":"); }
+    vm->code = 1;
+}
+static void task_left(Vm *vm, Task *t) { // it ended, and nobody has it. An error that nobody saw goes to who made it
+    Task *up = parent(vm, t);
+    if (t->failed && !t->seen) { if (up && !up->ended) hurt(vm, up, copy(t->value)); else report(vm, &t->value); }
+    task_free(vm, t);
+}
+static void task_drop(Vm *vm, Task *t) { // the last copy of its value is gone
+    t->handle = NULL;
+    if (t->ended) task_left(vm, t); else if (!t->co) task_free(vm, t);
+}
+static void task_end(Vm *vm, Task *t, Value v, bool failed) {
+    t->ended = true;
+    if (t->outside) vm->outside--;
+    if (failed && t->cancelled && error_is(&v, "Cancelled")) { drop(vm, v); v = error_new(vm, "Error", "the task was cancelled"); t->seen = true; }
+    t->value = v; t->failed = failed;
+    for (Task *w = t->waiters, *next; w; w = next) { next = w->next; t->seen = true; wake(vm, w, copy(v), failed); }
+    t->waiters = NULL;
+    if (t->co) vm->alive--;
+    Task *up = parent(vm, t);
+    if (!t->handle) task_left(vm, t);
+    if (up && !--up->kids && up->over) { v = up->value; up->value = NIL; task_end(vm, up, v, up->failed); }
+}
+static void task_cancel(Vm *vm, Task *t) {
+    if (t->ended || t->cancelled) return;
+    t->cancelled = true;
+    Value e = error_new(vm, "Cancelled", "the task was cancelled");
+    if (t->co) hurt(vm, t, e); else task_end(vm, t, e, true);
+}
+static void kids_cancel(Vm *vm, Task *up) { for (u32 i = 0; up->kids && i < vm->ntasks; i++) { Task *t = vm->tasks[i].t; if (t && t->co && parent(vm, t) == up) task_cancel(vm, t); } }
+static void hurt(Vm *vm, Task *t, Value err) { // an error from outside is thrown where it waits, or the next time it does
+    if (t->over && !t->failed) { drop(vm, t->value); t->value = err; t->failed = true; kids_cancel(vm, t); return; }
+    if (t->over || t->late.t) { drop(vm, err); return; }
+    if (!t->waits) { t->late = err; return; }
+    if (t->on) {
+        Task *on = t->on, **w = &on->waiters;
+        while (*w != t) w = &(*w)->next;
+        *w = t->next;
+        if (!on->co && !on->handle && !on->waiters) task_free(vm, on);
+    }
+    wake(vm, t, err, true);
+}
+
+static void timer_add(Vm *vm, double at, PhTicket who) { // a heap: the first one comes first
+    GROW(vm, vm->timers, vm->ntimers);
+    u32 i = vm->ntimers++;
+    for (; i && vm->timers[(i - 1) / 2].at > at; i = (i - 1) / 2) vm->timers[i] = vm->timers[(i - 1) / 2];
+    vm->timers[i] = (Timer){at, who};
+}
+static PhTicket timer_take(Vm *vm) {
+    PhTicket who = vm->timers->who;
+    Timer x = vm->timers[--vm->ntimers];
+    u32 i = 0;
+    for (u32 k; (k = 2 * i + 1) < vm->ntimers; i = k) {
+        k += k + 1 < vm->ntimers && vm->timers[k + 1].at < vm->timers[k].at;
+        if (vm->timers[k].at >= x.at) break;
+        vm->timers[i] = vm->timers[k];
+    }
+    vm->timers[i] = x;
+    return who;
+}
+static Value waits(Vm *vm, Task *on, double seconds) { // for on to end, or for some time; negative: no limit. A native function ends with this
+    Task *t = vm->now;
+    t->waits = true; t->on = on; t->next = NULL;
+    if (on) { Task **w = &on->waiters; while (*w) w = &(*w)->next; *w = t; }
+    if (seconds >= 0) timer_add(vm, ph_now() + seconds, ticket(vm, t));
+    vm->failed = WAITS;
+    return NIL;
+}
+
+static void put_away(Vm *vm) {
+    Task *t = vm->now;
+    t->stack = vm->stack; t->top = vm->top; t->r = vm->r; t->out = vm->out;
+    vm->now = NULL;
+}
+static void take_up(Vm *vm, Task *t) {
+    vm->stack = t->stack; vm->top = t->top; vm->r = t->r; vm->out = t->out;
+    box_use(vm, t->globals);
+    vm->now = t;
+}
+static int co_next(Vm *vm) { // the first that can goes on. If there is none, back to who called co_run
+    Task *t = vm->budget ? vm->ready : NULL;
+    if (!t) { vm->pc = &vm->halt; return 2; }
+    vm->budget--;
+    if (!(vm->ready = t->next)) vm->last = &vm->ready;
+    take_up(vm, t);
+    Value v = t->got;
+    t->got = NIL;
+    ph_clear(vm, vm->r + (int)t->to + 2, t->nargs);
+    if (t->threw) return ph_throw(vm, t->pc - 1, v);
+    vm->pc = t->pc;
+    set(vm, vm->r + (int)t->to, v);
+    return 2;
+}
+static int co_leave(Vm *vm, Ins *pc, Value *a, u32 nargs) { // the function that has just been called waits: another goes on
+    Task *t = vm->now;
+    t->pc = pc + 1; t->to = (u32)(a - vm->r); t->nargs = nargs;
+    put_away(vm);
+    if (t->waits && t->late.t) { Value e = t->late; t->late = NIL; hurt(vm, t, e); }
+    return co_next(vm);
+}
+static Task *co_new(Vm *vm, Clo *c, u32 size, Box *globals, Echo *out) { // it will run c. Arguments go in t->r
+    Task *t = task_new(vm);
+    Fn *f = c->fn;
+    if (size < f->nregs + 3u) size = f->nregs + 3;
+    vm->live++;
+    if (!(t->stack = calloc(size + MARGIN, sizeof(Value)))) { fputs("ph: out of memory\n", stderr); exit(70); }
+    t->top = t->stack + size;
+    t->r = t->stack + 3; // the first one takes what a call would give, the others the frame
+    t->to = (u32)-3;
+    t->pc = f->code;
+    *FRAME(t->r) = (Frame){f, &vm->halt, f->k, 0, 0};
+    for (u32 i = 0; i < f->ncap; i++) t->r[f->cap[i].to] = copy(c->cap[i]);
+    t->co = true;
+    t->globals = globals; globals->rc++;
+    t->out = out; out->rc++;
+    vm->alive++;
+    return t;
+}
+static void co_over(Vm *vm) { // the code of the one that runs has ended
+    Task *t = vm->now;
+    bool failed = vm->failed;
+    Value v = failed ? vm->err : vm->r[-2];
+    if (failed) vm->err = NIL;
+    vm->failed = 0;
+    if (t->late.t && !failed) { drop(vm, v); v = t->late; failed = true; } else drop(vm, t->late);
+    t->late = NIL;
+    put_away(vm);
+    unmem(vm, t->stack);
+    t->stack = NULL; vm->stack = vm->top = NULL;
+    out_drop(vm, t->out);
+    box_drop(vm, t->globals);
+    t->over = true;
+    if (!t->kids) { task_end(vm, t, v, failed); return; }
+    t->value = v; t->failed = failed;
+    if (failed) kids_cancel(vm, t);
+}
+static void go(Vm *vm);
+static void co_run(Vm *vm) { // those that can go on do, up to 512 times. Also from a C function called by a coroutine
+    Task *was = vm->now;
+    if (was) put_away(vm);
+    vm->budget = 512;
+    for (co_next(vm); vm->now; co_next(vm)) { go(vm); if (vm->now) co_over(vm); }
+    if (was) take_up(vm, was); else vm->out = vm->screen;
+}
+
+NATIVE(spawn) { // f, detached, globals. The child runs first, until it waits: who made it comes after
+    NEED(0, T_FN);
+    if (v[0].f->fn->native || v[0].f->fn->nmin) RAISE("ArgumentError", "spawn: expected a function without arguments");
+    if (n == 3 && v[2].t != T_ARR && v[2].t != T_NULL) RAISE("TypeError", "spawn ... with: expected an array, got %s", type_names[v[2].t]);
+    Task *up = vm->now;
+    Box *own = NULL;
+    if (n == 3) { own = take(vm, sizeof *own); *own = (Box){0, copy(v[2])}; }
+    Task *t = co_new(vm, v[0].f, 64, own ? own : up->globals, vm->out);
+    if (!truth(v + 1)) { t->up = up->slot; t->up_id = up->id; up->kids++; }
+    up->got = task_value(vm, t);
+    up->threw = false;
+    if (!vm->ready) vm->last = &up->next;
+    up->next = vm->ready; t->next = up; vm->ready = t;
+    vm->failed = WAITS;
+    return NIL;
+}
+static Value ph_callback(Vm *vm, Value *f, int n, Value *v) { // C calls ph. It runs now, as a coroutine: if it waits it goes on later, and C gets null. An error goes to who called C, if any
+    if (f->t != T_FN || f->f->fn->native || f->f->fn->nmin > n) return NIL;
+    Task *was = vm->now;
+    Fn *fn = f->f->fn;
+    u32 budget = vm->budget;
+    if (was) put_away(vm);
+    Task *t = co_new(vm, f->f, 64, was ? was->globals : vm->globals, was ? was->out : vm->screen);
+    if (was) { t->up = was->slot; t->up_id = was->id; was->kids++; }
+    for (int i = 0; i < n && i < fn->nparams; i++) t->r[i] = copy(v[i]);
+    FRAME(t->r)->nargs = (u32)n < fn->nparams ? (u32)n : fn->nparams;
+    task_value(vm, t);
+    take_up(vm, t);
+    vm->pc = t->pc;
+    vm->budget = 0;
+    go(vm);
+    if (vm->now) co_over(vm);
+    vm->budget = budget;
+    if (was) take_up(vm, was); else vm->out = vm->screen;
+    Value r = t->ended && !t->failed ? copy(t->value) : NIL;
+    drop(vm, FN(t->handle));
+    return r;
+}
+static bool seconds(Value *v, double *s) { Value x; if (!to_num(v, &x)) return false; *s = dbl(x); return *s >= 0 || (*s = 0, true); }
+NATIVE(sleep) {
+    double s;
+    if (!seconds(v, &s)) RAISE("TypeError", "sleep(): expected seconds, got %s", type_names[v[0].t]);
+    return waits(vm, NULL, s);
+}
+static Value task_wait(Vm *vm, Value *v, double limit) {
+    Task *t = (Task *)(intptr_t)v->i;
+    if (t == vm->now) RAISE("Error", "a task cannot wait for itself");
+    if (!t->ended) return waits(vm, t, limit);
+    t->seen = true;
+    if (t->failed) vm->failed = FAILED;
+    return copy(t->value);
+}
+#define NEED_TASK(what) if (v[0].t != T_FN || v[0].f->fn != vm->task) RAISE("TypeError", what "(): this function is not a task")
+NATIVE(task_wait) {
+    NEED_TASK("wait");
+    double limit = -1;
+    if (n > 1 && v[1].t != T_NULL && !seconds(v + 1, &limit)) RAISE("TypeError", "wait(): expected seconds, got %s", type_names[v[1].t]);
+    return task_wait(vm, v[0].f->cap, limit);
+}
+NATIVE(task_cancel) { NEED_TASK("cancel"); task_cancel(vm, (Task *)(intptr_t)v[0].f->cap[0].i); return NIL; }
+NATIVE(task) { return task_wait(vm, v + n, -1); } // the value of a task, called
+NATIVE(done) { // a promise ends. Its ticket comes after the arguments
+    Task *t = task_at(vm, (PhTicket){(u32)v[n].i, (u32)(v[n].i >> 32)});
+    if (t) task_end(vm, t, n ? copy(v[0]) : NIL, false);
+    return NIL;
+}
+NATIVE(promise) { // the task, and the function that ends it
+    Task *t = task_new(vm);
+    Arr *a = arr_new(vm);
+    PhTicket k = ticket(vm, t);
+    Clo *c = mem(vm, NULL, sizeof(Clo) + sizeof(Value));
+    *c = (Clo){.rc = 1, .n = 1, .fn = vm->done};
+    c->cap[0] = INT((i64)((u64)k.turn << 32 | k.slot));
+    arr_push(vm, a, task_value(vm, t));
+    arr_push(vm, a, FN(c));
+    return ARR(a);
+}
+
+// The loop is one, from the terminal and with a GUI:
+//     while (ph_run(vm))      goes on with who can
+//         wait(x, fd, n);     sleeps until something happens
+// Only wait changes. ph_new gives that of the terminal, a GUI takes its place with ph_add.
+//                 what wakes us, in fd                wait, terminal            wait, with a GUI
+//     Windows     an event, a timer, other handles    WaitForMultipleObjects    MsgWaitForMultipleObjectsEx
+//     Linux       one epoll, that holds the rest      epoll_wait                g_main_context_iteration, for GTK
+//     macOS, iOS  one kqueue, that holds the rest     kevent                    CFRunLoopRunInMode
+#ifdef _WIN32
+typedef HANDLE PhFd;
+#else
+typedef int PhFd;
+#endif
+typedef struct {                             // something else that has a loop. Each part is optional
+    PhFd *fd;                                // to look at while we sleep
+    double (*step)(void *x);                 // goes on, without waiting. Gives after how many seconds it wants to be called again; negative: when fd is ready
+    void (*wait)(void *x, PhFd *fd, int n);  // of a GUI: sleeps in its loop, for its events and for these
+    void *x;
+} PhLoop;
+typedef struct { enum { PH_NULL, PH_BOOL, PH_INT, PH_FLOAT, PH_TEXT, PH_ERROR } type; union { i64 i; double d; }; const char *s; size_t len; } PhValue; // text and errors are copied
+typedef struct Done { struct Done *next; PhTicket who; PhValue v; } Done; // the text comes after
+struct Sys {
+    PhFd fd[62], bell, timer; int nfd;
+    double until;                            // what the timer is set to. Negative: it is not
+    _Atomic(Done *) in;                      // what happened, the last one first
+    PhLoop *lib, gui; u32 nlib;
+};
+
+#ifdef _WIN32
+static double ph_now(void) { LARGE_INTEGER a, b; QueryPerformanceCounter(&a); QueryPerformanceFrequency(&b); return (double)a.QuadPart / (double)b.QuadPart; }
+static void os_watch(Sys *s, PhFd fd) { s->fd[s->nfd++] = fd; }
+static void os_new(Sys *s) { os_watch(s, s->bell = CreateEventA(0, 0, 0, 0)); os_watch(s, s->timer = CreateWaitableTimerExA(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)); }
+static void os_free(Sys *s) { CloseHandle(s->bell); CloseHandle(s->timer); }
+static void os_ring(Sys *s) { SetEvent(s->bell); }
+static void os_drain(Sys *s) {}
+static void os_timer(Sys *s, double after) { if (after < 0) CancelWaitableTimer(s->timer); else SetWaitableTimer(s->timer, &(LARGE_INTEGER){.QuadPart = -(i64)(after * 1e7) - 1}, 0, 0, 0, 0); }
+static void os_wait(void *x, PhFd *fd, int n) { WaitForMultipleObjects((DWORD)n, fd, 0, INFINITE); }
+#else
+static double ph_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+#ifdef __APPLE__
+static void os_change(Sys *s, uintptr_t id, int filter, int flags, u32 more, intptr_t data) { struct kevent e; EV_SET(&e, id, filter, flags, more, data, 0); kevent(s->fd[0], &e, 1, 0, 0, 0); }
+static void os_watch(Sys *s, PhFd fd) { os_change(s, (uintptr_t)fd, EVFILT_READ, EV_ADD, 0, 0); }
+static void os_new(Sys *s) { s->nfd = 1; s->fd[0] = kqueue(); os_change(s, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0); }
+static void os_free(Sys *s) { close(s->fd[0]); }
+static void os_ring(Sys *s) { os_change(s, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0); }
+static void os_drain(Sys *s) { struct kevent e[16]; kevent(s->fd[0], 0, 0, e, 16, &(struct timespec){0}); }
+static void os_timer(Sys *s, double after) { // critical: or it comes when it is convenient for the battery, 20 ms become 66
+    if (after < 0) os_change(s, 2, EVFILT_TIMER, EV_DELETE, 0, 0); else os_change(s, 2, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, (intptr_t)(after * 1e6) + 1);
+}
+static void os_wait(void *x, PhFd *fd, int n) { struct kevent e[16]; kevent(*fd, 0, 0, e, 16, 0); }
+#else
+static void os_watch(Sys *s, PhFd fd) { epoll_ctl(s->fd[0], EPOLL_CTL_ADD, fd, &(struct epoll_event){.events = EPOLLIN}); }
+static void os_new(Sys *s) { s->nfd = 1; s->fd[0] = epoll_create1(EPOLL_CLOEXEC); os_watch(s, s->bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)); os_watch(s, s->timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)); }
+static void os_free(Sys *s) { close(s->bell); close(s->timer); close(s->fd[0]); }
+static void os_ring(Sys *s) { (void)!write(s->bell, &(u64){1}, 8); }
+static void os_drain(Sys *s) { u64 n; (void)!read(s->bell, &n, 8); (void)!read(s->timer, &n, 8); }
+static void os_timer(Sys *s, double after) {
+    struct itimerspec t = {0};
+    if (after >= 0) { t.it_value.tv_sec = (time_t)after; t.it_value.tv_nsec = (long)((after - (double)(time_t)after) * 1e9) + 1; }
+    timerfd_settime(s->timer, 0, &t, 0);
+}
+static void os_wait(void *x, PhFd *fd, int n) { struct epoll_event e[16]; epoll_wait(*fd, e, 16, -1); }
+#endif
+#endif
+static void os_until(Sys *s, double at) {
+    if (at == s->until || (at < 0 && s->until < 0)) return;
+    double after = at < 0 ? -1 : fmin(at - ph_now(), 1e9);
+    if (at >= 0 && after <= 0) { os_ring(s); return; } // at once: a timer would lose half a millisecond
+    os_timer(s, after);
+    s->until = at;
+}
+
+// ---- What C sees: ph_new, ph_def, ph_start, ph_run or ph_loop, ph_end; and ph_add. Only ph_done can be called from any thread
+typedef struct { const char *name; Native fn; int min, max; u32 gives; bool pure; } PhDef; // name: also of a method of a type, "Str.name", or inside a name, "loop.add"
+static bool ph_add(Vm *vm, PhLoop l) { // false: too many descriptors
+    Sys *s = vm->sys;
+    if (l.fd && s->nfd == 62) return false;
+    if (l.fd) os_watch(s, *l.fd);
+    if (l.wait) s->gui = l; // it can have a step too, that runs before the coroutines
+    else if (l.step) { GROW(vm, s->lib, s->nlib); s->lib[s->nlib++] = l; }
+    return true;
+}
+[[maybe_unused]] static PhTicket ph_ticket(Vm *vm) { // in a native function, that then returns: its coroutine waits for ph_done
+    Task *t = task_new(vm);
+    t->outside = true;
+    vm->outside++;
+    waits(vm, t, -1);
+    return ticket(vm, t);
+}
+[[maybe_unused]] static void ph_done(Vm *vm, PhTicket who, PhValue v) { // it happened. From any thread
+    size_t len = v.type >= PH_TEXT ? v.len : 0;
+    Done *d = malloc(sizeof *d + len + 1), *old = atomic_load(&vm->sys->in);
+    *d = (Done){NULL, who, v};
+    if (len) memcpy(d + 1, v.s, len);
+    do d->next = old; while (!atomic_compare_exchange_weak(&vm->sys->in, &old, d));
+    if (!old) os_ring(vm->sys); // once for all that is there
+}
+static void done_take(Vm *vm) {
+    Done *d = atomic_exchange(&vm->sys->in, NULL), *first = NULL, *next;
+    for (; d; d = next) { next = d->next; d->next = first; first = d; }
+    for (d = first; d; d = next) {
+        Task *t = task_at(vm, d->who);
+        PhValue *v = &d->v;
+        const char *text = (char *)(d + 1);
+        next = d->next;
+        if (t) task_end(vm, t, v->type == PH_ERROR ? error_new(vm, "Error", "%.*s", (int)v->len, text) : v->type == PH_TEXT ? STR(str_new(vm, text, v->len))
+            : v->type == PH_FLOAT ? FLT(v->d) : v->type == PH_NULL ? NIL : v->type == PH_BOOL ? BOOL(v->i != 0) : INT(v->i), v->type == PH_ERROR);
+        free(d);
+    }
+}
+typedef struct { Vm *vm; Value step, wait; } Added;
+static double added_step(void *x) {
+    Added *l = x;
+    Value v = ph_callback(l->vm, &l->step, 0, NULL), n;
+    double after = v.t != T_NULL && to_num(&v, &n) ? dbl(n) : -1;
+    drop(l->vm, v);
+    return after;
+}
+static void added_wait(void *x, PhFd *fd, int n) {
+    Added *l = x;
+    Arr *a = arr_new(l->vm);
+    for (int i = 0; i < n; i++) arr_push(l->vm, a, INT((i64)(intptr_t)fd[i]));
+    drop(l->vm, ph_callback(l->vm, &l->wait, 1, &ARR(a)));
+    drop(l->vm, ARR(a));
+}
+NATIVE(loop_add) { // ph_add, with functions of ph
+    if (v[0].t != T_ARR) RAISE("TypeError", "loop.add: expected an array, got %s", type_names[v[0].t]);
+    static const char *const name[] = {"fd", "step", "wait"};
+    Value *o[3];
+    for (int i = 0; i < 3; i++) {
+        if ((o[i] = arr_get(v[0].a, name[i])) && o[i]->t == T_NULL) o[i] = NULL;
+        if (o[i] && o[i]->t != (i ? T_FN : T_INT)) RAISE("TypeError", "loop.add: %s cannot be %s", name[i], type_names[o[i]->t]);
+    }
+    if (vm->kept.t != T_ARR) vm->kept = ARR(arr_new(vm));
+    arr_push(vm, vm->kept.a, copy(v[0]));
+    Added *x = keep(vm, sizeof *x);
+    *x = (Added){vm, o[1] ? *o[1] : NIL, o[2] ? *o[2] : NIL};
+    PhFd fd = o[0] ? (PhFd)(intptr_t)o[0]->i : (PhFd){0};
+    if (!ph_add(vm, (PhLoop){o[0] ? &fd : NULL, o[1] ? added_step : NULL, o[2] ? added_wait : NULL, x})) RAISE("Error", "loop.add: too many descriptors");
+    return NIL;
+}
+static bool ph_run(Vm *vm) { // goes on with who can, never waits. False: no coroutine is left
+    Sys *s = vm->sys;
+    double at;
+    os_drain(s);
+    if (s->until >= 0 && s->until <= ph_now()) s->until = -1; // it rang
+    for (int turn = 0;; turn++) {
+        done_take(vm);
+        for (double now = vm->ntimers ? ph_now() : 0; vm->ntimers && (vm->timers->at <= now || !task_at(vm, vm->timers->who)); ) { // or of who does not wait any more
+            Task *t = task_at(vm, timer_take(vm));
+            if (t && t->on) hurt(vm, t, error_new(vm, "TimeoutError", "it took too long")); else if (t) wake(vm, t, NIL, false);
+        }
+        if (s->gui.wait != os_wait) { // one of them may open a dialog, which is a loop inside this one: the others must go on
+            if (s->gui.step) s->gui.step(s->gui.x);
+            os_until(s, vm->ready ? 0 : vm->ntimers ? vm->timers->at : -1);
+        }
+        co_run(vm);
+        at = vm->ntimers ? vm->timers->at : -1;
+        for (u32 i = 0; i < s->nlib; i++) { double after = s->lib[i].step(s->lib[i].x), t = ph_now() + after; if (after >= 0 && (at < 0 || t < at)) at = t; } // after them: they may have asked for something new
+        if (!vm->ready && !atomic_load(&s->in)) break;
+        if (turn == 3) { at = 0; break; } // also the others that are in this loop have to work
+    }
+    os_until(s, at);
+    if (vm->screen->s->len) finish(vm);
+    return vm->alive > 0;
+}
+static void stuck(Vm *vm) { // nobody can go on, and nobody outside can help: the first one that waits gets an error
+    char at[400]; int len = 0;
+    Task *first = NULL;
+    for (u32 i = 0; i < vm->ntasks; i++) {
+        Task *t = vm->tasks[i].t;
+        if (!t || !t->waits) continue;
+        const char *file; u32 line;
+        where(t->r, t->pc - 1, &file, &line);
+        if (len < 300) len += snprintf(at + len, sizeof at - (size_t)len, "%s%s:%u", len ? ", " : "", file, line);
+        if (!first || t->id < first->id) first = t;
+    }
+    if (first) hurt(vm, first, error_new(vm, "Error", "nobody can go on, all wait: %s", at));
+}
+static void ph_loop(Vm *vm) { // until no coroutine is left
+    Sys *s = vm->sys;
+    while (ph_run(vm)) {
+        if (!vm->ready && !vm->ntimers && !vm->outside && !s->nlib && s->gui.wait == os_wait && !atomic_load(&s->in)) stuck(vm);
+        else s->gui.wait(s->gui.x, s->fd, s->nfd);
+    }
+}
+
 static Value n_lib(Vm *vm, int n, Value *v), n_cstr(Vm *vm, int n, Value *v);
-static const struct { const char *name; Native fn; int min, max; u32 gives; bool pure; } natives[] = { // gives: T_UNDEF if it depends. pure: it touches nothing else
+static const PhDef natives[] = {
 #define N(name, min, max, gives, pure) {#name, n_##name, min, max, gives, pure}
     N(count, 1, 1, T_INT, true), N(strlen, 1, 1, T_INT, true), N(type, 1, 1, T_STR, true), N(clock, 0, 0, T_FLT, false), N(keys, 1, 1, T_UNDEF, true),
     N(values, 1, 1, T_UNDEF, true), N(range, 2, 2, T_UNDEF, true), N(lib, 2, 2, T_UNDEF, true), N(cstr, 1, 1, T_STR, false), N(join, 2, 2, T_STR, true), N(html, 1, 1, T_STR, true),
     N(json, 1, 1, T_STR, true), N(error, 2, 2, T_UNDEF, true), N(ob_start, 0, 0, T_NULL, false), N(ob_get_clean, 0, 0, T_STR, false),
+    N(spawn, 2, 3, T_UNDEF, false), N(sleep, 1, 1, T_NULL, false), N(promise, 0, 0, T_UNDEF, false), {"Function.wait", n_task_wait, 1, 2, T_UNDEF, false},
+    {"Function.cancel", n_task_cancel, 1, 1, T_NULL, false}, {"{task}", n_task, 0, 0, T_UNDEF, false}, {"{done}", n_done, 0, 1, T_NULL, false}, {"loop.add", n_loop_add, 1, 1, T_NULL, false},
 };
 static Value native_dry(Vm *vm, const Fn *f, int n, Value *v) { // what a native function would give
-    bool run = natives[f->id].pure;
+    bool run = f->pure;
     for (int i = 0; i < n; i++) {
         run &= v[i].t != T_UNDEF;
         if (v[i].t == T_INT) v[i].i = v[i].i > 100 ? 100 : v[i].i < -100 ? -100 : v[i].i; // it is only an example
     }
     if (run) return f->native(vm, n, v);
-    u32 t = natives[f->id].gives;
+    u32 t = f->gives;
     return t == T_STR ? str_lit(vm, "text") : t == T_FLT ? FLT(1.5) : (Value){.i = t == T_INT, .t = t};
 }
 static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none; } // in a dry run, all the functions of C
@@ -1383,7 +1914,8 @@ static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none
 static const char prelude[] =
     "fn array_map($f, $a) { $r = []; foreach ($a as $k => $v) $r[$k] = $f($v); return $r }\n"
     "fn array_filter($a, $f) { $r = []; foreach ($a as $k => $v) if ($f($v)) $r[$k] = $v; return $r }\n"
-    "fn array_reduce($a, $f, $r = null) { foreach ($a as $v) $r = $f($r, $v); return $r }\n";
+    "fn array_reduce($a, $f, $r = null) { foreach ($a as $v) $r = $f($r, $v); return $r }\n"
+    "fn suspend($f) { $p = promise(); $f($p[1]); return $p[0].wait() }\n"; // until $f, or who it gives its argument to, calls it
 
 static Value *names_get(Type *t, const char *name) { return arr_get(t->names.a, name); }
 static Clo *function_value(Vm *vm, Fn *f) { // freed with the VM: its counter never gets to zero
@@ -1593,6 +2125,7 @@ static Node *var_node(Parser *p, const char *name, u32 len) { // a local, or a s
         key[0] = '$';
         memcpy(key + 1, name, len);
         Value *v = names_get(p->unit->names, key);
+        if (!v) v = names_get(p->vm->root, key);
         if (v) { n->kind = N_STATE; n->op = (int)v->i; return n; }
     }
     n->op = local(p, name, len);
@@ -2578,6 +3111,26 @@ static Node *paren(Parser *p) { // ( expression )
     expect(p, ')');
     return n;
 }
+static Node *arguments(Parser *p, Node *call), *postfix(Parser *p);
+static Node *spawn(Parser *p) { // after the word: [detached] a call, or fn() {...} [with globals]. The call goes in a closure, that has its variables
+    Node *n = node(p, N_CALL, literal(p, copy(*names_get(p->vm->root, "spawn"))), NULL), *f = node(p, N_FN, NULL, NULL), *r = node(p, S_RETURN, NULL, NULL);
+    Scope s = {.up = p->scope, .fn = fn_new(p->vm, "{spawn}", p->file)};
+    bool alone = eat_word(p, "detached");
+    p->scope = &s;
+    r->a = postfix(p);
+    if (r->a->kind == N_FN) { r->a = node(p, N_CALL, r->a, NULL); r->a->post = true; }
+    if (r->a->kind != N_CALL) fail(p, n->line, "spawn: expected a call");
+    p->scope = s.up;
+    capture(p, &s);
+    scope_end(p, &s, r);
+    f->fn = s.fn;
+    n->post = true;
+    n->op = 2;
+    n->b = node(p, S_EXPR, f, NULL);
+    n->b->next = node(p, S_EXPR, literal(p, BOOL(alone)), NULL);
+    if (!(p->nl && !p->depth) && eat_word(p, "with")) { n->b->next->next = node(p, S_EXPR, expr(p, 1), NULL); n->op = 3; }
+    return n;
+}
 static Node *primary(Parser *p) {
     Node *n;
     if (p->tok == T_VAR) return variable(p);
@@ -2591,6 +3144,7 @@ static Node *primary(Parser *p) {
     if (eat_word(p, "null")) return literal(p, NIL);
     if (eat_word(p, "fn")) return function(p, "{closure}", true, false);
     if (eat_word(p, "include")) return include(p, true);
+    if (is(p, "spawn") && !ahead(p, '(')) { next(p); return spawn(p); }
     if (is(p, "isset") || is(p, "empty")) {
         bool isset = is(p, "isset");
         next(p);
@@ -2619,7 +3173,7 @@ static Node *primary(Parser *p) {
     }
     return n;
 }
-static Node *arguments(Parser *p, Node *call) {
+static Node *arguments(Parser *p, Node *call) { // ( expressions )
     Node **tail = &call->b;
     call->post = true; // arguments already read
     p->depth++;
@@ -3843,7 +4397,8 @@ static void ir_loop(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
 #endif
     ir_past = &v->past;
     u32 n = 0;
-    for (; n < 5000 && turns && ir_step(vm, r, pc, NULL); n++) {
+    Task *now = vm->now;
+    for (; n < 5000 && turns && ir_step(vm, r, pc, NULL) && vm->now == now && *pc != &vm->halt; n++) { // another coroutine, or the end of this one: there is no frame
         turns -= *r < at || (*r == at && (*pc <= head || *pc > f->code + l->end));
         Fn *in = turns && *r >= at ? FRAME(*r)->fn : NULL;
         Loop *x = in ? loop_find(in, *pc) : NULL;
@@ -3911,7 +4466,7 @@ static CC int ir_left(Vm *vm, Value *r, Ins *exit) { // the code of a loop leave
             if (!pc) return 0;
         }
     }
-    Loop *h = pc >= FRAME(r)->fn->code && pc < FRAME(r)->fn->code + FRAME(r)->fn->ncode ? loop_find(FRAME(r)->fn, pc) : NULL;
+    Loop *h = pc != &vm->halt && pc >= FRAME(r)->fn->code && pc < FRAME(r)->fn->code + FRAME(r)->fn->ncode ? loop_find(FRAME(r)->fn, pc) : NULL;
     TAIL (h ? h->normal : pc->fn)(vm, r, pc);
 }
 static Op ir_head(Vm *vm, Value **r, Ins **pc, Fn *f, Loop *l) { // the version for this data, or a new one if it comes often
@@ -4282,55 +4837,78 @@ static Node *include(Parser *p, bool loose) { // after the word: "path" as Name
 #else
 #define IRSHOW
 #endif
-static bool run(Vm *vm, Fn *f) { // false: unhandled error in vm->err
-    Value *r = vm->stack + 2;
-    for (u32 i = 0; i < f->nregs; i++) r[i].t = T_NULL;
-    *FRAME(r) = (Frame){f, &vm->halt, f->k, 0, 0};
-    vm->r = r;
-    vm->failed = false;
+static void go(Vm *vm) { // until a coroutine ends, or all wait
 #if defined PH_JIT && !defined PH_AOT
     IRSHOW
-    for (Ins *pc = f->code; ir_all; ) if (!ir_step(vm, &r, &pc, NULL)) { if (pc) { pc->fn = interp[pc->op]; fprintf(stderr, "cannot: %s\n", op_names[pc->op]); exit(70); } goto ran; }
+    Value *r = vm->r;
+    Ins *pc = vm->pc;
+    while (ir_all && ir_step(vm, &r, &pc, NULL)) {}
+    if (ir_all && pc) { fprintf(stderr, "cannot: %s\n", op_names[pc->op]); exit(70); }
+    if (ir_all) return;
 #endif
-    f->code->fn(vm, r, f->code);
-ran:
-    if (!vm->failed) { drop(vm, vm->stack[0]); return true; }
-    vm->failed = false;
-    return false;
+    vm->pc->fn(vm, vm->r, vm->pc);
 }
-static Vm *vm_new(void) {
+static void ph_def(Vm *vm, PhDef d) { // a function made in C
+    Fn *f = fn_new(vm, d.name, "");
+    f->native = d.fn; f->gives = d.gives; f->pure = d.pure;
+    f->nmin = (u16)d.min; f->nparams = (u16)d.max;
+    const char *dot = strchr(d.name, '.');
+    Type *in = vm->root;
+    if (dot) {
+        char *name = memcpy(memset(keep(vm, (size_t)(dot - d.name) + 1), 0, (size_t)(dot - d.name) + 1), d.name, (size_t)(dot - d.name));
+        Value *v = names_get(vm->root, name);
+        if (!v) { arr_put(vm, writable(vm, &vm->root->names), name, TYPE(type_new(vm, name, K_FILE))); v = names_get(vm->root, name); }
+        in = as_type(v);
+    }
+    define(vm, in, dot ? dot + 1 : d.name, f);
+}
+static Fn *ph_load(Vm *vm, const char *file) { Unit *u = unit_load(vm, path_from(vm, "", file), false); return u && u->main ? u->main->fn : NULL; } // NULL: message in vm->msg
+static void ph_start(Vm *vm, Fn *f) { wake(vm, co_new(vm, &(Clo){.fn = f}, STACK, vm->globals, vm->screen), NIL, false); } // the program: it goes on with ph_run or ph_loop
+static Vm *ph_new(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     Vm *vm = calloc(1, sizeof *vm);
     vm->halt = (Ins){.fn = i_HALT, .op = O_HALT};
-    vm->stack = mem(vm, NULL, 65536 * sizeof(Value));
-    memset(vm->stack, 0, 65536 * sizeof(Value));
-    vm->top = vm->stack + 65536 - 300;
-    vm->out = str_new(vm, "", 0);
+    vm->last = &vm->ready;
+    vm->sys = calloc(1, sizeof *vm->sys);
+    vm->sys->until = -1;
+    os_new(vm->sys);
+    ph_add(vm, (PhLoop){.wait = os_wait});
+    vm->out = vm->screen = out_new(vm, NULL);
     vm->root = type_new(vm, "ph", K_FILE);
+    GROW(vm, vm->state, vm->nstate);
+    vm->state[vm->nstate++] = NIL;
+    vm->globals = take(vm, sizeof *vm->globals);
+    *vm->globals = (Box){1, NIL};
+    arr_put(vm, writable(vm, &vm->root->names), "$globals", INT(0));
     static const char *const base[] = {"Null", "Bool", "Int", "Float", NULL, "Str", "Array", "Function"};
     for (u32 i = 0; i < sizeof base / sizeof *base; i++) if (base[i]) {
         vm->base[i] = type_new(vm, base[i], K_TYPE);
         vm->base[i]->known = true;
         arr_put(vm, writable(vm, &vm->root->names), base[i], TYPE(vm->base[i]));
     }
-    for (u32 i = 0; i < sizeof natives / sizeof *natives; i++) {
-        Fn *f = fn_new(vm, natives[i].name, "");
-        f->native = natives[i].fn;
-        f->nmin = (u16)natives[i].min; f->nparams = (u16)natives[i].max;
-        define(vm, vm->root, f->name, f);
-    }
+    for (u32 i = 0; i < sizeof natives / sizeof *natives; i++) ph_def(vm, natives[i]);
+    vm->task = names_get(vm->root, "{task}")->f->fn;
+    vm->done = names_get(vm->root, "{done}")->f->fn;
     Unit *u = keep(vm, sizeof *u);
     *u = (Unit){.file = "prelude", .names = vm->root};
     if (!load(vm, u, prelude, sizeof prelude - 1, false)) { fputs(vm->msg, stderr); exit(70); }
     return vm;
 }
-static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference counts are right
+static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference counts are right
     drop(vm, vm->err);
     drop(vm, vm->cell);
+    drop(vm, vm->kept);
+    box_drop(vm, vm->globals);
     for (u32 i = 0; i < vm->nstate; i++) drop(vm, vm->state[i]);
     unmem(vm, vm->state);
-    while (vm->nob) drop(vm, STR(vm->ob[--vm->nob]));
-    unmem(vm, vm->ob);
-    drop(vm, STR(vm->out));
+    out_drop(vm, vm->screen);
+    unmem(vm, vm->tasks);
+    unmem(vm, vm->timers);
+    unmem(vm, vm->sys->lib);
+    os_free(vm->sys);
+    free(vm->sys);
     for (u32 i = 0; i < vm->nfns; i++) {
         Fn *f = vm->fns[i];
         for (u32 j = 0; j < f->nk; j++) drop(vm, f->k[j]);
@@ -4353,11 +4931,6 @@ static i64 vm_free(Vm *vm) { // returns the blocks left: zero if the reference c
     free(vm);
     return live;
 }
-static void finish(Vm *vm) { // flushes the buffers left open
-    while (vm->nob) { Str *s = vm->out; vm->out = str_add(vm, vm->ob[--vm->nob], s->s, s->len); drop(vm, STR(s)); }
-    flush(vm);
-    fflush(stdout);
-}
 static void dump(Vm *vm) {
     for (u32 i = 0; i < vm->nfns; i++) {
         Fn *f = vm->fns[i];
@@ -4371,10 +4944,8 @@ static void dump(Vm *vm) {
 void ph_begin(Vm *vm); // in the C written by aot_write
 #endif
 
+#ifndef PH_HOST // who includes this file has its own
 int main(int argc, char **argv) {
-#ifdef _WIN32
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
     bool use_jit = true, show = false, build = false, try = false;
     int i = 1;
     for (; i < argc; i++) {
@@ -4397,9 +4968,8 @@ int main(int argc, char **argv) {
     }
     const char *file = argv[i];
 #endif
-    Vm *vm = vm_new();
-    Unit *u = unit_load(vm, path_from(vm, "", file), false);
-    Fn *f = u && u->main ? u->main->fn : NULL;
+    Vm *vm = ph_new();
+    Fn *f = ph_load(vm, file);
     int code = 0;
     if (!f) { fprintf(stderr, "%s\n", vm->msg); code = 65; }
 #ifdef PH_AOT
@@ -4418,7 +4988,7 @@ int main(int argc, char **argv) {
     if (f && build) {
         FILE *o = fopen(argv[i + 1], "wb");
         if (!o) { fprintf(stderr, "ph: cannot write %s\n", argv[i + 1]); return 73; }
-        if (try && !run(vm, f)) fputs("ph: the run ended with an error\n", stderr);
+        if (try) { ph_start(vm, f); ph_loop(vm); }
         finish(vm);
         dry_program(vm, f, nfns);
         aot_write(vm, o, nfns, ntypes);
@@ -4426,23 +4996,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
-    if (f && !run(vm, f)) {
-        finish(vm);
-        Value *e = &vm->err, null = NIL, *t = &null, *m = &null, *fi = &null, *l = &null;
-        if (e->t == T_ARR) {
-            if (arr_get(e->a, "type")) t = arr_get(e->a, "type");
-            if (arr_get(e->a, "message")) m = arr_get(e->a, "message");
-            if (arr_get(e->a, "file")) fi = arr_get(e->a, "file");
-            if (arr_get(e->a, "line")) l = arr_get(e->a, "line");
-        } else m = e;
-        Str *a = to_str(vm, fi), *b = to_str(vm, l), *c = to_str(vm, t), *d = to_str(vm, m);
-        fprintf(stderr, "%s:%s: %s: %s\n", a->s, b->s, c->s, d->s);
-        drop(vm, STR(a)); drop(vm, STR(b)); drop(vm, STR(c)); drop(vm, STR(d));
-        code = 1;
-    }
-    finish(vm);
-    i64 live = vm_free(vm);
+    if (f) { ph_start(vm, f); ph_loop(vm); }
+    if (vm->code) code = vm->code;
+    i64 live = ph_end(vm);
     if (live) { fprintf(stderr, "ph: %lld blocks not released\n", (long long)live); code = code ? code : 70; }
     return code;
 }
+#endif
 #endif

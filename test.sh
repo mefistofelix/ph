@@ -14,6 +14,8 @@ case "$(uname -s)" in MINGW*|MSYS*) so=dll ;; Darwin) so=dylib ;; *) so=so ;; es
 native() { ./build.sh "$2" "build/$3$4" $4 > "build/$3$4.log" 2>&1 && check "$1" "build/$3$4" || { cat "build/$3$4.log"; touch build/failed; }; }
 slot() { while (( $(jobs -rp | wc -l) >= 8 )); do wait -n; done; }
 rm -f build/failed
+host() { "$zig" cc -std=gnu23 -O1 -Isrc -fno-sanitize=all tests/host.c -o build/host -lm -lpthread && check tests/host.txt build/host || touch build/failed; }
+host &
 for out in tests/*.out; do
   name=$(basename "$out" .out)
   for src in tests/$name.ph examples/$name.ph examples/$name.phtml; do

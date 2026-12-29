@@ -1,0 +1,33 @@
+main b a a! b!
+shared:Ada shared:Ada from shared
+copy:from shared copy:from shared from shared
+own:Bob own:Bob from shared
+empty:none empty:none from shared
+5
+later
+Boom inside 14
+nobody waits 16
+the task was cancelled
+cleaning 7
+TimeoutError 22
+8 8
+nobody can go on, all wait: tests/async.ph:24 24
+<in child main [mine] >
+299880
+5000 3000 20000
+12497500
+body child 1
+stopped one failed
+after the body
+same0 same1 same2 
+15
+8997000
+2000 3000
+first
+1
+called enough
+TypeError: loop.add: expected an array, got int
+TypeError: loop.add: step cannot be int
+TypeError: spawn ... with: expected an array, got int
+TypeError: sleep(): expected seconds, got string
+TypeError: wait(): this function is not a task

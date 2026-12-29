@@ -625,8 +625,9 @@ static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then
 static void dry_program(Vm *vm, Fn *main, u32 nfns) {
     dry.on = ir_guessing = true;
     dry_room(vm);
-    GROW(vm, vm->ob, vm->nob);
-    vm->ob[vm->nob++] = vm->out; vm->out = str_new(vm, "", 0);
+    n_ob_start(vm, 0, NULL);
+    vm->stack = calloc(STACK + MARGIN, sizeof(Value));
+    vm->top = vm->stack + STACK;
     for (u32 i = 0; i <= 2 * nfns; i++) { // the program, then the closures it made and did not call, then what nobody called
         Fn *f = i ? vm->fns[(i - 1) % nfns] : main;
         Value *r = vm->stack + 2, *made = &tries.f[f->id].made;
@@ -637,7 +638,7 @@ static void dry_program(Vm *vm, Fn *main, u32 nfns) {
         vm->r = r;
         dry_run(vm);
     }
-    drop(vm, STR(vm->out)); vm->out = vm->ob[--vm->nob];
+    drop(vm, n_ob_get_clean(vm, 0, NULL));
     dry.on = false;
 }
 // ---- Optimizer

@@ -36,6 +36,11 @@ typedef struct Arr Arr;
 typedef struct Clo Clo;
 typedef struct Mem Mem;
 typedef struct Type Type;
+typedef struct Task Task; // from here to Sys, see tasks and the loop in ph.c
+typedef struct Timer Timer;
+typedef struct Sys Sys;
+typedef struct { u32 slot, turn; } PhTicket; // who waits. turn changes at each use: who comes late is ignored
+typedef struct { Task *t; u32 turn, next; } Slot; // next: the free one after this
 // x is not part of the value: arrays keep the hash chain there. That is why values are written with set().
 typedef struct Value { union { i64 i; double d; u8 *p; u32 *rc; Str *s; Arr *a; Clo *f; Mem *m; }; u32 t, x; } Value;
 
@@ -44,6 +49,8 @@ typedef struct Value { union { i64 i; double d; u8 *p; u32 *rc; Str *s; Arr *a; 
 typedef struct Entry { Value v; i64 i; Str *k; } Entry; // k null: integer key i; otherwise i is the hash
 enum { FIELDS = 15 };
 typedef struct Names { u32 rc, n; Str *k[FIELDS]; } Names; // of a record, that may use only the first. Shared by all those made in the same order: see arr_name
+typedef struct Box { u32 rc; Value v; } Box; // $globals, shared by some coroutines
+typedef struct Echo { u32 rc; Str *s; struct Echo *up; } Echo; // where echo writes; up: where it did before ob_start
 struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; Names *names; u32 keyed, room; Value in[1]; }; // type: null for most. room: how many in
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
 #define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))
@@ -85,7 +92,7 @@ typedef struct { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // mor
 typedef struct Cfn { void *at; Csig *sig; } Cfn;
 typedef struct Fn {
     const char *name, *file;
-    Native native;
+    Native native; u32 gives; bool pure; // gives: a type, T_UNDEF if it depends. pure: it touches nothing else, see native_dry
     Cfn *c;       // a function of a C library
     Type *ret;     // fn f(): T
     Ins *code; u32 ncode, *line;
@@ -153,7 +160,7 @@ struct Vm {
     Value *r; Ins *pc;      // current frame; r is always up to date, pc only when an op returns 2
     Value *ref;             // cursor of write paths
     Value *stack, *top;
-    Str *out;
+    Echo *out;
     i64 slot[SLOTS + 1];    // of the values of a loop that have no register
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
     struct { u8 *p; Ctype *t; } at; // the field behind cell
@@ -168,9 +175,18 @@ struct Vm {
     void **own; u32 nown;   // blocks that live as long as the VM
     Type *root;             // names that every file sees
     Type *base[T_MEM + 1];  // types of the values without one. The last is null
-    Str **ob; u32 nob;
+    Echo *screen;
     Ins halt;
-    Value err; bool failed;
+    Value err; u8 failed;   // see FAILED
+    Task *now, *ready, **last; // the coroutine that runs; those that can go on
+    Slot *tasks; u32 ntasks, hole, made;
+    Timer *timers; u32 ntimers;
+    u32 alive, outside, budget; // coroutines not ended; what only a library can end; how many turns before going back to C
+    int code;               // of the process, when an error had nobody to go to
+    Box *globals;           // the one that is in state[0]
+    Fn *task, *done;        // of the functions that stand for a task, and for the end of a promise
+    Sys *sys;
+    Value kept;             // the arguments of loop.add
     Fn **fns; u32 nfns;
     Value words;            // the literal strings, as keys
     i64 live;               // allocated blocks: must go back to zero

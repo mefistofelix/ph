@@ -1,20 +1,23 @@
-// Synchronous code, concurrent execution. No async/await.
-fn load($url) {
-    $res = http.get($url, timeout: 5);        // suspends only this coroutine
-    if ($res.status != 200) throw Error("{$url}: {$res.status}");
-    return $res.json();
+// Synchronous code, concurrent execution: no async, no await. What waits lets the others go on, all on one thread.
+fn load($name, $seconds) {
+    sleep($seconds)                             // suspends only this coroutine
+    if ($name == "bad") throw error("LoadError", "cannot load " ~ $name)
+    return $name ~ " for " ~ ($globals.user ?? "nobody")
 }
 
-// Waits for both; if one fails the other is cancelled.
-[$user, $posts] = parallel(
-    fn() => load("https://example.com/user/1"),
-    fn() => load("https://example.com/posts?user=1"),
-);
-echo "{$user["name"]}: " . count($posts) . " posts.n";
+$globals.user = "Ada"                           // belongs to the coroutine, not to the process
+$a = spawn load("posts", 0.02)                  // the same $globals as here
+$b = spawn load("news", 0.01) with $globals     // a copy of its own
+$c = spawn load("mail", 0.01) with ["user" => "Bob"]
+echo $a.wait(), ", ", $b.wait(), ", ", $c.wait(), "\n"
 
-$ch = channel(10);
-spawn fn() {
-    foreach (range(1, 3) as $i) { sleep(0.1); $ch.send($i); }
-    $ch.close();
-};
-foreach ($ch as $value) echo $value, "\n";    // 1 2 3
+try { $t = spawn load("bad", 0.01); $t.wait() } catch (LoadError $e) { echo $e.message, "\n" }
+try { $t = spawn load("slow", 9); $t.wait(0.01) } catch (TimeoutError $e) { $t.cancel(); echo "too slow, cancelled\n" }
+
+// A library that calls back: suspend gives a function, and waits until somebody calls it
+fn later($value, $done) { spawn fn() { sleep(0.01); $done($value) } }
+echo suspend(fn($done) => later("called back", $done)), "\n"
+
+// A library, or a GUI, that has a loop of its own is added to the one of ph
+loop.add(["step" => fn() { return null }])
+echo "end\n"
