@@ -201,7 +201,7 @@ struct Th {
     Box *home, *globals;    // $globals of the program, and those of who runs, which are in state[0]
     struct Std *std;        // see stdlib.c
     Sys *sys;
-    char *here;             // the thread it runs on
+    char *_Atomic here;     // the thread it runs on
     Value *unused; u32 nunused; // stacks for the next coroutines, each has in its first value where the one after it is
     Str *sheet;             // a big empty buffer: a page gives it back, the next one that grows takes it
     Value kept;             // the arguments of loop.add
@@ -255,8 +255,13 @@ INL int arith(Th *th, Ins *pc, Value *a, Value *b, Value *c, int op) {
 // A count with the first bit set belongs to a value that other threads have too: it is atomic, and nobody writes in that value any more, since it is
 // never 1. With the first two the value is of the program, a constant: it lasts as long, and nobody counts it.
 enum : u32 { SHARED = 1u << 31, FOREVER = 3u << 30, KEPT = 7u << 29 }; // KEPT: it is never freed, not even at the end
-INL void rc_up(u32 *rc) { u32 n = *rc; if (LIKELY(!(n & SHARED))) *rc = n + 1; else if (n < FOREVER) ph_up(rc); }
-INL bool rc_down(u32 *rc) { u32 n = *rc; if (LIKELY(!(n & SHARED))) { *rc = n - 1; return n == 1; } return n < FOREVER && ph_down(rc); } // was it the last?
+#if __has_feature(thread_sanitizer) // it wants to be told that others may be changing it. The first bits, that tell what to do, stay
+#define COUNT(rc) __atomic_load_n(&(rc), __ATOMIC_RELAXED)
+#else
+#define COUNT(rc) (rc)
+#endif
+INL void rc_up(u32 *rc) { u32 n = COUNT(*rc); if (LIKELY(!(n & SHARED))) *rc = n + 1; else if (n < FOREVER) ph_up(rc); }
+INL bool rc_down(u32 *rc) { u32 n = COUNT(*rc); if (LIKELY(!(n & SHARED))) { *rc = n - 1; return n == 1; } return n < FOREVER && ph_down(rc); } // was it the last?
 INL Value copy(Value v) { if (v.t >= T_STR) rc_up(v.rc); return v; }
 INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) rc_up((u32 *)i); return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
@@ -267,7 +272,7 @@ INL void dispose(Th *th, u32 *rc, u32 t) { // the same, where records often end
     Arr *a = (Arr *)rc;
     Mem *m = (Mem *)rc;
     size_t size = 0;
-    if (t == T_ARR && !*rc && !a->h && a->v == FIRST(a) && (!a->names || (a->names->rc > 1 && a->names->rc < SHARED) || a->names->rc >= FOREVER)) {
+    if (t == T_ARR && !*rc && !a->h && a->v == FIRST(a) && (!a->names || (COUNT(a->names->rc) > 1 && COUNT(a->names->rc) < SHARED) || COUNT(a->names->rc) >= FOREVER)) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
         for (u32 i = 0; i < a->n; i++) release(th, a->v[i].rc, a->v[i].t);
         if (a->names) rc_down(&a->names->rc);
@@ -476,7 +481,7 @@ INL bool c_easy(Th *th, Value *a, Cfn *c, u32 n, u64 refs) {
         if (t->of) {
             if (tag == T_MEM) {
                 Ctype *m = x->m->type->ct;
-                if (m->any || (m != t->of && m->of != t->of && t->of->kind != C_VOID) || (ref ? x->m->rc != 1 : !t->fixed)) return false;
+                if (m->any || (m != t->of && m->of != t->of && t->of->kind != C_VOID) || (ref ? COUNT(x->m->rc) != 1 : !t->fixed)) return false;
                 bits = (u64)(uintptr_t)x->m->data;
             } else if (tag == T_INT && !ref) bits = (u64)x->i;
             else if (tag == T_STR && !ref && t->fixed && t->of->size == 1) bits = (u64)(uintptr_t)x->s->s;
@@ -601,9 +606,9 @@ OP(PUT) { th->ref = a; int e = ph_index(th, pc, b); return e ? e : set(th, th->r
 OP(LREF) { th->ref = a; return 0; }
 OP(LIDX) {
     Value *p = th->ref, *v = element(p, c);
-    if (LIKELY((v || (v = named(p, c))) && p->a->rc == 1)) { th->ref = v; return 0; }
+    if (LIKELY((v || (v = named(p, c))) && COUNT(p->a->rc) == 1)) { th->ref = v; return 0; }
     if (c->t == T_INT && (v = fresh(p, c->i))) { th->ref = v; return 0; }
-    if ((p == &th->cell || (p->t == T_MEM && p->m->rc == 1))) {
+    if ((p == &th->cell || (p->t == T_MEM && COUNT(p->m->rc) == 1))) {
         u8 *q = p == &th->cell ? th->at.p : p->m->data;
         Ctype *t = p == &th->cell ? th->at.t : p->m->type->ct;
         bool load = pc[1].op == O_LGET || pc[1].op == O_LPOP;

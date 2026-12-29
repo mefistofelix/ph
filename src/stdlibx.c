@@ -899,9 +899,10 @@ STD(symlink) { int e = FS(symlink(NULL, &r, v->s->s, v[1].s->s, fs_is(v->s->s, S
 STD(chmod) { int e = FS(chmod(NULL, &r, v->s->s, (int)v[1].i, NULL)); return e ? io_wrong(th, e, "chmod()") : YES; }
 STD(mkdir) {
     int e = UV_ENOENT;
-    char *p = v->s->s;
+    char *p = strdup(v->s->s);
     if (v[2].i) for (char *s = p + 1; *s; s++) if (is_slash(*s) && s[1] && !is_slash(s[1]) && s[-1] != ':') { char c = *s; *s = 0; if (!fs_is(p, 0, false)) FS(mkdir(NULL, &r, p, (int)v[1].i, NULL)); *s = c; } // those above
     e = FS(mkdir(NULL, &r, p, (int)v[1].i, NULL));
+    free(p);
     return e ? io_wrong(th, e, "mkdir()") : YES;
 }
 STD(touch) {
@@ -1034,29 +1035,33 @@ static bool name_fits(const char *p, const char *s, i64 how) { // fnmatch. how: 
 }
 STD(fnmatch) { return BOOL(name_fits(v->s->s, v[1].s->s, v[2].i)); }
 
+static pthread_mutex_t env_lock = PTHREAD_MUTEX_INITIALIZER; // in C the threads have to agree about these
 STD(getenv) {
+    pthread_mutex_lock(&env_lock);
     if (v->t == T_STR) {
-        size_t len = 0;
-        if (uv_os_getenv(v->s->s, &(char){0}, &(size_t){1}) == UV_ENOENT) return NO;
-        uv_os_getenv(v->s->s, &(char){0}, (len = 1, &len));
-        char *b = malloc(len + 1);
-        len++;
-        Value s = uv_os_getenv(v->s->s, b, &len) ? TXT("", 0) : TXT(b, len);
+        size_t len = 1;
+        int no = uv_os_getenv(v->s->s, &(char){0}, &len);
+        char *b = malloc(++len);
+        Value s = no == UV_ENOENT ? NO : uv_os_getenv(v->s->s, b, &len) ? TXT("", 0) : TXT(b, len);
+        pthread_mutex_unlock(&env_lock);
         free(b);
         return s;
     }
     uv_env_item_t *e; int k;
     Arr *a = arr_new(th);
     if (!uv_os_environ(&e, &k)) { for (int i = 0; i < k; i++) { Value name = str_lit(th, e[i].name); i64 at; Str *s; key_norm(&name, &at, &s); set(th, arr_slot(th, a, at, s), str_lit(th, e[i].value)); drop(th, name); } uv_os_free_environ(e, k); }
+    pthread_mutex_unlock(&env_lock);
     return ARR(a);
 }
 STD(putenv) {
     char *eq = strchr(v->s->s, '=');
-    if (!eq) return BOOL(!uv_os_unsetenv(v->s->s));
     if (eq == v->s->s) RAISE("ValueError", "(): Argument #1 ($assignment) must have a valid syntax");
-    *eq = 0;
-    int e = uv_os_setenv(v->s->s, eq + 1);
-    *eq = '=';
+    char *name = strdup(v->s->s);
+    if (eq) name[eq - v->s->s] = 0;
+    pthread_mutex_lock(&env_lock);
+    int e = eq ? uv_os_setenv(name, eq + 1) : uv_os_unsetenv(name);
+    pthread_mutex_unlock(&env_lock);
+    free(name);
     return BOOL(!e);
 }
 STD(gethostname) { char b[UV_MAXHOSTNAMESIZE]; size_t k = sizeof b; return uv_os_gethostname(b, &k) ? NO : TXT(b, k); }
@@ -1916,9 +1921,9 @@ static Value http_answer(Th *th, Http *h, bool end) { // sends what can go: the 
             r = str_puts(th, r, "\r\n");
         }
         if (!type) r = str_puts(th, r, "Content-Type: text/html; charset=UTF-8\r\n");
-        time_t now = time(NULL);
-        struct tm *g = gmtime(&now);
-        if (!date) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[g->tm_wday], g->tm_mday, month_names[g->tm_mon], g->tm_year + 1900, g->tm_hour, g->tm_min, g->tm_sec));
+        timelib_time g = {0};
+        timelib_unixtime2gmt(&g, time(NULL));
+        if (!date) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[timelib_day_of_week(g.y, g.m, g.d)], (int)g.d, month_names[g.m - 1], (int)g.y, (int)g.h, (int)g.i, (int)g.s));
         if (end && !(silent && h->length >= 0)) h->length = b->len;
         if (h->length < 0 && !none) { if (h->p.http_minor) { h->chunks = true; r = str_puts(th, r, "Transfer-Encoding: chunked\r\n"); } else h->keep = false; }
         if (h->length >= 0 && !none) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Content-Length: %lld\r\n", (long long)h->length));

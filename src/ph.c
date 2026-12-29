@@ -302,7 +302,7 @@ static Arr *arr_new(Th *th) { return arr_make(th, 4); }
 static void arr_name(Th *th, Arr *a, Str *s) {
     Names *k = a->names;
     u32 n = a->n;
-    if (!k || (n < k->n && !str_eq(k->k[n], s)) || (n == k->n && k->rc >= SHARED)) { // others read it: it does not get longer
+    if (!k || (n < k->n && !str_eq(k->k[n], s)) || (n == k->n && COUNT(k->rc) >= SHARED)) { // others read it: it does not get longer
         Names **last = th->names + (str_hash(s) + (n ? str_hash(k->k[n - 1]) * 31 : 0)) % 64, *o = *last;
         bool same = o && o->n > n && str_eq(o->k[n], s);
         for (u32 i = 0; i < n && same; i++) same = o->k[i] == k->k[i];
@@ -316,7 +316,7 @@ static void arr_name(Th *th, Arr *a, Str *s) {
         if (k) unname(th, k);
         a->names = k = o;
     }
-    if (n == k->n) k->k[k->n++] = s->rc == KEPT ? str_new(th, "", 0) : copy(STR(s)).s; // the key of null
+    if (n == k->n) k->k[k->n++] = COUNT(s->rc) == KEPT ? str_new(th, "", 0) : copy(STR(s)).s; // the key of null
     a->keyed = true;
 }
 
@@ -423,7 +423,7 @@ static Value *arr_slot(Th *th, Arr *a, i64 i, Str *s) { // finds or creates
     a->count++;
     if (names) arr_name(th, a, s);
     if (!a->h) { v = a->v + a->n++; v->t = T_NULL; return v; }
-    if (s && s->rc == KEPT) s = str_new(th, "", 0); // the key of null
+    if (s && COUNT(s->rc) == KEPT) s = str_new(th, "", 0); // the key of null
     else if (s) rc_up(&s->rc);
     u32 *slot = chain_of(a, i);
     ENTRY(a)[a->n] = (Entry){{.t = T_NULL, .x = *slot}, i, s};
@@ -501,7 +501,7 @@ API int ph_throw(Th *th, Ins *pc, Value err) { // without pc it only leaves the 
     if (!pc) { set(th, &th->err, err); return 3; }
     Fn *f = FRAME(th->r)->fn;
     th->raised = false;
-    if (err.t == T_ARR && err.a->rc == 1 && !arr_get(err.a, "line")) {
+    if (err.t == T_ARR && COUNT(err.a->rc) == 1 && !arr_get(err.a, "line")) {
         const char *file; u32 line;
         where(th->r, pc, &file, &line);
         arr_put(th, err.a, "file", str_lit(th, file));
@@ -712,7 +712,7 @@ static bool mem_enter(Th *th, Value *key, i64 i, Str *s, Mem **whole) {
     *whole = NULL;
     if (v != &th->cell) {
         if (v->m->type->end) { th->at.t = v->m->type->ct; return false; } // it has no fields
-        if (v->m->rc > 1) set(th, v, MEM(mem_copy(th, v->m->data, v->m->type, v->m->extra)));
+        if (COUNT(v->m->rc) > 1) set(th, v, MEM(mem_copy(th, v->m->data, v->m->type, v->m->extra)));
         *whole = v->m;
         th->at.p = v->m->data; th->at.t = v->m->type->ct;
     }
@@ -759,7 +759,7 @@ static int as(Th *th, Ins *pc, Value *a, Value *type) { // $a: T
         a->a->type = t;
         return 0;
     }
-    if (a->t == T_MEM && a->m->rc == 1 && same_layout(a->m->type->ct, t->ct)) { a->m->type = t; return 0; }
+    if (a->t == T_MEM && COUNT(a->m->rc) == 1 && same_layout(a->m->type->ct, t->ct)) { a->m->type = t; return 0; }
     Mem *m = mem_new(th, t);
     int e = mem_store(th, pc, m->data, t->ct, a, &m->extra);
     if (e) { drop(th, MEM(m)); return e; }
@@ -963,7 +963,7 @@ API bool ph_branch(Th *th, Value *b, Value *c, int op) {
 API int ph_concat(Th *th, Value *a, Value *b, Value *c) {
     char bb[56], cb[56]; u32 bn, cn; // int_text ends at 40: 16 bytes can be read from wherever it starts
     const char *cs = text(c, cb, &cn);
-    if (a == b && b->t == T_STR && b->s->rc == 1 && b != c) { // $s .= x grows in place
+    if (a == b && b->t == T_STR && COUNT(b->s->rc) == 1 && b != c) { // $s .= x grows in place
         a->s = str_add(th, b->s, cs, cn);
         return 0;
     }
@@ -1003,7 +1003,7 @@ API int ph_echo(Th *th, Value *c) {
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
 static void adopt(Th *th, Arr *a, Value *v, Str *s) {
-    if (!v || !s || s->rc == 1 || s->rc == KEPT || a->rc >= SHARED || (a->names && a->names->rc >= SHARED)) return;
+    if (!v || !s || COUNT(s->rc) == 1 || COUNT(s->rc) == KEPT || COUNT(a->rc) >= SHARED || (a->names && COUNT(a->names->rc) >= SHARED)) return;
     Str **k = a->names ? a->names->k + (v - a->v) : &((Entry *)v)->k;
     if (*k == s) return;
     rc_up(&s->rc);
@@ -1034,7 +1034,7 @@ API int ph_get(Th *th, Ins *pc, Value *a, Value *b, Value *c) { // what is missi
 static Arr *writable(Th *th, Value *p) { // null becomes an array, a shared array is copied
     if (p->t == T_NULL) set(th, p, ARR(arr_new(th)));
     if (p->t != T_ARR) return NULL;
-    if (p->a->rc > 1) { Arr *a = arr_dup(th, p->a, p->a->cap); drop(th, *p); p->a = a; }
+    if (COUNT(p->a->rc) > 1) { Arr *a = arr_dup(th, p->a, p->a->cap); drop(th, *p); p->a = a; }
     return p->a;
 }
 API int ph_next(Th *th, Value *b, Value *c) { // foreach over deleted elements
@@ -1056,7 +1056,7 @@ API int ph_index(Th *th, Ins *pc, Value *key) {
                                                           : THROW("Error", "%s has no element %lld", th->at.t->name, (long long)i);
         th->ref = &whole->extra;
     }
-    Value *known = th->ref->t == T_ARR && th->ref->a->rc == 1 && !th->ref->a->type ? arr_at(th->ref->a, i, s) : NULL;
+    Value *known = th->ref->t == T_ARR && COUNT(th->ref->a->rc) == 1 && !th->ref->a->type ? arr_at(th->ref->a, i, s) : NULL;
     if (known) { th->ref = known; return 0; }
     Arr *a = writable(th, th->ref);
     if (!a) return ph_fail(th, pc, E_INDEX, th->ref);
@@ -1385,10 +1385,10 @@ static bool c_pass(Th *th, Fn *f, Regs *q, Loan *l, Ctype *t, Value *v, u32 i, b
     else if (!ref && !t->fixed) C_FAIL("ArgumentError", "%s(): argument %u must be passed with ref: C may write there", f->name, i);
     else if (m && m->any) C_FAIL("TypeError", "%s(): argument %u: C cannot read ph values", f->name, i);
     else if (m && (raw || same_layout(m, to) || (m->kind == C_ARRAY && same_layout(m->of, to)))) { // in place
-        if (ref && v->m->rc > 1) set(th, v, MEM(mem_copy(th, v->m->data, v->m->type, v->m->extra)));
+        if (ref && COUNT(v->m->rc) > 1) set(th, v, MEM(mem_copy(th, v->m->data, v->m->type, v->m->extra)));
         bits = (u64)(uintptr_t)v->m->data;
     } else if (v->t == T_STR && raw) {
-        if (ref && v->s->rc > 1) set(th, v, STR(str_new(th, v->s->s, v->s->len)));
+        if (ref && COUNT(v->s->rc) > 1) set(th, v, STR(str_new(th, v->s->s, v->s->len)));
         if (ref) { v->s->hash = 0; l->text = to->text; }
         bits = (u64)(uintptr_t)v->s->s;
     } else if ((to->kind == C_VOID && !(ref && v->t <= T_FLT)) || (to->text && v->t <= T_FLT)) C_FAIL("TypeError", "%s(): argument %u: a pointer cannot be made from %s", f->name, i, type_names[v->t]);
@@ -2250,7 +2250,7 @@ static const char *cross_in(Th *th, u8 *p, Ctype *t) { // the values in a layout
     return no;
 }
 static const char *cross(Th *th, Value *v) { // other threads will have it too, with what it holds. Or what cannot leave this one
-    if (v->t < T_STR || *v->rc >= SHARED) return NULL;
+    if (v->t < T_STR || COUNT(*v->rc) >= SHARED) return NULL;
     const char *no = NULL;
     if (v->t == T_FN) {
         if (v->f->fn == th->vm->task || v->f->fn == th->vm->done) return "a task";
@@ -2260,7 +2260,7 @@ static const char *cross(Th *th, Value *v) { // other threads will have it too, 
         if (!v->m->type->end && !(no = cross_in(th, v->m->data, v->m->type->ct))) no = cross(th, &v->m->extra);
     } else if (v->t == T_ARR) {
         Names *k = v->a->names;
-        if (k && k->rc < SHARED) { for (u32 i = 0; i < k->n; i++) cross(th, &STR(k->k[i])); k->rc |= SHARED; }
+        if (k && COUNT(k->rc) < SHARED) { for (u32 i = 0; i < k->n; i++) cross(th, &STR(k->k[i])); k->rc |= SHARED; }
         for (u32 i = 0; i < v->a->n && !no; i++) {
             if (v->a->h && ENTRY(v->a)[i].k) cross(th, &STR(ENTRY(v->a)[i].k));
             no = cross(th, v->a->h ? &ENTRY(v->a)[i].v : v->a->v + i);
@@ -2294,7 +2294,7 @@ static void far_work(void *x) {
     Far *a = x;
     Vm *vm = a->j.th->vm;
     Th *th = th_take(vm);
-    th->here = &here;
+    atomic_store_explicit(&th->here, &here, memory_order_relaxed);
     Box *own = take(th, sizeof *own);
     *own = (Box){0, a->globals};
     Task *t = co_call(th, names_get(vm->root, "_apart")->f, 2, (Value[]){a->f, a->args}, own, th->screen);
@@ -2383,7 +2383,7 @@ static void line_left(Th *th, Line *l) { // it does not wait any more. If it is 
 }
 [[maybe_unused]] static Value channel_do(Th *th, Value *self, bool send, Value v, double limit) { // takes v
     Channel *c = THING(*self);
-    const char *no = send && *self->rc & SHARED ? cross(th, &v) : NULL;
+    const char *no = send && COUNT(*self->rc) & SHARED ? cross(th, &v) : NULL;
     if (no) { drop(th, v); RAISE("TypeError", "send(): %s cannot leave its thread", no); }
     pthread_mutex_lock(&c->lock);
     bool did = channel_go(c, send, &v), over = !did && c->closed;
@@ -2392,7 +2392,7 @@ static void line_left(Th *th, Line *l) { // it does not wait any more. If it is 
     if (!did && !over) {
         PhTicket who = ph_waits(th, limit);
         Task *t = task_at(th, who);
-        if (!(*self->rc & SHARED)) { t->outside = false; th->outside--; } // only who is on this thread can help: if nobody does it is an error, see stuck
+        if (!(COUNT(*self->rc) & SHARED)) { t->outside = false; th->outside--; } // only who is on this thread can help: if nobody does it is an error, see stuck
         Line *l = malloc(sizeof *l), **at = &c->line[send];
         *l = (Line){.j = {.after = line_told, .th = th, .who = who}, .c = c, .v = v, .send = send};
         while (*at) at = &(*at)->next;
@@ -2483,7 +2483,7 @@ NATIVE(loop_add) { // ph_add, with functions of ph
 }
 static bool ph_run(Th *th) { // goes on with who can, never waits. False: no coroutine is left
     Sys *s = th->sys;
-    th->here = &here;
+    atomic_store_explicit(&th->here, &here, memory_order_relaxed);
     double at;
     os_drain(s);
     if (s->until >= 0 && s->until <= ph_now()) s->until = -1; // it rang
@@ -2568,8 +2568,8 @@ static void fix_in(Arr *a, bool end) {
     EACH(a, i, x) { if (a->h) { Value k = key_at(a, i); fix(&k, end); } fix(x, end); }
 }
 static void fix(Value *v, bool end) {
-    if (v->t < T_STR || *v->rc >= KEPT) return;
-    if (end != (*v->rc >= FOREVER)) { *v->rc += end; return; }
+    if (v->t < T_STR || COUNT(*v->rc) >= KEPT) return;
+    if (end != (COUNT(*v->rc) >= FOREVER)) { *v->rc += end; return; }
     *v->rc = end ? 1 : FOREVER;
     if (v->t == T_FN) for (u32 i = 0; i < v->f->n; i++) fix(v->f->cap + i, end);
     if (v->t == T_MEM) fix(&v->m->extra, end);
@@ -6112,7 +6112,7 @@ static Th *th_new(Vm *vm) { // for a thread that is going to run ph
     th->sys = calloc(1, sizeof *th->sys);
     th->sys->until = -1;
     os_new(th->sys);
-    th->here = &here;
+    atomic_store_explicit(&th->here, &here, memory_order_relaxed);
     ph_add(th, (PhLoop){.wait = os_wait});
     th->out = th->screen = out_new(th, NULL);
     GROW(th, th->state, th->nstate);
