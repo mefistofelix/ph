@@ -121,9 +121,22 @@ registers (`preserve_none`), and object files with relocations for the stencils.
 |---|---|---|
 | Jai | Compile-time metaprogramming would replace our `OPS` macros | Closed beta: users could not build ph |
 | Rattle | Code proved correct down to the x86 bytes | Its README: x86-64 Linux only, research preview, not maintained, not for production |
-| Blood (`anomalyco/blood`) | Ownership checked at compile time, no collector | Its README: early pre-alpha, no compatibility before 1.0, Windows experimental, Android and iOS not listed |
+| Blood (`anomalyco/blood`) | Ownership checked at compile time, no collector, many libraries | No guaranteed tail calls and no choice of calling convention, see below |
 
-Neither README mentions tail calls or custom calling conventions. What each would add (generated code, proofs, checked
+Blood 0.0.26, from its documentation and sources on 29 December 2026, nothing was run:
+
+- `docs/guide/traps.md`: "No guaranteed tail calls". The request for them (issue 9628) is open. No way to choose a calling convention was found.
+  Without the two there are no stencils, so no JIT from the same source: only an interpreter with a loop and a `match`.
+- No shared values with copy-on-write, no mutable globals, no closures with captures that can be stored. Values with a count in memory of ours would be
+  raw pointers under `std.Unsafe`, where nothing is checked.
+- Tasks are threads of the system; our loop is on the main thread and wants readiness.
+- `docs/targets.md`: static libraries only for Apple ARM64 and Linux, so not for Windows and Android. Windows is experimental and wants Clang and the
+  Build Tools of Visual Studio.
+- Early pre-alpha, no compatibility before 1.0; the ownership checker still accepts some unsafe programs.
+
+To look at again if guaranteed tail calls and calling conventions arrive, and static libraries on Windows.
+
+Rattle's README does not mention tail calls or custom calling conventions. What each would add (generated code, proofs, checked
 ownership) is real, but none removes a problem we have today. An idea worth taking from Rattle is to state the invariants
 and check them mechanically: the leak check at exit and the comparison of the three forms are a small version of it.
 
