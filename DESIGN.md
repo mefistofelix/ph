@@ -565,7 +565,7 @@ warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, 
 `CURLOPT_*` and what each one wants are asked to curl, so a new version brings its own.
 
 **Databases.** `PDO` with SQLite. `execute` binds each value with its own type, while PHP makes them all texts. The default of `fetch` is `FETCH_BOTH`, as in PHP: every column twice,
-by name and by number, and it costs: `FETCH_ASSOC` is about half. `foreach` on a statement takes all the rows first; `fetch` takes one at a time.
+by name and by number: `FETCH_ASSOC` takes a quarter less. `foreach` on a statement takes all the rows first; `fetch` takes one at a time.
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
@@ -607,7 +607,7 @@ The only thing to install is Task. It has no way to download, so `curl` or `wget
 `task TARGET=aarch64-macos`. The Rust libraries will use rustup in the same way, with zig as the linker.
 What is on the computer already is used if the variables `ZIG` and `HX` say where it is.
 
-Compiled this way from Windows: Linux x86-64 (all the tests pass there too), Linux ARM64 and macOS ARM64 (never run yet). Android and iOS need the headers of
+Compiled this way from Windows, with all the libraries: Linux x86-64 (all the tests pass there too), Linux ARM64 with musl and macOS ARM64 (never run yet). Android and iOS need the headers of
 their system, that zig does not have.
 
 ## 13. Roadmap

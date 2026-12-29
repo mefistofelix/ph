@@ -1198,13 +1198,14 @@ static uv_loop_t *uv(Vm *vm) { // joins our loop the first time
     return x->uv;
 }
 static void uv_shut(uv_handle_t *h, void *x) { if (!uv_is_closing(h)) uv_close(h, NULL); }
+static void curl_leave(Vm *vm);
 static void uv_end(Vm *vm) { // the values are gone already: what is left is ours
     struct Stdx *x = stdx_of(vm);
     drop(vm, x->io_error);
     drop(vm, x->heads);
     for (int i = 0; i < 3; i++) drop(vm, x->std[i]);
     if (!x->uv) return;
-    if (x->curl) curl_multi_cleanup(x->curl);
+    curl_leave(vm);
     uv_walk(x->uv, uv_shut, NULL);
     uv_run(x->uv, UV_RUN_DEFAULT);
     uv_loop_close(x->uv);
@@ -1762,6 +1763,14 @@ static int curl_timer(CURLM *m, long ms, void *vm) {
     uv_update_time(uv(vm));
     return uv_timer_start(t, curl_late, (u64)ms, 0);
 }
+static void curl_leave(Vm *vm) { // the VM ends: also what file_get_contents was still taking
+    CURLM *m = stdx_of(vm)->curl;
+    if (!m) return;
+    CURL **all = curl_multi_get_handles(m);
+    for (CURL **h = all; h && *h; h++) { Curl *c; curl_easy_getinfo(*h, CURLINFO_PRIVATE, &c); drop(vm, c->self); }
+    curl_free(all);
+    curl_multi_cleanup(m);
+}
 static CURLM *curl_all(Vm *vm) {
     struct Stdx *x = stdx_of(vm);
     if (x->curl) return x->curl;
@@ -1861,7 +1870,8 @@ static Value curl_begin(Vm *vm, Curl *c) {
     curl_clean(c);
     curl_ways(c);
     EACH(c->opt.a, i, x) { i64 id = key_at(c->opt.a, i).i; if (id < 0) continue; Value r = curl_put(vm, c, id, x); if (vm->failed) return r; }
-    if (curl_opt(c, CURLINFO_HEADER_OUT)) { SET(DEBUGFUNCTION, curl_said); SET(DEBUGDATA, c); SET(VERBOSE, 1L); }
+    Value *out = curl_opt(c, CURLINFO_HEADER_OUT);
+    if (out && truth(out)) { SET(DEBUGFUNCTION, curl_said); SET(DEBUGDATA, c); SET(VERBOSE, 1L); }
     #undef SET
     set(vm, &c->list, NIL); set(vm, &c->asked, NIL);
     if (c->body) drop(vm, STR(c->body));

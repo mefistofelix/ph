@@ -166,9 +166,9 @@ tasks:
             {{$d := "-Ideps/libressl/crypto/"}}-Ideps/libressl/ssl/hidden {{$d}}hidden -Ideps/libressl/include/compat -Ideps/libressl/include {{$d}} -Ideps/libressl/ssl {{range splitList " " .DIRS}}{{$d}}{{.}} {{end}}{{$d}}arch/{{.ARCH}}
             {{$d}}bn/arch/{{.ARCH}} -DLIBRESSL_INTERNAL -DOPENSSL_NO_HW_PADLOCK -D__BEGIN_HIDDEN_DECLS= -D__END_HIDDEN_DECLS= -DHAVE_LITTLE_ENDIAN '-DOPENSSLDIR="/etc/ssl"' -DNO_SYSLOG -D_GNU_SOURCE -DHAVE_ASPRINTF
             -DHAVE_GETOPT -DHAVE_STRCASECMP -DHAVE_STRNLEN {{if eq .ARCH "amd64"}}-DLIBRESSL_USE_AES_ASSEMBLY -DLIBRESSL_USE_GCM_ASSEMBLY -Dendbr32=endbr64{{end}} {{if .WIN}}-D_REENTRANT -D_POSIX_THREAD_SAFE_FUNCTIONS
-            -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_POSIX -D_POSIX_SOURCE -D__USE_MINGW_ANSI_STDIO{{else}}-DHAVE_FTRUNCATE -DHAVE_GETDELIM -DHAVE_GETLINE -DHAVE_STRNDUP -DHAVE_STRSEP -DHAVE_GETENTROPY
+            -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_POSIX -D_POSIX_SOURCE -D__USE_MINGW_ANSI_STDIO{{else}}-DHAVE_CLOCK_GETTIME -DHAVE_FTRUNCATE -DHAVE_GETDELIM -DHAVE_GETLINE -DHAVE_STRNDUP -DHAVE_STRSEP -DHAVE_GETENTROPY
             -DHAVE_GETPAGESIZE -DHAVE_MEMMEM -DHAVE_ERR_H -DHAVE_NETINET_IP_H {{if contains "macos" .TARGET}}-DHAVE_ARC4RANDOM_BUF -DHAVE_ARC4RANDOM_UNIFORM -DHAVE_STRLCAT -DHAVE_STRLCPY -DHAVE_GETPROGNAME -DHAVE_TIMINGSAFE_BCMP
-            -DHAVE_MACHINE_ENDIAN_H{{else}}-DHAVE_EXPLICIT_BZERO -DHAVE_GETAUXVAL -DHAVE_ENDIAN_H{{end}}{{end}}
+            -DHAVE_MACHINE_ENDIAN_H{{else}}-DHAVE_GNU_STACK -DHAVE_EXPLICIT_BZERO -DHAVE_GETAUXVAL -DHAVE_ENDIAN_H{{end}}{{end}}
 
   nghttp2: # HTTP/2
     internal: true
@@ -188,9 +188,12 @@ tasks:
           NAME: curl
           FILES: deps/curl/lib/*.c deps/curl/lib/*/*.c
           URL: https://curl.se/download/curl-8.22.0.tar.gz
-          THEN: rm deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h
+          # on macOS it asks for the proxies, and forgets them, so that the system sees to IPv4 addresses in networks without IPv4. zig does not have the headers for that
+          THEN: >-
+            rm deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
+            '#define SCDynamicStoreCopyProxies(x) 0' '#define CFRelease(x)' > deps/curl/lib/SystemConfiguration/SCDynamicStoreCopySpecific.h
           OPTIONS: >-
-            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/libressl/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
+            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/libressl/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
             -DHAVE_LIBZ -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
             "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDDEF_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
             }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_SSIZE_T=8 -DSIZEOF_TIME_T=8 {{if
@@ -203,7 +206,7 @@ tasks:
     internal: true
     label: '{{.NAME}} for {{.TARGET}}'
     deps: [zig, hx]
-    status: ['test -f {{.B}}/{{.NAME}}.a']
+    status: ['test -s {{.B}}/{{.NAME}}.a']
     cmds:
       - >-
         test -d deps/{{.NAME}} || { "{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" deps/{{.NAME}} > /dev/null

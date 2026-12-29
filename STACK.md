@@ -148,5 +148,5 @@ Zig as a language stays an option for new parts, since the compiler is already h
   tried only before the new optimizer; with musl the allocator makes `append` twice as slow.
 - The optimizer: over 7,000 random programs of 14 kinds, JIT against interpreter, and about 400 as executables, with and without `--run`.
 - C headers: 180 garbled copies of a test header and of `sqlite3.h`, without crashes or hangs. SQLite, through its own
-  header, runs queries. `tests/ffi.ph` also passes on Linux with AddressSanitizer.
+  header, runs queries. `tests/ffi.ph` also passes on Linux with AddressSanitizer, and so do the ones of files, sockets, PDO and curl.
 - **Missing**: a real fuzzer.
