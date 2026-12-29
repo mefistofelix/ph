@@ -4044,6 +4044,7 @@ static Node *primary(Parser *p) {
         Value *v = find(p, key);
         if (v) return literal(p, copy(*v));
         const StdConst *c = std_const(n->name, strlen(n->name));
+        if (c && c->v.t == T_FN) { n->name = c->text; n->op = 0; return n; } // it is not known before the program runs: a call
         if (c) return literal(p, std_value(p->th, c));
         Type *t = as_type(find(p, n->name));
         if (t && (t->kind == K_FILE || t->ct)) return literal(p, INT(t->id));
@@ -5758,7 +5759,7 @@ static bool load(Th *th, Unit *u, const char *src, size_t len, bool text) { // f
     u->loading = true;
     if (!setjmp(p->fail)) {
         p->scope = &top;
-        local(p, "", 0); // the variables of whoever includes the file
+        local(p, "argv", u->loose ? 0 : 4); // the variables of whoever includes the file; of the first one, what the program was called with
         top.vars[0].assigned = true;
         top.fn->nparams = 1;
         next(p);
@@ -6103,7 +6104,7 @@ static void ph_def(Th *th, PhDef d) { // a function made in C
     define(th, in, dot ? dot + 1 : d.name, f);
 }
 static Fn *ph_load(Th *th, const char *file) { Unit *u = unit_load(th, path_from(th, "", file), false); return u && u->main ? u->main->fn : NULL; } // NULL: message in th->msg
-static void ph_start(Th *th, Fn *f) { wake(th, co_new(th, &(Clo){.fn = f}, STACK, th->home, th->screen), NIL, false); } // the program: it goes on with ph_run or ph_loop
+static void ph_start(Th *th, Fn *f) { Task *t = co_new(th, &(Clo){.fn = f}, STACK, th->home, th->screen); t->r[0] = copy(th->vm->argv); wake(th, t, NIL, false); } // the program: it goes on with ph_run or ph_loop
 static Th *th_new(Vm *vm) { // for a thread that is going to run ph
     Th *th = calloc(1, sizeof *th);
     th->vm = vm;
@@ -6205,7 +6206,7 @@ static i64 ph_end(Th *th) { // returns the blocks left: zero if the reference co
         unmem(th, f);
     }
     for (u32 i = 0; i < vm->ntypes; i++) { drop(th, vm->types[i]->names); unmem(th, vm->types[i]->list); }
-    drop(th, vm->words);
+    drop(th, vm->words); drop(th, vm->argv);
     for (u32 i = 0; i < vm->nheld; i++) unname(th, vm->held[i]);
     unmem(th, vm->held);
     i64 live = 0;
@@ -6262,6 +6263,13 @@ int main(int argc, char **argv) {
     Fn *f = ph_load(th, file);
     int code = 0;
     if (!f) { fprintf(stderr, "%s\n", th->msg); code = 65; }
+    Arr *args = arr_new(th);
+    arr_push(th, args, str_lit(th, file));
+#ifdef PH_AOT
+    i = 0;
+#endif
+    while (++i < argc) arr_push(th, args, str_lit(th, argv[i]));
+    th->vm->argv = ARR(args);
 #ifdef PH_AOT
     if (f) ph_begin(th);
 #else

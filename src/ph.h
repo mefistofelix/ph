@@ -171,6 +171,7 @@ struct Vm {
     Value words;            // the literal strings, as keys
     Names **held; u32 nheld; // those that compiled code compares with
     int code;               // of the process, when an error had nobody to go to
+    Value argv;             // $argv in the first file
     Room *_Atomic spare[21]; // blocks of values that had gone to other threads: see give_all
     struct Pool *pool;      // its threads
 };

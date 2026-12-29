@@ -1,0 +1,14 @@
+event=ready tcp_socket ["a b","\"c\""]
+event=ready tcp_socket ["a b","\"c\""]
+event=ready tcp_socket ["a b","\"c\""]
+several workers
+00 waited
+0
+event=over 0
+event=over 0
+event=over 0
+1["in"]
+accepted
+1hello
+false
+proc_open(): a connection cannot go to another process, only a socket that listens

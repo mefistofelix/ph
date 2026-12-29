@@ -806,7 +806,7 @@ typedef struct Stream {
     uv_file fd;
     char *b; size_t at, len, room;           // what was read and nobody has taken yet. Of a memory stream, all of it
     i64 pos;                                 // of a file: where what was read ends. Negative: it has no places
-    enum { LINE, SOME, ALL, REQUEST, MESSAGE } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said, a request of HTTP, a message of a WebSocket. take: what it gets
+    enum { LINE, SOME, ALL, READY, REQUEST, MESSAGE } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said, a request of HTTP, a message of a WebSocket. take: what it gets
     bool open, eof, read, write, append, busy, on, broken; // busy: a thread is using it. on: libuv is reading. broken: nothing can be written any more
     int wrong; u32 waiting;                  // waiting: connections that nobody has accepted
     PhTicket reader; double timeout;
@@ -814,6 +814,48 @@ typedef struct Stream {
     char mode[8];
     struct Http *http; struct Ws *ws; struct Door *door;
 } Stream;
+
+// Sockets by themselves, without libuv: see Door
+#ifdef _WIN32
+#define NO_SOCKET INVALID_SOCKET
+#define SOCK_WRONG uv_translate_sys_error(WSAGetLastError())
+#define sock_close closesocket
+static void sock_mine(uv_os_sock_t s) { SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0); ioctlsocket(s, FIONBIO, &(u_long){1}); } // it never waits, and children do not get it
+#define sock_again(s) // here SO_REUSEADDR would let others take the port
+#define uv_os_poll WSAPoll
+static int sock_lend(uv_os_sock_t s) { HANDLE h, me = GetCurrentProcess(); return DuplicateHandle(me, (HANDLE)s, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS) ? _open_osfhandle((intptr_t)h, 0) : -1; } // as a number for a child
+static uv_os_sock_t sock_given(int fd) { return (uv_os_sock_t)_get_osfhandle(fd); }
+static uv_os_sock_t sock_accept(uv_os_sock_t s) { // accept() here looks if somebody is there, and then waits: if another thread or process took them meanwhile it stays there, also if the socket never waits. This gives up
+    if (WSAPoll(&(WSAPOLLFD){.fd = s, .events = POLLIN}, 1, 0) < 1) { WSASetLastError(WSAEWOULDBLOCK); return INVALID_SOCKET; }
+    struct sockaddr_storage at;
+    char names[2 * (sizeof at + 16)];
+    int size = sizeof at, e = 0;
+    DWORD n;
+    OVERLAPPED o = {.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL)};
+    getsockname(s, (struct sockaddr *)&at, &size);
+    SOCKET c = socket(at.ss_family, SOCK_STREAM, 0);
+    if (!AcceptEx(s, c, names, 0, sizeof at + 16, sizeof at + 16, &n, &o) && (e = WSAGetLastError()) == WSA_IO_PENDING) {
+        CancelIoEx((HANDLE)s, &o);
+        e = WSAGetOverlappedResult(s, &o, &n, TRUE, &(DWORD){0}) ? 0 : WSAGetLastError(); // it may have come just now
+    }
+    CloseHandle(o.hEvent);
+    if (!e) { setsockopt(c, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&s, sizeof s); return c; }
+    if (c != INVALID_SOCKET) closesocket(c);
+    WSASetLastError(e == WSA_OPERATION_ABORTED ? WSAEWOULDBLOCK : e);
+    return INVALID_SOCKET;
+}
+#else
+#include <poll.h>
+#define NO_SOCKET (-1)
+#define SOCK_WRONG uv_translate_sys_error(errno)
+#define sock_close close
+static void sock_mine(int s) { fcntl(s, F_SETFD, FD_CLOEXEC); fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
+#define uv_os_poll poll
+static int sock_lend(int s) { return dup(s); }
+static int sock_given(int fd) { return fd; }
+#define sock_accept(s) accept(s, NULL, NULL)
+#define sock_again(s) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) // after a restart
+#endif
 
 static const char *io_text(int e) { // of an error of libuv, in the words of C, as in PHP
     static const struct { int uv, c; } same[] = {{UV_ENOENT, ENOENT}, {UV_EACCES, EACCES}, {UV_EPERM, EPERM}, {UV_EEXIST, EEXIST}, {UV_EISDIR, EISDIR}, {UV_ENOTDIR, ENOTDIR}, {UV_ENOTEMPTY, ENOTEMPTY},
@@ -1065,6 +1107,7 @@ STD(putenv) {
     return BOOL(!e);
 }
 STD(gethostname) { char b[UV_MAXHOSTNAMESIZE]; size_t k = sizeof b; return uv_os_gethostname(b, &k) ? NO : TXT(b, k); }
+STD(_binary) { char b[4096]; size_t k = sizeof b; return uv_exepath(b, &k) ? TXT("", 0) : TXT(b, k); }
 STD(getmypid) { return INT(uv_os_getpid()); }
 
 static Value stream_read(Th *th, Value *v, u64 want, int how), stream_write(Th *th, Value *v, Str *t);
@@ -1278,9 +1321,10 @@ static bool stream_has(Stream *s) { // enough for the reader? How much, in take
     char *nl = s->how == LINE && n ? memchr(s->b + s->at, '\n', n) : NULL;
     s->take = nl ? (size_t)(nl - s->b) + 1 - s->at : n;
     if (s->take > s->want) s->take = s->want;
-    return nl || s->eof || (s->how == SOME ? n > 0 : n >= s->want);
+    return nl || s->eof || (s->how == SOME || s->how == READY ? n > 0 : n >= s->want);
 }
 static Value stream_take(Th *th, Stream *s) {
+    if (s->how == READY) return NIL; // only told: see stream_select
     if (s->how >= REQUEST) return s->how == REQUEST ? http_request(th, s) : ws_message(th, s);
     size_t at = s->at, n = s->take;
     s->at += n;
@@ -1392,12 +1436,17 @@ static Value stream_write(Th *th, Value *v, Str *t) {
     }
     return uv_put(th, s, t, NULL, 0);
 }
+static Value stream_given(Th *th, uv_os_sock_t sock, int fd, char how, const char *path);
 STD(fopen) {
     const char *path = v->s->s, *m = v[1].s->s;
     bool plus = strchr(m, '+');
     int how = *m == 'r' ? 0 : *m == 'w' ? UV_FS_O_CREAT | UV_FS_O_TRUNC : *m == 'a' ? UV_FS_O_CREAT | UV_FS_O_APPEND : *m == 'x' ? UV_FS_O_CREAT | UV_FS_O_EXCL : *m == 'c' ? UV_FS_O_CREAT : -1;
     if (how < 0) return io_wrong(th, 0, "fopen(%s): Failed to open stream: `%s' is not a valid mode for fopen", path, m);
     if (!strcmp(path, "php://stdin") || !strcmp(path, "php://stdout") || !strcmp(path, "php://stderr")) { Value i = INT(path[8] == 'i' ? 0 : path[8] == 'o' ? 1 : 2), e; stream_of(th, &i, &e); th->failed = false; return copy(stdx_of(th)->std[i.i]); }
+    if (!strncmp(path, "php://fd/", 9) || !strncmp(path, "php://handle/", 13)) { // what the parent gave us: a number of C, or, on Windows, of the system
+        i64 no = atoll(strrchr(path, '/') + 1);
+        return stream_given(th, path[6] == 'f' ? sock_given((int)no) : (uv_os_sock_t)no, path[6] == 'f' ? (int)no : -1, *m, path);
+    }
     bool memory = !strcmp(path, "php://memory") || !strncmp(path, "php://temp", 10);
     int fd = memory ? -1 : FS(open(NULL, &r, path, how | (plus ? UV_FS_O_RDWR : *m == 'r' ? UV_FS_O_RDONLY : UV_FS_O_WRONLY), 0666, NULL));
     if (!memory && fd < 0) return io_wrong(th, fd, "fopen(%s): Failed to open stream", path);
@@ -1528,21 +1577,8 @@ STD(_connect) { // to an address, or, without a port, to a pipe
 }
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
-#ifdef _WIN32
-#define NO_SOCKET INVALID_SOCKET
-#define SOCK_WRONG uv_translate_sys_error(WSAGetLastError())
-#define sock_close closesocket
-static void sock_mine(uv_os_sock_t s) { SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0); ioctlsocket(s, FIONBIO, &(u_long){1}); } // it never waits, and children do not get it
-#define sock_again(s) // here SO_REUSEADDR would let others take the port
-#else
-#define NO_SOCKET (-1)
-#define SOCK_WRONG uv_translate_sys_error(errno)
-#define sock_close close
-static void sock_mine(int s) { fcntl(s, F_SETFD, FD_CLOEXEC); fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
-#define sock_again(s) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) // after a restart
-#endif
 typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; } Door; // eyes: that still look at the socket. gone: no value stands for it
-typedef struct Eye { uv_poll_t p; PhJob j; struct Eye *next, *in_door; Door *d; } Eye; // a thread that looks at a door. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
+typedef struct Eye { uv_poll_t p; PhJob j; struct Eye *next, *in_door; Door *d; bool only; } Eye; // a thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
 static void door_less(Door *d) { // with the lock, that it leaves
     bool over = d->closed && !d->eyes;
     if (over && d->fd != NO_SOCKET) { sock_close(d->fd); d->fd = NO_SOCKET; }
@@ -1603,33 +1639,40 @@ static void door_open(uv_poll_t *p, int bad, int what) { // somebody is there, u
     Eye *e = (Eye *)p;
     Th *th = e->j.th;
     if (!task_at(th, e->j.who)) { uv_poll_stop(p); return; }
-    uv_os_sock_t got = bad ? NO_SOCKET : accept(e->d->fd, NULL, NULL);
+    if (e->only) { ends(th, e->j.who, NIL); return; }
+    uv_os_sock_t got = bad ? NO_SOCKET : sock_accept(e->d->fd);
     int no = bad ? bad : got == NO_SOCKET ? SOCK_WRONG : 0;
     if (no == UV_EAGAIN || no == UV_EINTR || no == UV_ECONNABORTED || no == UV_ECONNRESET) return;
     ends(th, e->j.who, no ? io_wrong(th, no, "stream_socket_accept(): Accept failed") : door_next(th, got));
 }
-static Value door_wait(Th *th, Door *d, double limit) {
+static Eye *door_eye(Th *th, Door *d) { // ours, that looks. NULL: it is closed
     struct Stdx *x = stdx_of(th);
     uv_loop_t *loop = uv(th);
     Eye *e = x->eyes;
     while (e && e->d != d) e = e->next;
-    if (e && task_at(th, e->j.who)) RAISE("Error", "another coroutine is using this stream");
-    pthread_mutex_lock(&d->lock);
-    uv_os_sock_t got = limit || d->closed ? NO_SOCKET : accept(d->fd, NULL, NULL); // 0: only if somebody is there already
-    if (!d->closed && !e && limit) {
-        e = calloc(1, sizeof *e);
-        e->j = (PhJob){.after = eye_shut, .th = th}; e->d = d;
-        int no = uv_poll_init_socket(loop, &e->p, d->fd);
-        if (no) { pthread_mutex_unlock(&d->lock); free(e); return io_wrong(th, no, "stream_socket_accept(): Accept failed"); }
-        d->eyes++;
-        e->in_door = d->all; d->all = e; e->next = x->eyes; x->eyes = e;
+    if (!e) {
+        pthread_mutex_lock(&d->lock);
+        if (!d->closed && uv_poll_init_socket(loop, &(e = calloc(1, sizeof *e))->p, d->fd)) { free(e); e = NULL; }
+        if (e) {
+            e->j = (PhJob){.after = eye_shut, .th = th}; e->d = d;
+            d->eyes++;
+            e->in_door = d->all; d->all = e; e->next = x->eyes; x->eyes = e;
+        }
+        pthread_mutex_unlock(&d->lock);
     }
-    bool closed = d->closed;
-    pthread_mutex_unlock(&d->lock);
-    if (got != NO_SOCKET) return door_next(th, got);
-    if (closed) return NO;
-    if (!limit) RAISE("TimeoutError", "it took too long");
-    if (!uv_is_active((uv_handle_t *)&e->p)) uv_poll_start(&e->p, UV_READABLE, door_open);
+    if (e && !uv_is_active((uv_handle_t *)&e->p)) uv_poll_start(&e->p, UV_READABLE, door_open);
+    return e;
+}
+static Value door_wait(Th *th, Door *d, double limit) {
+    Eye *e = door_eye(th, d);
+    if (!e) return NO;
+    if (task_at(th, e->j.who)) RAISE("Error", "another coroutine is using this stream");
+    if (!limit) { // only if somebody is there already. The socket is open as long as we have an eye on it
+        uv_os_sock_t got = sock_accept(d->fd);
+        if (got != NO_SOCKET) return door_next(th, got);
+        RAISE("TimeoutError", "it took too long");
+    }
+    e->only = false;
     e->j.who = ph_waits(th, limit);
     return NIL;
 }
@@ -1642,6 +1685,19 @@ static Value door_value(Th *th, uv_os_sock_t fd) { // of a socket that listens
     sock_mine(fd);
     return stream_value(th, s);
 }
+static Value stream_given(Th *th, uv_os_sock_t sock, int fd, char how, const char *path) { // a socket that listens, a connection, a pipe or a file
+    uv(th);
+    int listens = 0, size = sizeof listens, e = 0;
+    bool is = !getsockopt(sock, SOL_SOCKET, SO_ACCEPTCONN, (void *)&listens, (void *)&size);
+    if (is && listens) return door_value(th, sock);
+    uv_handle_type k = is ? UV_TCP : fd < 0 ? UV_UNKNOWN_HANDLE : uv_guess_handle(fd);
+    if (k == UV_UNKNOWN_HANDLE) return io_wrong(th, UV_EBADF, "fopen(%s): Failed to open stream", path);
+    Stream *s = k == UV_TCP || k == UV_NAMED_PIPE ? stream_uv(th, k) : stream_new(th, S_FILE);
+    if (k == UV_TCP) e = uv_tcp_open(&s->tcp, sock); else if (k == UV_NAMED_PIPE) e = uv_pipe_open(&s->pipe, fd); else { s->fd = fd; s->pos = -1; }
+    if (e) { stream_end(th, s); return io_wrong(th, e, "fopen(%s): Failed to open stream", path); }
+    if (k != UV_TCP) { s->read = how == 'r'; s->write = how != 'r'; }
+    return stream_value(th, s);
+}
 static Value stream_next(Th *th, Stream *s) { // the next connection
     s->waiting--;
     Stream *c = stream_uv(th, s->h.type);
@@ -1650,7 +1706,7 @@ static Value stream_next(Th *th, Stream *s) { // the next connection
     if (c->h.type == UV_TCP) uv_tcp_nodelay(&c->tcp, 1);
     return stream_value(th, c);
 }
-static void uv_asked(uv_stream_t *h, int e) { Stream *s = h->data; if (e) return; s->waiting++; if (task_at(s->th, s->reader)) ends(s->th, s->reader, stream_next(s->th, s)); }
+static void uv_asked(uv_stream_t *h, int e) { Stream *s = h->data; if (e) return; s->waiting++; if (task_at(s->th, s->reader)) ends(s->th, s->reader, s->how == READY ? NIL : stream_next(s->th, s)); }
 STD(_listen) {
     struct sockaddr_storage at;
     uv(th);
@@ -1679,7 +1735,32 @@ STD(_accept) {
     if (s->kind != S_UV || s->read) return NO;
     if (task_at(th, s->reader)) RAISE("Error", "another coroutine is using this stream");
     if (s->waiting) return stream_next(th, s);
+    s->how = SOME;
     s->reader = ph_waits(th, v[1].t == T_FLT ? v[1].d : -1);
+    return NIL;
+}
+STD(_ready) { // can one read from it without waiting?
+    STREAM(s, 0);
+    if (s->kind == S_DOOR) return BOOL(uv_os_poll(&(struct pollfd){.fd = s->door->fd, .events = POLLIN}, 1, 0) > 0);
+    return BOOL(s->kind != S_UV || s->waiting || s->eof || s->at < s->len);
+}
+STD(_select) { // $streams, $timeout: until one of them may be ready
+    Arr *a = v->a;
+    EACH(a, i, x) {
+        Value wrong; Stream *s = stream_of(th, x, &wrong);
+        if (!s) return wrong;
+        Eye *e = s->kind == S_DOOR ? door_eye(th, s->door) : NULL;
+        if (task_at(th, e ? e->j.who : s->reader)) RAISE("Error", "another coroutine is using this stream");
+        if (s->kind != S_UV || s->on || !s->read) continue;
+        if (uv_read_start(&s->s, uv_room, uv_came)) return NIL; // who reads will see
+        s->on = true;
+    }
+    PhTicket who = ph_waits(th, v[1].t == T_FLT ? v[1].d : -1);
+    EACH(a, i, x) {
+        Stream *s = THING(*(x->t == T_INT ? stdx_of(th)->std + x->i : x));
+        Eye *e = s->kind == S_DOOR ? door_eye(th, s->door) : NULL;
+        if (e) { e->only = true; e->j.who = who; } else { s->how = READY; s->reader = who; }
+    }
     return NIL;
 }
 STD(stream_socket_get_name) {
@@ -2350,6 +2431,7 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
     Stream *mine[16] = {0};
     uv_stdio_container_t io[16] = {0};
     char *arg[260], *env[1000], *line = NULL;
+    int lent[16], nlent = 0;
     u32 k = 0, m = 0;
     int count = 0;
     Value held = ARR(arr_new(th));
@@ -2378,6 +2460,7 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
         if (at.t != T_INT || at.i < 0 || at.i > 15) continue;
         if (at.i >= count) count = (int)at.i + 1;
         Stream *s = a->t == T_NULL || a->t == T_STR ? NULL : stream_of(th, a, &wrong);
+        if (s && s->kind == S_UV && s->h.type == UV_TCP) { th->failed = true; wrong = error_new(th, "TypeError", "proc_open(): a connection cannot go to another process, only a socket that listens"); }
         if (th->failed) { for (u32 j = 0; j < 16; j++) if (mine[j]) stream_end(th, mine[j]); drop(th, held); free(line); return wrong; }
         if (a->t == T_STR) {
             s = mine[at.i] = stream_uv(th, UV_NAMED_PIPE);
@@ -2385,12 +2468,14 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
             s->read = !in; s->write = in;
             io[at.i] = (uv_stdio_container_t){.flags = UV_CREATE_PIPE | (in ? UV_READABLE_PIPE : UV_WRITABLE_PIPE), .data.stream = &s->s};
         } else if (s && s->fd >= 0) io[at.i] = (uv_stdio_container_t){.flags = UV_INHERIT_FD, .data.fd = s->fd};
+        else if (s && s->kind == S_DOOR) { lent[nlent++] = sock_lend(s->door->fd); io[at.i] = (uv_stdio_container_t){.flags = UV_INHERIT_FD, .data.fd = lent[nlent - 1]}; }
         else if (s && s->kind == S_UV) io[at.i] = (uv_stdio_container_t){.flags = UV_INHERIT_STREAM, .data.stream = &s->s};
     }
     o.stdio_count = count;
     Proc *p = take(th, sizeof *p);
     *p = (Proc){.th = th, .left = 2, .command = v[0].t == T_ARR ? copy(arr_at(v[0].a, 0, NULL) ? *arr_at(v[0].a, 0, NULL) : NIL) : copy(v[0])};
     int e = uv_spawn(uv(th), &p->h, &o);
+    while (nlent) FS(close(NULL, &r, lent[--nlent], NULL));
     drop(th, held);
     free(line);
     if (!x->proc) x->proc = thing_type(th, "Process", proc_end, NULL);
@@ -2960,7 +3045,7 @@ static const StdConst stdx_consts[] = {
     K(STDIN, 0), K(STDOUT, 1), K(STDERR, 2), K(SEEK_SET, 0), K(SEEK_CUR, 1), K(SEEK_END, 2), K(FILE_USE_INCLUDE_PATH, 1), K(FILE_IGNORE_NEW_LINES, 2), K(FILE_SKIP_EMPTY_LINES, 4), K(FILE_APPEND, 8), K(LOCK_SH, 1), K(LOCK_EX, 2), K(LOCK_UN, 3), K(LOCK_NB, 4),
     K(PATHINFO_DIRNAME, 1), K(PATHINFO_BASENAME, 2), K(PATHINFO_EXTENSION, 4), K(PATHINFO_FILENAME, 8), K(PATHINFO_ALL, 15), K(SCANDIR_SORT_ASCENDING, 0), K(SCANDIR_SORT_DESCENDING, 1), K(SCANDIR_SORT_NONE, 2), K(FNM_NOESCAPE, 1), K(FNM_PATHNAME, 2), K(FNM_PERIOD, 4), K(FNM_CASEFOLD, 16),
     K(GLOB_MARK, 8), K(GLOB_NOCHECK, 16), K(GLOB_NOSORT, 32), K(GLOB_BRACE, 128), K(GLOB_ONLYDIR, 1073741824), K(STREAM_CLIENT_CONNECT, 4), K(STREAM_SERVER_BIND, 4), K(STREAM_SERVER_LISTEN, 8), K(STREAM_SHUT_RD, 0), K(STREAM_SHUT_WR, 1), K(STREAM_SHUT_RDWR, 2),
-    {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
+    {"PHP_BINARY", {.t = T_FN}, "_binary"}, {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
     K(CURLOPT_RETURNTRANSFER, 19913), K(CURLOPT_BINARYTRANSFER, 19914), K(CURLOPT_SAFE_UPLOAD, -1), K(ZLIB_ENCODING_RAW, -15), K(ZLIB_ENCODING_GZIP, 31), K(ZLIB_ENCODING_DEFLATE, 15), K(FORCE_GZIP, 31), K(FORCE_DEFLATE, 15), // the other CURLOPT_: see std_const()
@@ -3061,7 +3146,7 @@ static const Std stdx_fns[] = {
     {"!fgets(resource $stream, ?int $length = null): string|false", f_fgets}, {"!fgetc(resource $stream): string|false", f_fgetc}, {"!stream_get_contents(resource $stream, ?int $length = null, int $offset = -1): string|false", f_stream_get_contents},
     {"!fwrite(resource $stream, string $data, ?int $length = null): int|false", f_fwrite}, {"!fputs(resource $stream, string $data, ?int $length = null): int|false", f_fwrite}, {"!feof(resource $stream): bool", f_feof},
     {"!ftell(resource $stream): int|false", f_ftell}, {"!fseek(resource $stream, int $offset, int $whence = 0): int", f_fseek}, {"!rewind(resource $stream): bool", f_rewind}, {"!ftruncate(resource $stream, int $size): bool", f_ftruncate},
-    {"!fflush(resource $stream): bool", f_fflush}, {"!fsync(resource $stream): bool", f_fsync}, {"!fstat(resource $stream): array|false", f_fstat}, {"!stream_isatty(resource $stream): bool", f_stream_isatty},
+    {"!fflush(resource $stream): bool", f_fflush}, {"!fsync(resource $stream): bool", f_fsync}, {"!fstat(resource $stream): array|false", f_fstat}, {"!_binary(): string", f__binary}, {"!_ready(resource $stream): bool", f__ready}, {"!_select(array $streams, ?float $timeout): mixed", f__select}, {"!stream_isatty(resource $stream): bool", f_stream_isatty},
     {"!stream_set_timeout(resource $stream, int $seconds, int $microseconds = 0): bool", f_stream_set_timeout}, {"!stream_get_meta_data(resource $stream): array", f_stream_get_meta_data},
     {"!fputcsv(resource $stream, array $fields, string $separator = \",\", string $enclosure = \"\\\"\", string $escape = \"\\\\\", string $eol = \"\\n\"): int|false", f_fputcsv}, {"is_resource(mixed $value): bool", f_is_resource},
     PH(fn fgetcsv($stream, $length = null, $separator = ",", $enclosure = "\"", $escape = "\\") {
@@ -3225,6 +3310,14 @@ static const Std stdx_fns[] = {
     // processes
     {"!_spawn(string|array $command, array $spec, ?string $cwd, ?array $env): array", f__spawn}, {"!proc_close(resource $process): int", f_proc_close}, {"!proc_terminate(resource $process, int $signal = 15): bool", f_proc_terminate},
     {"!proc_get_status(resource $process): array", f_proc_get_status}, {"escapeshellarg(path $arg): string", f_escapeshellarg},
+    PH(fn stream_select(ref $read, ref $write = null, ref $except = null, $seconds = null, $microseconds = null) {
+        $end = $seconds === null ? null : clock() + $seconds + ($microseconds ?? 0) / 1000000;
+        while (!($r = array_filter($read ?? [], fn($s) => _ready($s))) && !$write) {
+            try { _select($read ?? [], $end === null ? null : max(0.0, $end - clock())) } catch (TimeoutError $e) { $r = array_filter($read ?? [], fn($s) => _ready($s)); break }
+        }
+        $read = $r; $except = [];
+        return count($r) + count($write ?? [])
+    }),
     PH(fn proc_open($command, $descriptor_spec, ref $pipes, $cwd = null, $env_vars = null, $options = null) {
         $spec = [];
         foreach ($descriptor_spec as $i: $d) {
