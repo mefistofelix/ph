@@ -751,7 +751,7 @@ static int ir_guessed_names(u64 k) { // of a record
     Names *names = (Names *)(uintptr_t)k;
     Th *th = g.th;
     if (!k) return ir_num(0);
-    if (!ir_names.on) { names->rc++; GROW(th, th->vm->held, th->vm->nheld); th->vm->held[th->vm->nheld++] = names; return ir_named((Name){0}, k); }
+    if (!ir_names.on) { fix_names(names, false); GROW(th, th->vm->held, th->vm->nheld); th->vm->held[th->vm->nheld++] = names; return ir_named((Name){0}, k); }
     for (u32 i = 0; i < ir_names.fns; i++) for (u32 j = 0; j < th->vm->fns[i]->nk; j++) { // those of a literal
         const Value *v = th->vm->fns[i]->k + j;
         if (v->t == T_ARR && v->a->names == names) return ir_constant(ir_constant(ir_of_fn(AT_K, th->vm->fns[i], 0), (int)(j * sizeof *v), 8, C_ELEM), offsetof(Arr, names), 8, C_NAMES);
@@ -2339,12 +2339,11 @@ static const char *jit_tail(const Stencil *t) { // where the last instruction ju
     return "";
 }
 static Op ir_install(void) { // copies the stencils
-    u8 **at = ir_room((m.no + 1) * sizeof *at), *p = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15), *start = p;
+    u8 **at = ir_room((m.no + 1) * sizeof *at), *p = jit.at, *start = p; // at the beginning of a page
     u8 *how = ir_room(m.no);
     size_t size = 0;
     for (u32 i = 0; i < m.no; i++) size += jit.micro[m.o[i].id].size;
-    p = start = (u8 *)(((uintptr_t)jit.at + 15) & ~(uintptr_t)15);
-    if (p + size >= jit.mem + JIT_SIZE) { ir_fail("no room"); return NULL; }
+    if (p + size + 4096 >= jit.mem + JIT_SIZE) { ir_fail("no room"); return NULL; }
     for (u32 i = 0; i < m.no; i++) {
         const Stencil *t = jit.micro + m.o[i].id;
         const Out *o = m.o + i;
@@ -2361,7 +2360,6 @@ static Op ir_install(void) { // copies the stencils
 #ifdef PH_IRDEBUG
     if (getenv("PH_IRLOG")) ir_show_code(at, how);
 #endif
-    jit_protect(true);
     jit.at = p;
     for (u32 i = 0; i < m.no; i++) {
         const Out *o = m.o + i;
@@ -2371,7 +2369,7 @@ static Op ir_install(void) { // copies the stencils
         jit_put(at[i], &t, &(Holes){.c = o->k, .next = how[i] == 2 ? away : next, .leave = away, .fn = o->fn ? jit_stub(o->fn) : NULL});
         if (how[i] == 2) at[i][t.size - 5] ^= 1;
     }
-    jit_protect(false);
+    jit_ready(start);
 #ifdef PH_IRDEBUG
 #ifdef _WIN32
     if (!ir_nmade) AddVectoredExceptionHandler(1, ir_crash);

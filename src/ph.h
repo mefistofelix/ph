@@ -100,7 +100,7 @@ typedef struct Fn {
     Cfn *c;       // a function of a C library
     Type *ret;     // fn f(): T
     Param *params; bool more; // more: the last one takes all the arguments that are left
-    Ins *code; u32 ncode, *line;
+    Ins *code; u32 ncode, *line; Op *base; // base: where the JIT put each one
     Value *k; u32 nk;
     u16 nparams, nmin, nregs, ncap;
     u16 nlocals; // registers from here up to nregs are temporaries
@@ -160,7 +160,7 @@ INL u32 c_next(u32 *n, bool real) { // the place in Regs of the next argument. n
     return C_STACK + n[2]++;
 }
 
-typedef struct { Type *type; Str *name; Value *f; u32 kind; } Found; // type: of the value, or the one of all the values with its tag
+typedef struct { Type *type; Str *name; Clo *f; u32 kind; } Found; // type: of the value, or the one of all the values with its tag
 struct Vm {
     Type **types; u32 ntypes;
     struct Unit **units; u32 nunits;
@@ -213,6 +213,8 @@ struct Th {
 enum { E_INDEX, E_FOREACH };
 #define HELPERS(H) \
     H(void, ph_free, (Th *, Value)) \
+    H(void, ph_up, (u32 *)) \
+    H(bool, ph_down, (u32 *)) \
     H(bool, ph_truth, (Value *)) \
     H(int, ph_arith, (Th *, Ins *, Value *, Value *, Value *, int)) \
     H(int, ph_compare, (Value *, Value *)) \
@@ -248,20 +250,25 @@ HELPERS(H)
 INL int arith(Th *th, Ins *pc, Value *a, Value *b, Value *c, int op) {
     return ph_arith(th, pc, a, b, c, op);
 }
-INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
-INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) ++*(u32 *)i; return (Value){.i = i, .t = t}; } // copy(*p), without reading x
+// A count with the first bit set belongs to a value that other threads have too: it is atomic, and nobody writes in that value any more, since it is
+// never 1. With the first two the value is of the program, a constant: it lasts as long, and nobody counts it.
+enum : u32 { SHARED = 1u << 31, FOREVER = 3u << 30, KEPT = 7u << 29 }; // KEPT: it is never freed, not even at the end
+INL void rc_up(u32 *rc) { u32 n = *rc; if (LIKELY(!(n & SHARED))) *rc = n + 1; else if (n < FOREVER) ph_up(rc); }
+INL bool rc_down(u32 *rc) { u32 n = *rc; if (LIKELY(!(n & SHARED))) { *rc = n - 1; return n == 1; } return n < FOREVER && ph_down(rc); } // was it the last?
+INL Value copy(Value v) { if (v.t >= T_STR) rc_up(v.rc); return v; }
+INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) rc_up((u32 *)i); return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
-INL void release(Th *th, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(th, (Value){.rc = rc, .t = t}); }
+INL void release(Th *th, u32 *rc, u32 t) { if (t >= T_STR && rc_down(rc)) ph_free(th, (Value){.rc = rc, .t = t}); }
 INL void dispose(Th *th, u32 *rc, u32 t) { // the same, where records often end
-    if (t < T_STR || --*rc) return;
+    if (t < T_STR || !rc_down(rc)) return;
 #ifdef PH_IR // the optimizer sees the end of what it saw the beginning of, and may need neither
     Arr *a = (Arr *)rc;
     Mem *m = (Mem *)rc;
     size_t size = 0;
-    if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || a->names->rc > 1)) {
+    if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || (a->names->rc > 1 && a->names->rc < SHARED) || a->names->rc >= FOREVER)) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
         for (u32 i = 0; i < a->n; i++) release(th, a->v[i].rc, a->v[i].t);
-        if (a->names) a->names->rc--;
+        if (a->names) rc_down(&a->names->rc);
         size = ARR_SIZE(a->room);
     } else if (t == T_MEM && m->extra.t == T_NULL && PLAIN(m->type->ct)) size = MEM_SIZE(m->type->ct);
     if (size) {
@@ -577,7 +584,7 @@ OP(LIT) { // a copy of a constant, a record, a short list or a small layout, tha
     Arr *x = (Arr *)block;
     Names *names = k->names;
     x->rc = 1; x->n = x->count = x->cap = x->room = k->n; x->next = k->next; x->h = NULL; x->type = NULL; x->keyed = k->keyed;
-    if ((x->names = names)) names->rc++;
+    if ((x->names = names)) rc_up(&names->rc);
     Value *v = x->v = FIRST(x);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = 0; i < k->n; i++) { Value y = share(k->v + i); v[i].i = y.i; v[i].t = y.t; }
@@ -754,9 +761,8 @@ OP(METHOD) {
         set(th, b + 2, (Value){.t = T_UNDEF});
         return 1;
     }
-    i64 i = k->f->i;
-    u32 tag = k->f->t;
-    b[0].i = i; b[0].t = tag; // not counted: methods are never freed
+    i64 i = (i64)(intptr_t)k->f;
+    b[0].i = i; b[0].t = T_FN; // not counted: methods are never freed
     return !(b[0].f->fn->refs & 1);
 }
 OP(LAND) {

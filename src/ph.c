@@ -118,10 +118,12 @@ INL void put(char *d, const char *s, size_t n) { // memcpy without the call for 
 static void mem_free(Th *th, Mem *m);
 static void task_drop(Th *th, Task *t);
 static void unname(Th *th, Names *k) {
-    if (--k->rc) return;
+    if (!rc_down(&k->rc)) return;
     for (u32 i = 0; i < k->n; i++) drop(th, STR(k->k[i]));
     give(th, k, sizeof *k);
 }
+API void ph_up(u32 *rc) { __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED); }
+API bool ph_down(u32 *rc) { return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == SHARED; }
 API void ph_free(Th *th, Value v) {
     if (v.t == T_STR) { give(th, v.s, STR_SIZE(v.s->cap)); return; }
     if (v.t == T_MEM) { mem_free(th, v.m); return; }
@@ -288,7 +290,7 @@ static Arr *arr_new(Th *th) { return arr_make(th, 4); }
 static void arr_name(Th *th, Arr *a, Str *s) {
     Names *k = a->names;
     u32 n = a->n;
-    if (!k || (n < k->n && !str_eq(k->k[n], s))) {
+    if (!k || (n < k->n && !str_eq(k->k[n], s)) || (n == k->n && k->rc >= SHARED)) { // others read it: it does not get longer
         Names **last = th->names + (str_hash(s) + (n ? str_hash(k->k[n - 1]) * 31 : 0)) % 64, *o = *last;
         bool same = o && o->n > n && str_eq(o->k[n], s);
         for (u32 i = 0; i < n && same; i++) same = o->k[i] == k->k[i];
@@ -298,11 +300,11 @@ static void arr_name(Th *th, Arr *a, Str *s) {
             o->rc = 1; o->n = n;
             for (u32 i = 0; i < n; i++) o->k[i] = copy(STR(k->k[i])).s;
         }
-        o->rc++;
+        rc_up(&o->rc);
         if (k) unname(th, k);
         a->names = k = o;
     }
-    if (n == k->n) k->k[k->n++] = s->rc == 1u << 30 ? str_new(th, "", 0) : copy(STR(s)).s; // the key of null
+    if (n == k->n) k->k[k->n++] = s->rc == KEPT ? str_new(th, "", 0) : copy(STR(s)).s; // the key of null
     a->keyed = true;
 }
 
@@ -350,19 +352,19 @@ static void arr_tohash(Th *th, Arr *a) {
 static Arr *arr_dup(Th *th, Arr *a, u32 cap) {
     Arr *b = arr_make(th, a->h ? 0 : cap);
     b->n = a->n; b->count = a->count; b->cap = cap; b->next = a->next; b->type = a->type; b->names = a->names; b->keyed = a->keyed;
-    if (a->names) a->names->rc++;
+    if (a->names) rc_up(&a->names->rc);
     if (a->h) b->v = take(th, cap * ARR_UNIT(a));
     memcpy(b->v, a->v, a->n * (a->h ? sizeof(Entry) : sizeof(Value)));
     if (a->h) { b->h = (u32 *)(ENTRY(b) + cap); memcpy(b->h, a->h, cap * 2 * sizeof(u32)); }
     for (u32 i = 0; i < a->n; i++) {
         copy(a->h ? ENTRY(a)[i].v : a->v[i]);
-        if (a->h && ENTRY(a)[i].k) ENTRY(a)[i].k->rc++;
+        if (a->h && ENTRY(a)[i].k) rc_up(&ENTRY(a)[i].k->rc);
     }
     return b;
 }
 // Keys as in PHP: "12" becomes 12, null "", floats and bools integers. False if the type cannot be a key.
 static bool key_norm(Value *k, i64 *i, Str **s) {
-    static Str empty = {.rc = 1u << 30, .s = {[15] = 0}};
+    static Str empty = {.rc = KEPT, .s = {[15] = 0}};
     *s = NULL;
     switch (k->t) {
     case T_INT: case T_BOOL: *i = k->i; return true;
@@ -409,8 +411,8 @@ static Value *arr_slot(Th *th, Arr *a, i64 i, Str *s) { // finds or creates
     a->count++;
     if (names) arr_name(th, a, s);
     if (!a->h) { v = a->v + a->n++; v->t = T_NULL; return v; }
-    if (s && s->rc == 1u << 30) s = str_new(th, "", 0); // the key of null
-    else if (s) s->rc++;
+    if (s && s->rc == KEPT) s = str_new(th, "", 0); // the key of null
+    else if (s) rc_up(&s->rc);
     u32 *slot = chain_of(a, i);
     ENTRY(a)[a->n] = (Entry){{.t = T_NULL, .x = *slot}, i, s};
     *slot = a->n;
@@ -768,13 +770,13 @@ API int ph_method(Th *th, Ins *pc, Value *base, Value *name) {
     if (!f && base[2].t == T_ARR && ((f = named(base + 2, name)) || (f = arr_at(base[2].a, str_hash(name->s), name->s))) && f->t == T_FN && f->f->fn->c) { // $lib.f(): no $this
         *known = (Found){any, name->s, NULL, base[2].t}; // no such method
         adopt(th, base[2].a, f, name->s);
-        base[0] = *f; // not counted, see below
+        base[0] = *f; // not counted: it is of the program
         set(th, base + 2, (Value){.t = T_UNDEF});
         return 1;
     }
     if (!f && t && t->end) f = std_method(th, t, name->s->s);
     if (!f || f->t != T_FN) return THROW("Error", "%s has no method %s", t ? t->name : type_names[base[2].t], name->s->s);
-    *known = (Found){any, name->s, f, base[2].t}; // forgotten when a file adds names
+    *known = (Found){any, name->s, f->f, base[2].t}; // forgotten when a file adds names
     base[0] = *f; // not counted: methods are never freed
     return !(f->f->fn->refs & 1);
 }
@@ -981,10 +983,10 @@ API int ph_echo(Th *th, Value *c) {
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
 static void adopt(Th *th, Arr *a, Value *v, Str *s) {
-    if (!v || !s || s->rc == 1 || s->rc == 1u << 30) return;
+    if (!v || !s || s->rc == 1 || s->rc == KEPT || a->rc >= SHARED || (a->names && a->names->rc >= SHARED)) return;
     Str **k = a->names ? a->names->k + (v - a->v) : &((Entry *)v)->k;
     if (*k == s) return;
-    s->rc++;
+    rc_up(&s->rc);
     drop(th, STR(*k));
     *k = s;
 }
@@ -1012,7 +1014,7 @@ API int ph_get(Th *th, Ins *pc, Value *a, Value *b, Value *c) { // what is missi
 static Arr *writable(Th *th, Value *p) { // null becomes an array, a shared array is copied
     if (p->t == T_NULL) set(th, p, ARR(arr_new(th)));
     if (p->t != T_ARR) return NULL;
-    if (p->a->rc > 1) { Arr *a = arr_dup(th, p->a, p->a->cap); p->a->rc--; p->a = a; }
+    if (p->a->rc > 1) { Arr *a = arr_dup(th, p->a, p->a->cap); drop(th, *p); p->a = a; }
     return p->a;
 }
 API int ph_next(Th *th, Value *b, Value *c) { // foreach over deleted elements
@@ -1156,7 +1158,7 @@ API int ph_call(Th *th, Ins *pc, Value *a, Value *c) {
         Clo *f = fn_called(th, called.s->s);
         if (!f) return call_error(th, pc, a, error_new(th, "Error", "Call to undefined function %s()", called.s->s));
         called = copy(FN(f));
-        if (args.t) set(th, a + 2, called); else called.f->rc--;
+        if (args.t) set(th, a + 2, called); else drop(th, called);
     }
     if (called.t != T_FN) return call_error(th, pc, a, error_new(th, "Error", "%s is not callable", type_names[called.t]));
     Clo *clo = called.f;
@@ -2304,9 +2306,37 @@ typedef struct { const char *name; Value v; const char *text; } StdConst;
 static const StdConst *std_const(const char *name, size_t n);
 static Value std_value(Th *th, const StdConst *c);
 static Value *std_get(Th *th, const char *name); // of the library, or NULL
-static Clo *function_value(Th *th, Fn *f) { // freed with the VM: its counter never gets to zero
+// Constants are of the program, and nobody counts them, or the threads would fight for their counters. At the end they are counted again, one for each
+// place that has them, so that they can be released like anything else.
+static void fix(Value *v, bool end);
+static void fix_names(Names *k, bool end) {
+    if (end != (k->rc >= FOREVER)) { k->rc += end; return; }
+    k->rc = end ? 1 : FOREVER;
+    for (u32 i = 0; i < k->n; i++) fix(&STR(k->k[i]), end);
+}
+static void fix_in(Arr *a, bool end) {
+    if (a->names) fix_names(a->names, end);
+    EACH(a, i, x) { if (a->h) { Value k = key_at(a, i); fix(&k, end); } fix(x, end); }
+}
+static void fix(Value *v, bool end) {
+    if (v->t < T_STR || *v->rc >= KEPT) return;
+    if (end != (*v->rc >= FOREVER)) { *v->rc += end; return; }
+    *v->rc = end ? 1 : FOREVER;
+    if (v->t == T_FN) for (u32 i = 0; i < v->f->n; i++) fix(v->f->cap + i, end);
+    if (v->t == T_MEM) fix(&v->m->extra, end);
+    if (v->t == T_ARR) fix_in(v->a, end);
+}
+static void fix_fns(Vm *vm, u32 from, bool end) {
+    for (u32 i = from; i < vm->nfns; i++) {
+        Fn *f = vm->fns[i];
+        for (u32 j = 0; j < f->nk; j++) fix(f->k + j, end);
+        for (u32 j = 0; j < f->nparams && f->params; j++) fix(&f->params[j].def, end);
+    }
+    if (vm->words.t) fix_in(vm->words.a, end);
+}
+static Clo *function_value(Th *th, Fn *f) { // freed with the program
     Clo *clo = keep(th, sizeof(Clo));
-    *clo = (Clo){.rc = 1u << 30, .fn = f};
+    *clo = (Clo){.rc = KEPT, .fn = f};
     return clo;
 }
 static void define(Th *th, Type *in, const char *name, Fn *f) { arr_put(th, writable(th, &in->names), name, FN(function_value(th, f))); }
@@ -2564,7 +2594,7 @@ static Str *intern(Th *th, Str *s) { // one copy of each text: named() finds key
     i64 hash = str_hash(s);
     arr_slot(th, th->vm->words.a, hash, s);
     Str *one = hash_at(th->vm->words.a, hash, s)->k;
-    one->rc++;
+    rc_up(&one->rc);
     drop(th, STR(s));
     return one;
 }
@@ -4175,7 +4205,7 @@ static bool heapy(Node *n) { // may the result hold memory?
 }
 static bool literal_key(Gen *g, Node *n, i64 *i, Str **s) { // text is the one that named() will look for
     if (n->kind != N_LIT || !key_norm(&n->v, i, s)) return false;
-    if (*s && (*s)->rc != 1u << 30) { (*s)->rc++; *s = intern(g->th, *s); drop(g->th, STR(*s)); } // words owns it
+    if (*s && (*s)->rc != KEPT) { rc_up(&(*s)->rc); *s = intern(g->th, *s); drop(g->th, STR(*s)); } // words owns it
     return true;
 }
 static bool folded(Gen *g, Node *n, Value *out) { // literals and arrays of literals become constants
@@ -4962,7 +4992,7 @@ static bool ir_writes(const Ins *in, u32 k, const Fn *f) { // does it certainly 
 static bool *ir_alive(Fn *f, u32 ins) {
     u32 n = f->nregs + 1u;
     if (!f->alive) {
-        bool *a = f->alive = calloc(f->ncode + 1, n);
+        bool *a = calloc(f->ncode + 1, n);
         for (bool more = true; more; ) {
             more = false;
             for (u32 i = f->ncode; i--; ) for (u32 k = 0; k < n; k++) {
@@ -4974,6 +5004,7 @@ static bool *ir_alive(Fn *f, u32 ins) {
                 if (v && !a[i * n + k]) more = a[i * n + k] = true;
             }
         }
+        __atomic_store_n(&f->alive, a, __ATOMIC_RELEASE); // if two threads do it, it is the same
     }
     return f->alive + ins * n;
 }
@@ -5010,14 +5041,19 @@ enum { R_ABS64 = 1, R_PC32 = 2, R_PLT32 = 4, R_ABS32 = 10, R_ABS32S = 11, R_ABS8
 static struct { u8 *mem, *at; Stencil st[O_COUNT], micro[6000]; u8 *go; Elf elf[2]; } jit;
 enum { JIT_SIZE = 64 << 20 };
 
-static void jit_protect(bool write) {
+static void jit_ready(u8 *from) { // from here to jit.at it is written, and can run. What comes next goes on other pages: nobody ever writes where others run
+    jit.at = (u8 *)(((uintptr_t)jit.at + 4095) & ~(uintptr_t)4095);
 #ifdef _WIN32
     DWORD old;
-    VirtualProtect(jit.mem, jit.at - jit.mem + 1, write ? PAGE_READWRITE : PAGE_EXECUTE_READ, &old);
+    VirtualProtect(from, (size_t)(jit.at - from), PAGE_EXECUTE_READ, &old);
 #else
-    mprotect(jit.mem, JIT_SIZE, write ? PROT_READ | PROT_WRITE : PROT_READ | PROT_EXEC);
+    mprotect(from, (size_t)(jit.at - from), PROT_READ | PROT_EXEC);
 #endif
 }
+// One thread compiles at a time: the others do not wait, they go on with the code there is. When it is ready pc->fn changes, a single write. Nothing that
+// was published is changed or freed, and each version looks at its data when it is entered: so it does not matter who finds which.
+static _Atomic bool ir_busy;
+static bool ir_alone(void) { return !atomic_exchange(&ir_busy, true); }
 static bool ir_all; // --ir: everything goes through ir_step
 static CC int loop_head(Th *, Value *, Ins *), ir_left(Th *, Value *, Ins *);
 static void *jit_helper(const char *name) {
@@ -5029,7 +5065,6 @@ static void *jit_helper(const char *name) {
 }
 static _Noreturn void jit_broken(const char *what, const char *name) { fprintf(stderr, "ph: stencil: %s %s\n", what, name); exit(70); }
 
-// Read-only after jit_init except for the cursor: one VM per process until there are threads.
 static u8 *jit_stub(const char *name);
 typedef struct { i64 a, b, c, j; const u8 *next, *jump, *leave, *fn; } Holes;
 static void jit_put(u8 *to, const Stencil *t, const Holes *h);
@@ -5124,10 +5159,10 @@ static void jit_init(void) {
     jit.at += 16;
     jit_put(jit.go, jit.micro + ir_first(U_DYN) + 9, &(Holes){0});
 }
-static struct { Fn *f; Loop *l; Version *v; Value *r; Ins *at; Op was; } ir_until; // for a loop inside this one to end
+static struct { Fn *f; Loop *l; Version *v; Value *r; Ins *at; Op was; Th *th; } ir_until; // for a loop inside this one to end
 static CC int ir_wake(Th *, Value *, Ins *);
 static void ir_forget(void) { if (ir_until.l) ir_until.at->fn = ir_until.was; ir_until.l = NULL; }
-static void ir_loop(Th *th, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { // runs a little to see what happens, then the loop is compiled for that
+static void ir_compile(Th *th, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { // runs a little to see what happens, then the loop is compiled for that
     Ins *head = f->code + l->start;
     Value *at = *r;
 #ifdef PH_IRDEBUG
@@ -5145,7 +5180,7 @@ static void ir_loop(Th *th, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
         Ins *then = in->code + x->end + 1;
         for (Value *q = *r; q > at; q -= FRAME(q)->delta) then = FRAME(q)->ret; // or through what it calls
         ir_forget();
-        ir_until = (__typeof(ir_until)){f, l, v, at, then, then->fn};
+        ir_until = (__typeof(ir_until)){f, l, v, at, then, then->fn, th};
         ir_until.at->fn = ir_wake;
         return;
     }
@@ -5181,12 +5216,15 @@ static void ir_loop(Th *th, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int
     }
     head->fn = v->made ? v->made : l->normal;
 }
-static CC int ir_wake(Th *th, Value *r, Ins *pc) { // it did: now the rest of the turn
-    __typeof(ir_until) w = ir_until;
-    ir_forget();
-    if (r == w.r && FRAME(r)->fn == w.f) ir_loop(th, &r, &pc, w.f, w.l, w.v, 1);
-    if (!pc) return 0;
-    TAIL pc->fn(th, r, pc);
+static void ir_loop(Th *th, Value **r, Ins **pc, Fn *f, Loop *l, Version *v, int turns) { ir_compile(th, r, pc, f, l, v, turns); atomic_store(&ir_busy, false); } // after ir_alone
+static CC int ir_wake(Th *th, Value *r, Ins *pc) { // it did: now the rest of the turn. Or it is another thread that comes by
+    if (ir_alone()) {
+        __typeof(ir_until) w = ir_until;
+        if (w.th == th) ir_forget();
+        if (w.l && w.th == th && r == w.r && FRAME(r)->fn == w.f) { ir_loop(th, &r, &pc, w.f, w.l, w.v, 1); if (!pc) return 0; TAIL pc->fn(th, r, pc); }
+        atomic_store(&ir_busy, false);
+    }
+    TAIL FRAME(r)->fn->base[pc - FRAME(r)->fn->code](th, r, pc);
 }
 static CC int ir_left(Th *th, Value *r, Ins *exit) { // the code of a loop leaves here: what comes now it had not seen
     Exit *x = (Exit *)exit;
@@ -5197,7 +5235,7 @@ static CC int ir_left(Th *th, Value *r, Ins *exit) { // the code of a loop leave
         r = (Value *)((char *)r + x->off);
     } else {
         r = (Value *)((char *)r + x->off);
-        if (++x->count >= 10u << v->tries && v->tries < 12) {
+        if (++x->count >= 10u << v->tries && v->tries < 12 && ir_alone()) {
             x->count = 0;
             v->tries++;
             ir_loop(th, &r, &pc, x->f, x->l, v, 1);
@@ -5209,14 +5247,14 @@ static CC int ir_left(Th *th, Value *r, Ins *exit) { // the code of a loop leave
 }
 static Op ir_head(Th *th, Value **r, Ins **pc, Fn *f, Loop *l) { // the version for this data, or a new one if it comes often
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made && ir_fits(f, l, v, *r)) return (*pc)->fn = v->made;
-    if (++l->heat < 50) return l->normal;
+    if (++l->heat < 50 || !ir_alone()) return l->normal;
     l->heat = 0;
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (!v->made) { // it still waits: with what was seen so far
         ir_forget();
         ir_loop(th, r, pc, f, l, v, 0);
         return (*pc)->fn;
     }
-    if (l->nver == 4) return (*pc)->fn = l->ver[3].made ? l->ver[3].made : l->normal;
+    if (l->nver == 4) { atomic_store(&ir_busy, false); return (*pc)->fn = l->ver[3].made ? l->ver[3].made : l->normal; }
     Version *v = l->ver + l->nver++;
     v->kinds = malloc(f->nregs * sizeof(u64));
     bool *alive = ir_alive(f, l->start);
@@ -5254,7 +5292,7 @@ static void jit_fn(Fn *f) {
         l->normal = (Op)at[l->start];
         if (!l->once || !l->start) f->code[l->start].fn = loop_head;
     }
-    free(at);
+    f->base = (Op *)at;
 }
 #endif
 
@@ -5472,6 +5510,8 @@ static bool load(Th *th, Unit *u, const char *src, size_t len, bool text) { // f
         ok = true;
     }
     u->loading = false;
+    fix_fns(th->vm, top.fn->id, false);
+    if (u->names->names.t) fix_in(u->names->names.a, false);
     memset(th->found, 0, sizeof th->found);
     for (u32 i = 0; i < p->ntexts; i++) drop(th, STR(p->texts[i]));
     unmem(th, p->texts);
@@ -5839,17 +5879,22 @@ static i64 ph_end(Th *th) { // returns the blocks left: zero if the reference co
     unmem(th, s->lib);
     os_free(s);
     free(s);
+    for (u32 i = 0; i < 64; i++) if (th->names[i]) unname(th, th->names[i]);
+    for (int end = 0; end < 2; end++) { // the program
+        fix_fns(th->vm, 0, end);
+        for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->names.t) fix_in(th->vm->types[i]->names.a, end);
+        for (u32 i = 0; i < th->vm->nheld; i++) fix_names(th->vm->held[i], end);
+    }
     for (u32 i = 0; i < th->vm->nfns; i++) {
         Fn *f = th->vm->fns[i];
         for (u32 j = 0; j < f->nk; j++) drop(th, f->k[j]);
         for (u32 j = 0; j < f->nparams && f->params; j++) drop(th, f->params[j].def);
         unmem(th, f->k); unmem(th, f->code); unmem(th, f->line); unmem(th, f->cap); unmem(th, f->tries);
-        free(f->loops);
+        free(f->loops); free(f->base);
         unmem(th, f);
     }
     for (u32 i = 0; i < th->vm->ntypes; i++) { drop(th, th->vm->types[i]->names); unmem(th, th->vm->types[i]->list); }
     drop(th, th->vm->words);
-    for (u32 i = 0; i < 64; i++) if (th->names[i]) unname(th, th->names[i]);
     for (u32 i = 0; i < th->vm->nheld; i++) unname(th, th->vm->held[i]);
     unmem(th, th->vm->held);
     unmem(th, th->vm->types);
@@ -5913,7 +5958,7 @@ int main(int argc, char **argv) {
     if (f && use_jit) {
         jit_init();
         for (u32 j = 0; j < th->vm->nfns; j++) if (!th->vm->fns[j]->native) jit_fn(th->vm->fns[j]);
-        jit_protect(false);
+        jit_ready(jit.mem);
     }
 #endif
     if (f && show) { dump(th); return 0; }

@@ -583,14 +583,14 @@ STD(count_chars) {
 
 // ---- replacements
 static Str *replaced(Th *th, Str *in, Str *from, Str *to, bool fold, i64 *times) { // new reference
-    if (!from->len || from->len > in->len) { in->rc++; return in; }
+    if (!from->len || from->len > in->len) { rc_up(&in->rc); return in; }
     Str *h = fold ? str_lower(th, in) : in, *x = fold ? str_lower(th, from) : from, *s = NULL;
     const char *p = h->s, *end = p + h->len, *q;
     for (; (q = seek(p, (size_t)(end - p), x->s, x->len)); p = q + x->len, ++*times) {
         if (!s) s = str_new(th, "", 0);
         s = str_add(th, str_add(th, s, in->s + (p - h->s), (size_t)(q - p)), to->s, to->len);
     }
-    if (s) s = str_add(th, s, in->s + (p - h->s), (size_t)(end - p)); else in->rc++, s = in;
+    if (s) s = str_add(th, s, in->s + (p - h->s), (size_t)(end - p)); else rc_up(&in->rc), s = in;
     if (fold) { drop(th, STR(h)); drop(th, STR(x)); }
     return s;
 }
