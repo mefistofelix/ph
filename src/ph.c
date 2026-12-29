@@ -2106,6 +2106,7 @@ static PhTicket ph_waits(Th *th, double seconds) { // in a native function, that
 }
 static void ph_work(Th *th, void (*f)(void *x), void *x) { // f(x) on another thread; at the end it calls ph_done
     Pool *s = th->vm->pool;
+    if (s->quit) { f(x); return; } // the program is ending: there are no threads any more
     Work *w = malloc(sizeof *w);
     *w = (Work){NULL, f, x};
     pthread_mutex_lock(&s->lock);
@@ -6163,7 +6164,7 @@ static void th_end(Th *th) { // what a thread had, but for the memory: other val
     drop(th, th->cell);
     drop(th, th->kept);
     backs_left(th, true);
-    done_take(th); // who asked something gets zero, and goes on; the jobs that nobody waited for
+    while (atomic_load(&th->sys->in)) done_take(th); // who asked something gets zero, and goes on; the jobs that nobody waited for
     box_drop(th, th->home);
     for (Value *p; (p = th->unused); unmem(th, p)) th->unused = (Value *)(intptr_t)p->i;
     if (th->sheet) drop(th, STR(th->sheet));

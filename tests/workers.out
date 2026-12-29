@@ -4,9 +4,9 @@ event=ready tcp_socket ["a b","\"c\""]
 several workers
 00 waited
 0
-event=over 0
-event=over 0
-event=over 0
+event=over idle 0
+event=over idle 0
+event=over idle 0
 1["in"]
 accepted
 1hello

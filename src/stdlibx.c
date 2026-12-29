@@ -12,7 +12,7 @@
 #include "llhttp.h"
 #include "yaml.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; struct Http *talks; }; // what each thread has. eyes, talks: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; struct Http *talks; void *look, *peer; }; // what each thread has. eyes, talks: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -813,10 +813,12 @@ typedef struct Stream {
     u32 left;                                // who needs this struct: the value, libuv
     char mode[8];
     struct Http *http; struct Ws *ws; struct Door *door;
+    struct StreamJob *line;                  // of a file: who writes while another does. They go in order
 } Stream;
 
 // Sockets by themselves, without libuv: see Door
 #ifdef _WIN32
+#include <winternl.h>
 #define NO_SOCKET INVALID_SOCKET
 #define SOCK_WRONG uv_translate_sys_error(WSAGetLastError())
 #define sock_close closesocket
@@ -1109,6 +1111,16 @@ STD(putenv) {
 STD(gethostname) { char b[UV_MAXHOSTNAMESIZE]; size_t k = sizeof b; return uv_os_gethostname(b, &k) ? NO : TXT(b, k); }
 STD(_binary) { char b[4096]; size_t k = sizeof b; return uv_exepath(b, &k) ? TXT("", 0) : TXT(b, k); }
 STD(getmypid) { return INT(uv_os_getpid()); }
+STD(getrusage) {
+    uv_rusage_t u;
+    if (uv_getrusage(&u)) return NO;
+    Arr *a = arr_new(th);
+    #define PUT(name) arr_put(th, a, #name, INT((i64)u.name))
+    PUT(ru_oublock); PUT(ru_inblock); PUT(ru_msgsnd); PUT(ru_msgrcv); PUT(ru_maxrss); PUT(ru_ixrss); PUT(ru_idrss); PUT(ru_minflt); PUT(ru_majflt); PUT(ru_nsignals); PUT(ru_nvcsw); PUT(ru_nivcsw); PUT(ru_nswap);
+    PUT(ru_utime.tv_usec); PUT(ru_utime.tv_sec); PUT(ru_stime.tv_usec); PUT(ru_stime.tv_sec);
+    #undef PUT
+    return ARR(a);
+}
 
 static Value stream_read(Th *th, Value *v, u64 want, int how), stream_write(Th *th, Value *v, Str *t);
 
@@ -1265,7 +1277,7 @@ static void uv_shut(uv_handle_t *h, void *x) {
     else if (!uv_is_closing(h)) uv_close(h, NULL);
 }
 static void curl_leave(Th *th);
-static void doors_leave(Th *th);
+static void doors_leave(Th *th), looks_over(struct Stdx *x);
 static void uv_end(Th *th) { // the values are gone already: what is left is ours
     struct Stdx *x = stdx_of(th);
     drop(th, x->io_error);
@@ -1277,6 +1289,7 @@ static void uv_end(Th *th) { // the values are gone already: what is left is our
     uv_walk(x->uv, uv_shut, NULL);
     uv_run(x->uv, UV_RUN_DEFAULT);
     uv_loop_close(x->uv);
+    looks_over(x);
 }
 static Stream *stream_uv(Th *th, int type) { // a socket, or a pipe
     Stream *s = stream_new(th, S_UV);
@@ -1296,17 +1309,17 @@ static Stream *stream_fd(Th *th, int fd) { // 0, 1, 2
     s->left++;
     return s;
 }
-static Stream *stream_of(Th *th, Value *v, Value *err) { // NULL: not one, or closed. STDIN, STDOUT, STDERR are 0, 1, 2
+static Stream *stream_of(Th *th, Value *v, Value *err, bool writes) { // NULL: not one, or closed, or busy, but who writes gets in line. STDIN, STDOUT, STDERR are 0, 1, 2
     struct Stdx *x = stdx_of(th);
     if (v->t == T_INT && v->i >= 0 && v->i <= 2) { if (!x->std[v->i].t) x->std[v->i] = stream_value(th, stream_fd(th, (int)v->i)); v = x->std + v->i; }
     Stream *s = v->t == T_MEM && v->m->type == stream_type(th) ? THING(*v) : NULL;
-    if (s && s->open && !s->busy) return s;
+    if (s && s->open && (writes || !s->busy)) return s;
     *err = s && s->open ? error_new(th, "Error", "another coroutine is using this stream") : error_new(th, "TypeError", "(): Argument #1 ($stream) must be an open stream resource");
     th->failed = true;
     return NULL;
 }
 static Value f_fseek(Th *th, int n, Value *v);
-#define STREAM(s, i) Value wrong; Stream *s = stream_of(th, v + i, &wrong); if (!s) return wrong
+#define STREAM(s, i) Value wrong; Stream *s = stream_of(th, v + i, &wrong, false); if (!s) return wrong
 
 static void stream_room(Stream *s, size_t n) {
     if (s->at == s->len) s->at = s->len = 0;
@@ -1331,7 +1344,7 @@ static Value stream_take(Th *th, Stream *s) {
     if (s->wrong) { int e = s->wrong; s->wrong = 0; if (!n) return io_wrong(th, e, "Read of %llu bytes failed", (unsigned long long)s->want); }
     return !n && s->how == LINE ? NO : TXT(s->b + at, n);
 }
-typedef struct { PhJob j; Stream *s; Value of, text; int e; } StreamJob;
+typedef struct StreamJob { PhJob j; Stream *s; Value of, text; int e; struct StreamJob *next; } StreamJob;
 static void stream_fill(PhJob *j) { // of a file, on another thread
     Stream *s = ((StreamJob *)j)->s;
     while (!stream_has(s)) {
@@ -1353,10 +1366,19 @@ static void stream_pour(PhJob *j) { // writes to a file, on another thread
         if (w->s->pos >= 0) w->s->pos += w->e;
     }
 }
+static StreamJob *stream_turn(StreamJob *w) { // it is its turn
+    Stream *s = w->s;
+    s->busy = true;
+    if (w->text.t != T_STR) return w;
+    if (s->pos >= 0) s->pos -= (i64)(s->len - s->at); // what was read in advance is forgotten
+    s->at = s->len = 0;
+    return w;
+}
 static Value stream_done(Th *th, PhJob *j) {
-    StreamJob *w = (StreamJob *)j;
+    StreamJob *w = (StreamJob *)j, *next = w->s->line;
     w->s->busy = false;
     Value x = w->text.t != T_STR ? stream_take(th, w->s) : w->e < 0 ? io_wrong(th, w->e, "fwrite(): Write of %u bytes failed", w->text.s->len) : INT(w->text.s->len);
+    if (next) { w->s->line = next->next; ph_work(th, job_work, &stream_turn(next)->j); }
     drop(th, w->text);
     drop(th, w->of);
     give(th, w, sizeof *w);
@@ -1365,9 +1387,13 @@ static Value stream_done(Th *th, PhJob *j) {
 static Value stream_job(Th *th, Stream *s, Value of, void (*work)(PhJob *), Value text) {
     StreamJob *w = take(th, sizeof *w);
     if (of.t == T_INT) of = stdx_of(th)->std[of.i];
-    *w = (StreamJob){{.work = work, .after = stream_done}, s, copy(of), text, 0};
-    s->busy = true;
-    return ph_job(th, &w->j);
+    *w = (StreamJob){{.work = work, .after = stream_done, .th = th}, s, copy(of), text, 0, NULL};
+    if (!s->busy) return ph_job(th, &stream_turn(w)->j);
+    StreamJob **at = &s->line;
+    while (*at) at = &(*at)->next;
+    *at = w;
+    w->j.who = ph_waits(th, -1);
+    return NIL;
 }
 static void uv_room(uv_handle_t *h, size_t n, uv_buf_t *b) { Stream *s = h->data; stream_room(s, 65536); *b = uv_buf_init(s->b + s->len, 65536); }
 static void uv_came(uv_stream_t *h, ssize_t n, const uv_buf_t *b) {
@@ -1417,7 +1443,9 @@ static Value uv_put(Th *th, Stream *s, Str *t, Str *more, size_t queue) { // mor
     return NIL;
 }
 static Value stream_write(Th *th, Value *v, Str *t) {
-    STREAM(s, 0);
+    Value wrong;
+    Stream *s = stream_of(th, v, &wrong, true);
+    if (!s) return wrong;
     if (!s->write) return io_wrong(th, UV_EBADF, "fwrite(): Write of %u bytes failed", t->len);
     if (!t->len) return INT(0);
     if (s->kind == S_MEMORY) {
@@ -1429,8 +1457,6 @@ static Value stream_write(Th *th, Value *v, Str *t) {
         return INT(t->len);
     }
     if (s->kind == S_FILE) {
-        if (s->pos >= 0) s->pos -= (i64)(s->len - s->at); // what was read in advance is forgotten
-        s->at = s->len = 0;
         if (s->fd == 1) finish(th);
         return stream_job(th, s, *v, stream_pour, copy(STR(t)));
     }
@@ -1442,7 +1468,7 @@ STD(fopen) {
     bool plus = strchr(m, '+');
     int how = *m == 'r' ? 0 : *m == 'w' ? UV_FS_O_CREAT | UV_FS_O_TRUNC : *m == 'a' ? UV_FS_O_CREAT | UV_FS_O_APPEND : *m == 'x' ? UV_FS_O_CREAT | UV_FS_O_EXCL : *m == 'c' ? UV_FS_O_CREAT : -1;
     if (how < 0) return io_wrong(th, 0, "fopen(%s): Failed to open stream: `%s' is not a valid mode for fopen", path, m);
-    if (!strcmp(path, "php://stdin") || !strcmp(path, "php://stdout") || !strcmp(path, "php://stderr")) { Value i = INT(path[8] == 'i' ? 0 : path[8] == 'o' ? 1 : 2), e; stream_of(th, &i, &e); th->failed = false; return copy(stdx_of(th)->std[i.i]); }
+    if (!strcmp(path, "php://stdin") || !strcmp(path, "php://stdout") || !strcmp(path, "php://stderr")) { Value i = INT(path[8] == 'i' ? 0 : path[8] == 'o' ? 1 : 2), e; stream_of(th, &i, &e, false); th->failed = false; return copy(stdx_of(th)->std[i.i]); }
     if (!strncmp(path, "php://fd/", 9) || !strncmp(path, "php://handle/", 13)) { // what the parent gave us: a number of C, or, on Windows, of the system
         i64 no = atoll(strrchr(path, '/') + 1);
         return stream_given(th, path[6] == 'f' ? sock_given((int)no) : (uv_os_sock_t)no, path[6] == 'f' ? (int)no : -1, *m, path);
@@ -1578,7 +1604,12 @@ STD(_connect) { // to an address, or, without a port, to a pipe
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
 typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; } Door; // eyes: that still look at the socket. gone: no value stands for it
-typedef struct Eye { uv_poll_t p; PhJob j; struct Eye *next, *in_door; Door *d; bool only; } Eye; // a thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
+#ifdef _WIN32
+typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
+#else
+typedef uv_poll_t Look;
+#endif
+typedef struct Eye { Look p; PhJob j; struct Eye *next, *in_door; Door *d; bool only; } Eye; // a thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
 static void door_less(Door *d) { // with the lock, that it leaves
     bool over = d->closed && !d->eyes;
     if (over && d->fd != NO_SOCKET) { sock_close(d->fd); d->fd = NO_SOCKET; }
@@ -1586,17 +1617,57 @@ static void door_less(Door *d) { // with the lock, that it leaves
     pthread_mutex_unlock(&d->lock);
     if (over) { pthread_mutex_destroy(&d->lock); free(d); }
 }
-static void eye_closed(uv_handle_t *h) { free(h); }
+static void door_came(Eye *e, int bad);
+#ifdef _WIN32
+// Not uv_poll: it asks AFD to be the only one that looks at the socket. If two processes do it each stops the other for ever, and nothing is left of the processor.
+static double look_step(void *x) {
+    Th *th = x;
+    ResetEvent(stdx_of(th)->look);
+    for (Eye *e = stdx_of(th)->eyes; e; e = e->next) if (e->p.on && HasOverlappedIoCompleted(&e->p.o)) { e->p.on = false; door_came(e, 0); }
+    return -1;
+}
+static bool look_new(Th *th, Eye *e) {
+    struct Stdx *x = stdx_of(th);
+    if (x->look) return true;
+    x->look = CreateEventA(NULL, TRUE, FALSE, NULL);
+    x->peer = (void *)socket(AF_INET, SOCK_STREAM, 0); // the question can be made to any socket
+    ph_add(th, (PhLoop){.fd = (PhFd *)&x->look, .step = look_step, .x = th});
+    return true;
+}
+static void look_at(Th *th, Eye *e) { // until somebody comes, once
+    struct Stdx *x = stdx_of(th);
+    if (e->p.on) return;
+    e->p.o = (OVERLAPPED){.Internal = STATUS_PENDING, .hEvent = x->look};
+    e->p.ask = (AFD_POLL_INFO){.Timeout.QuadPart = INT64_MAX, .NumberOfHandles = 1, .Handles[0] = {.Handle = (HANDLE)e->d->fd, .Events = 0x80}}; // AFD_POLL_ACCEPT
+    NTSTATUS s = NtDeviceIoControlFile(x->peer, x->look, NULL, NULL, (IO_STATUS_BLOCK *)&e->p.o, 0x12024, &e->p.ask, sizeof e->p.ask, &e->p.ask, sizeof e->p.ask); // IOCTL_AFD_POLL
+    e->p.on = s >= 0;
+    for (Eye *o = x->eyes; o; o = o->next) if (o->p.on && HasOverlappedIoCompleted(&o->p.o)) SetEvent(x->look); // to ask puts it out, also for the others
+}
+static void look_end(Eye *e) {
+    if (e->p.on) CancelIoEx(stdx_of(e->j.th)->peer, &e->p.o);
+    while (e->p.on && !HasOverlappedIoCompleted(&e->p.o)) SwitchToThread(); // it writes in e
+    free(e);
+}
+static void looks_over(struct Stdx *x) { if (x->look) { CloseHandle(x->look); closesocket((SOCKET)x->peer); } }
+#else
+static void look_came(uv_poll_t *p, int bad, int what) { Eye *e = (Eye *)p; if (task_at(e->j.th, e->j.who)) door_came(e, bad); else uv_poll_stop(p); } // it goes on until nobody waits
+static bool look_new(Th *th, Eye *e) { return !uv_poll_init_socket(uv(th), &e->p, e->d->fd); }
+static void look_at(Th *th, Eye *e) { if (!uv_is_active((uv_handle_t *)&e->p)) uv_poll_start(&e->p, UV_READABLE, look_came); }
+static void look_free(uv_handle_t *h) { free(h); }
+static void look_end(Eye *e) { uv_close((uv_handle_t *)&e->p, look_free); }
+static void looks_over(struct Stdx *x) {}
+#endif
 static void talks_end(Th *th, Door *d);
 static Value eye_shut(Th *th, PhJob *j) { // it is not in the list of the door any more
     Eye *e = (Eye *)((char *)j - offsetof(Eye, j)), **at = &stdx_of(th)->eyes;
     while (*at != e) at = &(*at)->next;
     *at = e->next;
-    talks_end(th, e->d);
-    uv_close((uv_handle_t *)&e->p, eye_closed);
-    pthread_mutex_lock(&e->d->lock);
-    e->d->eyes--;
-    door_less(e->d);
+    Door *d = e->d;
+    talks_end(th, d);
+    look_end(e);
+    pthread_mutex_lock(&d->lock);
+    d->eyes--;
+    door_less(d);
     return NO; // for who waits
 }
 static void door_shut(Door *d) { // from any thread
@@ -1635,32 +1706,31 @@ static Value door_next(Th *th, uv_os_sock_t got) {
     uv_tcp_nodelay(&c->tcp, 1);
     return stream_value(th, c);
 }
-static void door_open(uv_poll_t *p, int bad, int what) { // somebody is there, unless another thread was faster
-    Eye *e = (Eye *)p;
+static void door_came(Eye *e, int bad) { // somebody is there, unless another thread was faster
     Th *th = e->j.th;
-    if (!task_at(th, e->j.who)) { uv_poll_stop(p); return; }
+    if (!task_at(th, e->j.who)) return;
     if (e->only) { ends(th, e->j.who, NIL); return; }
     uv_os_sock_t got = bad ? NO_SOCKET : sock_accept(e->d->fd);
     int no = bad ? bad : got == NO_SOCKET ? SOCK_WRONG : 0;
-    if (no == UV_EAGAIN || no == UV_EINTR || no == UV_ECONNABORTED || no == UV_ECONNRESET) return;
+    if (no == UV_EAGAIN || no == UV_EINTR || no == UV_ECONNABORTED || no == UV_ECONNRESET) { look_at(th, e); return; }
     ends(th, e->j.who, no ? io_wrong(th, no, "stream_socket_accept(): Accept failed") : door_next(th, got));
 }
 static Eye *door_eye(Th *th, Door *d) { // ours, that looks. NULL: it is closed
     struct Stdx *x = stdx_of(th);
-    uv_loop_t *loop = uv(th);
+    uv(th);
     Eye *e = x->eyes;
     while (e && e->d != d) e = e->next;
     if (!e) {
         pthread_mutex_lock(&d->lock);
-        if (!d->closed && uv_poll_init_socket(loop, &(e = calloc(1, sizeof *e))->p, d->fd)) { free(e); e = NULL; }
+        if (!d->closed) { e = calloc(1, sizeof *e); e->j = (PhJob){.after = eye_shut, .th = th}; e->d = d; }
+        if (e && !look_new(th, e)) { free(e); e = NULL; }
         if (e) {
-            e->j = (PhJob){.after = eye_shut, .th = th}; e->d = d;
             d->eyes++;
             e->in_door = d->all; d->all = e; e->next = x->eyes; x->eyes = e;
         }
         pthread_mutex_unlock(&d->lock);
     }
-    if (e && !uv_is_active((uv_handle_t *)&e->p)) uv_poll_start(&e->p, UV_READABLE, door_open);
+    if (e) look_at(th, e);
     return e;
 }
 static Value door_wait(Th *th, Door *d, double limit) {
@@ -1747,7 +1817,7 @@ STD(_ready) { // can one read from it without waiting?
 STD(_select) { // $streams, $timeout: until one of them may be ready
     Arr *a = v->a;
     EACH(a, i, x) {
-        Value wrong; Stream *s = stream_of(th, x, &wrong);
+        Value wrong; Stream *s = stream_of(th, x, &wrong, false);
         if (!s) return wrong;
         Eye *e = s->kind == S_DOOR ? door_eye(th, s->door) : NULL;
         if (task_at(th, e ? e->j.who : s->reader)) RAISE("Error", "another coroutine is using this stream");
@@ -2459,7 +2529,7 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
         Value at = key_at(v[1].a, i), wrong;
         if (at.t != T_INT || at.i < 0 || at.i > 15) continue;
         if (at.i >= count) count = (int)at.i + 1;
-        Stream *s = a->t == T_NULL || a->t == T_STR ? NULL : stream_of(th, a, &wrong);
+        Stream *s = a->t == T_NULL || a->t == T_STR ? NULL : stream_of(th, a, &wrong, false);
         if (s && s->kind == S_UV && s->h.type == UV_TCP) { th->failed = true; wrong = error_new(th, "TypeError", "proc_open(): a connection cannot go to another process, only a socket that listens"); }
         if (th->failed) { for (u32 j = 0; j < 16; j++) if (mine[j]) stream_end(th, mine[j]); drop(th, held); free(line); return wrong; }
         if (a->t == T_STR) {
@@ -2524,7 +2594,7 @@ typedef struct Curl {
     struct curl_slist **lists; u32 nlists; curl_mime *form;
     Str *body, *up; Value asked;             // body: what came, with CURLOPT_RETURNTRANSFER. up: the piece to send, up to sent. asked: what the program is looking at
     size_t held, sent; int to, pause, code;  // code: how it ended
-    bool on, wait, sent_all, quiet;          // on: curl has it. wait: who is there. quiet: errors of HTTP are not errors
+    bool on, wait, sent_all, quiet, again;   // on: curl has it. wait: who is there. quiet: errors of HTTP are not errors. again: see curl_died()
     PhTicket who; const char *what; i64 at, most; int flags; // of a transfer without a handle: see url_get()
     char error[CURL_ERROR_SIZE];
 } Curl;
@@ -2610,6 +2680,11 @@ static void curl_stop(Curl *c, int code) {
     c->on = false; c->code = code;
     curl_multi_remove_handle(stdx_of(c->th)->curl, c->h);
 }
+static bool curl_died(Curl *c) { // the server had closed the connections that we kept: curl tries five of them and gives up. Once more, with a new one
+    long fresh = 1, code = 1;
+    curl_easy_getinfo(c->h, CURLINFO_NUM_CONNECTS, &fresh); curl_easy_getinfo(c->h, CURLINFO_RESPONSE_CODE, &code);
+    return !c->again && !fresh && !code && !c->heads.a->n && (c->code == CURLE_SEND_ERROR || c->code == CURLE_RECV_ERROR || c->code == CURLE_GOT_NOTHING);
+}
 static void curl_look(Th *th) { // who has ended
     CURLMsg *m;
     while ((m = curl_multi_info_read(stdx_of(th)->curl, &(int){0}))) {
@@ -2619,6 +2694,7 @@ static void curl_look(Th *th) { // who has ended
         curl_easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &c);
         curl_stop(c, code);
         if (!c->what) { curl_wake(c); continue; }
+        if (curl_died(c)) { curl_easy_setopt(c->h, CURLOPT_FRESH_CONNECT, 1L); c->again = c->on = true; curl_multi_add_handle(stdx_of(th)->curl, c->h); continue; }
         PhTicket who = c->who;
         Value self = c->self, r = url_over(th, c);
         c->self = NIL;
@@ -2721,7 +2797,7 @@ static Value curl_put(Th *th, Curl *c, i64 id, Value *x) { // hands an option to
         if (x->t != T_FN && x->t != T_NULL) RAISE("TypeError", "(): Argument #3 ($value) must be a valid callback for option CURLOPT_%s", e->name);
         if (o != CURLOPT_WRITEFUNCTION && o != CURLOPT_HEADERFUNCTION && o != CURLOPT_READFUNCTION && o != CURLOPT_XFERINFOFUNCTION && o != CURLOPT_PROGRESSFUNCTION) RAISE("ValueError", "(): CURLOPT_%s is not there in ph", e->name);
     } else if (o != CURLOPT_WRITEDATA && o != CURLOPT_HEADERDATA && o != CURLOPT_READDATA) RAISE("ValueError", "(): CURLOPT_%s is not there in ph", e->name);
-    else if (x->t != T_NULL) { Value wrong; if (!stream_of(th, x, &wrong)) { drop(th, wrong); RAISE("TypeError", "(): supplied argument is not a valid File-Handle resource"); } }
+    else if (x->t != T_NULL) { Value wrong; if (!stream_of(th, x, &wrong, false)) { drop(th, wrong); RAISE("TypeError", "(): supplied argument is not a valid File-Handle resource"); } }
     c->code = r;
     return BOOL(!r);
 }
@@ -3138,7 +3214,7 @@ static const Std stdx_fns[] = {
     {"!disk_free_space(path $directory): float|false", f_disk_free_space}, {"!disk_total_space(path $directory): float|false", f_disk_total_space},
     {"basename(string $path, string $suffix = \"\"): string", f_basename}, {"dirname(string $path, int $levels = 1): string", f_dirname}, {"pathinfo(string $path, int $flags = 15): array|string", f_pathinfo},
     {"fnmatch(path $pattern, path $filename, int $flags = 0): bool", f_fnmatch}, {"!getenv(?string $name = null, bool $local_only = false): array|string|false", f_getenv}, {"!putenv(path $assignment): bool", f_putenv},
-    {"!gethostname(): string|false", f_gethostname}, {"!getmypid(): int|false", f_getmypid},
+    {"!gethostname(): string|false", f_gethostname}, {"!getmypid(): int|false", f_getmypid}, {"!getrusage(int $mode = 0): array|false", f_getrusage},
     {"!file_get_contents(path $filename, bool $use_include_path = false, mixed $context = null, int $offset = 0, ?int $length = null): string|false", f_file_get_contents},
     {"!file(path $filename, int $flags = 0, mixed $context = null): array|false", f_file}, {"!file_put_contents(path $filename, mixed $data, int $flags = 0, mixed $context = null): int|false", f_file_put_contents},
     {"!copy(path $from, path $to, mixed $context = null): bool", f_copy},
