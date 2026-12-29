@@ -652,13 +652,24 @@ Measured with one thread, 64 connections and the client on the same computer (20
 | making a coroutine and waiting for it | 120 ns | 620 ns | 80 ns | 500 ns |
 | going from one to another | 20 ns | 110 ns | 20 ns | 90 ns |
 
-Of a small page 70% is the system call that sends it: with one thread there is not much left to gain. TrueAsync goes on with more workers (4: 109,000 on Windows, 356,000 on Linux).
+Of a small page 70% is the system call that sends it: with one thread there is not much left to gain.
 
-ph with more threads, on Windows, `hello`, 128 connections, the client on 8 of the 16 processors (2026-12-29):
+With as many threads for both, 128 connections and the client on 8 of the 16 processors (2026-12-29), thousands of requests a second:
 
-| Threads | 1 | 2 | 3 | 4 | 6 | 8 | left to itself |
-|---|---|---|---|---|---|---|---|
-| Requests a second | 45,700 | 74,300 | 99,900 | 117,400 | 151,000 | 171,600 | it stops at 8 or 9: 157,000, with the time to get there |
+| Page | Threads | Windows | TrueAsync | Linux (WSL) | TrueAsync |
+|---|---|---|---|---|---|
+| `hello` | 1 | 46 | 26 | 69 | 65 |
+| | 4 | 126 | 89 | 242 | 243 |
+| | 8 | 178 | 144 | 453 | 476 |
+| JSON | 1 | 43 | 24 | 63 | 59 |
+| | 8 | 173 | 133 | 408 | 365 |
+| a form of 3 KB | 1 | 35 | 19 | 59 | 27 |
+| | 8 | 155 | 105 | 321 | 174 |
+| 100 KB, 6000 `echo` | 1 | 10.5 | 4.0 | 13.0 | 7.6 |
+| | 8 | 38 | 18 | 60 | 34 |
+
+One run of 2 seconds each: a difference below 10% says nothing. Left to itself ph begins with one thread and makes 157 on Windows and 408 on Linux in the first 14 seconds, growth included; then it is where 8 threads are.
+On this computer 8 threads and 8 of the client share 8 cores, so a page that computes does not become 8 times faster, here or there.
 
 **`http_serve` does it all, or a part.** What the first argument is says how much:
 
