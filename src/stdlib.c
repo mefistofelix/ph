@@ -1910,6 +1910,14 @@ static const StdConst std_consts[] = {
     K(JSON_ERROR_NONE, INT(0)), K(JSON_ERROR_DEPTH, INT(1)), K(JSON_ERROR_STATE_MISMATCH, INT(2)), K(JSON_ERROR_CTRL_CHAR, INT(3)), K(JSON_ERROR_SYNTAX, INT(4)), K(JSON_ERROR_UTF8, INT(5)), K(JSON_ERROR_INF_OR_NAN, INT(7)), K(JSON_ERROR_UNSUPPORTED_TYPE, INT(8)), K(JSON_ERROR_UTF16, INT(10)),
 #undef K
 };
+// ---- channels, between coroutines and between threads
+STD(channel) { if (v->i < 1 || v->i > 1 << 28) RAISE("ValueError", "(): Argument #1 ($size) must be greater than 0"); return channel_new(th, v->i); }
+STD(ch_send) { return channel_do(th, v, true, copy(v[1]), v[2].t == T_FLT ? v[2].d : -1); }
+STD(ch_recv) { return channel_do(th, v, false, NIL, v[1].t == T_FLT ? v[1].d : -1); }
+STD(ch_close) { channel_close(th, v); return NIL; }
+STD(ch_closed) { return BOOL(((Channel *)THING(*v))->closed); }
+STD(ch_count) { return INT(((Channel *)THING(*v))->n); }
+
 static const Std std_fns[] = {
     // numbers
     {"abs(int|float $num): int|float", f_abs}, {"ceil(int|float $num): float", f_ceil}, {"floor(int|float $num): float", f_floor}, {"round(int|float $num, int $precision = 0, int $mode = PHP_ROUND_HALF_UP): float", f_round},
@@ -2047,5 +2055,7 @@ static const Std std_fns[] = {
     PH(fn call_user_func($callback, ...$args) { return $callback(...$args) }),
     PH(fn call_user_func_array($callback, $args) { return $callback(...$args) }),
 #undef PH
+    {"!channel(int $size = 1): mixed", f_channel}, {"!Channel.send(object $this, mixed $value, ?float $timeout = null): void", f_ch_send}, {"!Channel.recv(object $this, ?float $timeout = null): mixed", f_ch_recv},
+    {"!Channel.close(object $this): void", f_ch_close}, {"!Channel.closed(object $this): bool", f_ch_closed}, {"!Channel.count(object $this): int", f_ch_count},
     {"!exit(string|int $status = 0): void", f_exit}, {"!die(string|int $status = 0): void", f_exit},
 };

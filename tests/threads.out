@@ -1,0 +1,33 @@
+6765
+[1,2,{"x":"y"}][1,2,{"x":"y"},"four"]
+[1,2,{"x":"y"},5][1,2,{"x":"z"},"four"]
+8713236
+3
+null{"x":2}1
+from there 9
+runth: PDO cannot leave its thread
+runth: PDO cannot leave its thread
+NATIVE ababab
+stopped
+the task was cancelled soon
+sent 0
+sent 1
+got 0
+got 1
+got 2
+sent 2
+sent 3
+sent 4
+got 3
+got 4
+the channel is closed
+2668667000 2000
+2000 0
+inside 0
+it took too long
+x
+{"a":[1,2,3]}
+the task was cancelled
+7
+runth: PDO cannot leave its thread
+nobody can go on, all wait: tests/threads.ph:34

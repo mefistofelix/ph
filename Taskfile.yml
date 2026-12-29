@@ -257,18 +257,18 @@ tasks:
 
   # ---- the tests: tests/X.out is the expected output of tests/X.ph or examples/X.ph*
   test:
-    desc: every test, in the interpreter and in the JIT
-    cmds: ['"{{.TASK_EXE}}" --concurrency {{numCPU}} checks']
+    desc: every test, in the interpreter and in the JIT. ONLY=name... for those that begin so
+    cmds: ['"{{.TASK_EXE}}" --concurrency {{numCPU}} checks ONLY={{.ONLY}}']
 
   test-aot:
     desc: every test as a native executable too, built with and without --run
-    cmds: ['"{{.TASK_EXE}}" --concurrency {{max 1 (div numCPU 2)}} checks AOT=1']
+    cmds: ['"{{.TASK_EXE}}" --concurrency {{max 1 (div numCPU 2)}} checks AOT=1 ONLY={{.ONLY}}']
 
   checks:
     vars:
       SO: '{{if eq OS "windows"}}dll{{else if eq OS "darwin"}}dylib{{else}}so{{end}}'
       FILES:
-        sh: for f in $(ls tests | grep '[.]out$'); do n=${f%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
+        sh: for f in $(ls tests | grep '^{{.ONLY}}.*[.]out$'); do n=${f%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
     cmds:
       - {cmd: 'test -n "{{.FILES}}"', silent: true} # no tests is an error
       - task: default

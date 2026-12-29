@@ -1613,7 +1613,8 @@ struct Task {
     Box *globals; Echo *out;
     Ccall *call;                      // of C, on another thread. Until it returns nothing can be thrown here
     struct Asked *asked;              // who called this function from another thread, and waits for its value
-    struct Far *there;                 // it stands for a function of ph on another thread
+    struct Far *there;                // it stands for a function of ph on another thread
+    struct Line *line;                // where it waits for a channel
     double until, timer;              // until when it waits, negative: no limit. When its timer rings, 0: it has none
 };
 struct Timer { double at; u32 slot, id; }; // a task has one, that is not taken back when it stops waiting: if it rings too early it is set again
@@ -1668,7 +1669,9 @@ static void wake(Th *th, Task *t, Value v, bool threw) { // it waited, and can g
     *th->last = t;
     th->last = &t->next;
 }
+static void line_left(Th *th, struct Line *l);
 static void task_free(Th *th, Task *t) {
+    if (t->line) line_left(th, t->line);
     Slot *s = th->tasks + t->slot;
     *s = (Slot){NULL, s->turn + 1, th->hole};
     th->hole = t->slot + 1;
@@ -2112,7 +2115,7 @@ static void ph_work(Th *th, void (*f)(void *x), void *x) { // f(x) on another th
     pthread_cond_signal(&s->more);
     pthread_mutex_unlock(&s->lock);
 }
-typedef struct PhJob { void (*work)(struct PhJob *); Value (*after)(Th *, struct PhJob *); Th *th; PhTicket who; } PhJob; // work: on another thread. after: back on this one, gives the result and frees the job
+typedef struct PhJob { void (*work)(struct PhJob *); Value (*after)(Th *, struct PhJob *); Th *th; PhTicket who; } PhJob; // work: on another thread. after: back on this one, gives the result and frees the job; T_UNDEF: it is not over
 static void job_work(void *x) { PhJob *j = x; j->work(j); ph_done(j->th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)j}); }
 [[maybe_unused]] static Value ph_job(Th *th, PhJob *j) { // how a native function ends, if it blocks: its coroutine waits, the others go on. If there is nobody else it is done here
     j->th = th;
@@ -2229,7 +2232,7 @@ static void done_take(Th *th) {
         const char *text = (char *)(d + 1);
         next = d->next;
         if (v->type == PH_CALL) back_start(th, (Asked *)(intptr_t)v->i);
-        else if (v->type == PH_JOB) { PhJob *j = (PhJob *)(intptr_t)v->i; PhTicket who = j->who; ends(th, who, j->after(th, j)); }
+        else if (v->type == PH_JOB) { PhJob *j = (PhJob *)(intptr_t)v->i; PhTicket who = j->who; Value r = j->after(th, j); if (r.t != T_UNDEF) ends(th, who, r); }
         else if (v->type == PH_STOP) { t = th->tasks[d->who.slot].t; if (t && t->id == d->who.turn) task_cancel(th, t); }
         else if (t) task_end(th, t, v->type == PH_ERROR ? error_new(th, "Error", "%.*s", (int)v->len, text) : v->type == PH_TEXT ? STR(str_new(th, text, v->len))
             : v->type == PH_FLOAT ? FLT(v->d) : v->type == PH_NULL ? NIL : v->type == PH_BOOL ? BOOL(v->i != 0) : INT(v->i), v->type == PH_ERROR);
@@ -2253,7 +2256,7 @@ static const char *cross(Th *th, Value *v) { // other threads will have it too, 
         if (v->f->fn == th->vm->task || v->f->fn == th->vm->done) return "a task";
         for (u32 i = 0; i < v->f->n && !no; i++) no = cross(th, v->f->cap + i);
     } else if (v->t == T_MEM) {
-        if (v->m->type->end && !v->m->type->shared) return v->m->type->name;
+        if (v->m->type->end) no = v->m->type->cross ? v->m->type->cross(th, THING(*v)) : v->m->type->name;
         if (!v->m->type->end && !(no = cross_in(th, v->m->data, v->m->type->ct))) no = cross(th, &v->m->extra);
     } else if (v->t == T_ARR) {
         Names *k = v->a->names;
@@ -2272,6 +2275,7 @@ static void far_stop(Far *a) { // who waited for it was cancelled
     Th *on = atomic_load(&a->on);
     if (on) ph_done(on, a->who, (PhValue){PH_STOP});
 }
+static void line_tell(Th *th, struct Line *l);
 static Th *th_new(Vm *vm);
 static Value *names_get(Type *t, const char *name);
 static void ph_loop(Th *th);
@@ -2317,6 +2321,114 @@ static Value far_after(Th *th, PhJob *j) {
     if (by && by->late.t) { drop(th, r); r = by->late; by->late = NIL; th->failed = true; }
     free(a);
     return r;
+}
+// ---- A channel: values that go from a coroutine to another, also on another thread. Who finds no place, or no value, gets in line. When there is one the first
+// of the line is told, and takes it by itself, on its thread: only there one knows if it still waits.
+typedef struct Line { PhJob j; struct Line *next; struct Channel *c; Value of, v; bool send; } Line; // v: what it wants to send. of: the channel, while it is told
+typedef struct Channel { pthread_mutex_t lock; Value *v; u32 size, at, n; bool closed; Line *line[2]; } Channel; // line: who wants to receive, who wants to send
+static Line *line_next(Channel *c, bool send) { // the one to tell, if there is one and it can go on
+    Line *l = c->line[send];
+    if (!l || !(c->closed || (send ? c->n < c->size : c->n))) return NULL;
+    c->line[send] = l->next;
+    return l;
+}
+static bool channel_go(Channel *c, bool send, Value *v) { // now, if there is a place or a value
+    if (send ? c->closed || c->n == c->size : !c->n) return false;
+    if (send) c->v[(c->at + c->n++) % c->size] = *v; else { *v = c->v[c->at]; c->at = (c->at + 1) % c->size; c->n--; }
+    return true;
+}
+static Value line_told(Th *th, PhJob *j) { // it can go on, unless somebody else came first
+    Line *l = (Line *)j, *next;
+    Channel *c = l->c;
+    Task *t = task_at(th, j->who);
+    Value r = {.t = T_UNDEF}, of = l->of, v = l->v;
+    pthread_mutex_lock(&c->lock);
+    bool did = t && channel_go(c, l->send, &v), over = c->closed;
+    if (t && !did && !over) { l->next = c->line[l->send]; c->line[l->send] = l; }
+    next = line_next(c, did ? !l->send : l->send);
+    if (next) next->of = copy(of);
+    pthread_mutex_unlock(&c->lock);
+    if (next) line_tell(th, next);
+    if (t && !did && !over) { drop(th, of); return r; }
+    if (t) t->line = NULL;
+    if (t && l->send && !did) { r = error_new(th, "Error", "the channel is closed"); th->failed = true; } else if (t) r = did && !l->send ? v : NIL;
+    if (l->send && !did) drop(th, v);
+    drop(th, of);
+    free(l);
+    return r;
+}
+static void line_tell(Th *th, Line *l) {
+    if (l->j.th != th) { ph_done(l->j.th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)l}); return; }
+    PhTicket who = l->j.who;
+    u8 failed = th->failed;
+    th->failed = 0;
+    Value r = line_told(th, &l->j);
+    if (r.t != T_UNDEF) ends(th, who, r);
+    th->failed = failed;
+}
+static void line_left(Th *th, Line *l) { // it does not wait any more. If it is not there somebody is telling it, and will see
+    pthread_mutex_lock(&l->c->lock);
+    Line **at = &l->c->line[l->send];
+    while (*at && *at != l) at = &(*at)->next;
+    bool there = *at;
+    if (there) *at = l->next;
+    pthread_mutex_unlock(&l->c->lock);
+    if (there) { if (l->send) drop(th, l->v); free(l); }
+}
+[[maybe_unused]] static Value channel_do(Th *th, Value *self, bool send, Value v, double limit) { // takes v
+    Channel *c = THING(*self);
+    const char *no = send && *self->rc & SHARED ? cross(th, &v) : NULL;
+    if (no) { drop(th, v); RAISE("TypeError", "send(): %s cannot leave its thread", no); }
+    pthread_mutex_lock(&c->lock);
+    bool did = channel_go(c, send, &v), over = !did && c->closed;
+    Line *next = did ? line_next(c, !send) : NULL;
+    if (next) next->of = copy(*self);
+    if (!did && !over) {
+        PhTicket who = ph_waits(th, limit);
+        Task *t = task_at(th, who);
+        if (!(*self->rc & SHARED)) { t->outside = false; th->outside--; } // only who is on this thread can help: if nobody does it is an error, see stuck
+        Line *l = malloc(sizeof *l), **at = &c->line[send];
+        *l = (Line){.j = {.after = line_told, .th = th, .who = who}, .c = c, .v = v, .send = send};
+        while (*at) at = &(*at)->next;
+        *at = t->line = l;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (next) line_tell(th, next);
+    if (over && send) { drop(th, v); RAISE("Error", "the channel is closed"); }
+    return send || over ? NIL : did ? v : NIL;
+}
+[[maybe_unused]] static void channel_close(Th *th, Value *self) {
+    Channel *c = THING(*self);
+    pthread_mutex_lock(&c->lock);
+    c->closed = true;
+    Line *all = NULL, **end = &all;
+    for (int i = 0; i < 2; i++) for (Line *l; (l = line_next(c, i)); end = &l->next) { l->next = NULL; l->of = copy(*self); *end = l; }
+    pthread_mutex_unlock(&c->lock);
+    for (Line *next; all; all = next) { next = all->next; line_tell(th, all); }
+}
+static void channel_end(Th *th, void *p) {
+    Channel *c = p;
+    for (Value v; channel_go(c, false, &v);) drop(th, v);
+    unmem(th, c->v);
+    pthread_mutex_destroy(&c->lock);
+    unmem(th, c);
+}
+static const char *channel_cross(Th *th, void *p) { // with what is in it
+    Channel *c = p;
+    const char *no = NULL;
+    pthread_mutex_lock(&c->lock);
+    for (u32 i = 0; i < c->n && !no; i++) no = cross(th, c->v + (c->at + i) % c->size);
+    for (Line *l = c->line[true]; l && !no; l = l->next) no = cross(th, &l->v);
+    pthread_mutex_unlock(&c->lock);
+    return no;
+}
+[[maybe_unused]] static Value channel_new(Th *th, i64 size) {
+    Type *t = thing_type(th, "Channel", channel_end, NULL);
+    t->cross = channel_cross;
+    Channel *c = memset(mem(th, NULL, sizeof *c), 0, sizeof *c);
+    c->size = (u32)size; c->v = mem(th, NULL, (size_t)size * sizeof(Value));
+    pthread_mutex_init(&c->lock, NULL);
+    return thing(th, t, c);
 }
 NATIVE(apart) { // what runth gave, called
     Clo *c = (Clo *)(intptr_t)v[n].i;
@@ -3841,6 +3953,11 @@ static Node *hidden(Parser *p) { // a variable that has no name
     p->scope->vars[n->op].assigned = true;
     return n;
 }
+static Node *method_call(Parser *p, Node *on, const char *name, Node *arg) {
+    Node *n = node(p, N_CALL, NULL, arg ? node(p, S_EXPR, arg, NULL) : NULL);
+    n->c = on; n->name = name; n->v = literal(p, str_lit(p->th, name))->v; n->op = !!arg;
+    return n;
+}
 static bool calm(Node *n);
 static bool yes_or_no(Node *n) { return n->kind == N_NOT || n->kind == N_AND || n->kind == N_OR || n->kind == N_ISSET || n->kind == N_IS || (n->kind == N_BIN && n->op >= O_EQ && n->op <= O_GE); }
 static Node *match(Parser *p) { // match ($x) { 1, 2 => "a", default => "b" } is $x === 1 || $x === 2 ? "a" : "b"
@@ -4218,6 +4335,17 @@ static Node *statement(Parser *p) {
         arr_put(p->th, writable(p->th, &p->unit->names->names), key, constant_value(p, expr(p, 0)));
         end_statement(p);
         return NULL;
+    }
+    if (is(p, "lock") && ahead(p, '(')) { // ($channel) {...}: takes a place in it, and gives it back at the end. channel() has one place: who comes next waits
+        next(p); expect(p, '(');
+        Node *x = hidden(p), *s = node(p, S_EXPR, node(p, N_ASSIGN, x, expr(p, 0)), NULL), *t = node(p, S_TRY, NULL, NULL);
+        expect(p, ')');
+        s->next = node(p, S_EXPR, method_call(p, x, "send", literal(p, NIL)), NULL);
+        s->next->next = t;
+        t->a = block(p);
+        t->c = node(p, S_BLOCK, node(p, S_EXPR, method_call(p, x, "recv", NULL), NULL), NULL);
+        n->kind = S_BLOCK; n->a = s;
+        return n;
     }
     if (eat_word(p, "throw")) { n->kind = S_THROW; n->a = expr(p, 0); end_statement(p); return n; }
     if (eat_word(p, "try")) {
