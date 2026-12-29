@@ -668,9 +668,8 @@ ph with more threads, on Windows, `hello`, 128 connections, the client on 8 of t
 | a socket that listens | it takes its connections, until somebody closes it. Many threads and processes can do it with the same one |
 | a connection | it serves that one, and returns when it is over: `while ($c = stream_socket_accept($s)) runco http_serve($c, $page)` is a server written in ph |
 
-- **A parent** is found as ooth says it (`OOTH_LISTEN_HANDLE`) or as systemd does (`LISTEN_FDS`: number 3). With `report`, that is there by itself under ooth, stdout says who is ready and when each page starts and ends, and a line
-  `event=stop` on stdin, or its end, is the soft stop. A worker for ooth is one line.
-- **`concurrency`**, that ooth gives, is how many pages at once are enough for a process: one that has them waits 2 ms before it accepts, so that who has less to do goes first. It is not a limit: if nobody takes the connection, it does.
+- **The socket of a parent** is found as systemd gives it (`LISTEN_FDS`: number 3) or as ooth does (`OOTH_LISTEN_HANDLE`, a native number: on Windows there is nothing usual). What parent and child say to each other, how many processes
+  there are and when they stop is not a thing of `http_serve`: it is a program in ph, as `examples/11_workers.ph`. To stop, it closes the socket.
 - **Threads: as many as they are worth**, at most `threads`, by default one for each processor. It starts with one. Requests that wait cost nothing, however many: only when the loops compute for more than 80% of the time others are added, on trial.
   They stay if there are more pages in a second (at least 30% of what they could add), or as many but each sooner by 30% and a millisecond. If not they go away, and the next trial is later, from 4 to 256 windows, unless the pages grow
   meanwhile. They go 1, 2, 4, 8 while it is worth it, and away one at a time when the others would be busy for less than half of the time. No thread is added with less than a tenth of the memory left. So it stops by itself where pages fight for a

@@ -1,15 +1,18 @@
--- a parent that follows it
-v=1 event=ready ts=N
+-- a parent that says when to stop
+ready
 from the worker /a
-v=1 event=start ts=N id=N
-v=1 event=end ts=N id=N duration_ns=N
-v=1 event=start ts=N id=N
+start
+start
 from the worker /slow
-v=1 event=end ts=N id=N duration_ns=N
-0
--- a parent that dies
-v=1 event=ready ts=N
 ""0
+-- a parent that dies
+ready
+""0
+-- the socket of a parent is found
+ready
+from the worker /b
+start
+0
 -- a loop of our own, that gives it one connection at a time
 /1 by hand
 /2 by hand
@@ -22,8 +25,6 @@ closed
 the task was cancelled
 the page ended
 ["","",true]
--- processes that have enough let the others go first
-6 pages, shared
 -- who says nothing, and who does not read
 "" in time
 cut

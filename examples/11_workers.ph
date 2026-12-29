@@ -1,10 +1,10 @@
 // A parent that listens and accepts nothing, and its workers, that take the connections by themselves: as many as it takes, each with some threads.
 //     ph examples/11_workers.ph 8080 [most] [seconds that a worker stays without work]
-// They talk in lines, on stdin and stdout, in the way of ooth: v=1 event=ready|start|end|stop. So the workers of this file can run under ooth too.
+// They talk in lines, on stdin and stdout: v=1 event=ready|start|end|stop. All of it is written here, the language knows nothing about it.
 
 fn line($event, $more = "") => sprintf("v=1 event=%s ts=%d000%s\n", $event, (int)(microtime(true) * 1e6), $more);
 
-// ---- a worker, by hand. http_serve(8080, fn($req) { page($req); }) alone does all this: it finds the socket of its parent, takes as many threads as they are worth and says the same lines
+// ---- a worker, by hand. For a program that does not talk with its parent http_serve(8080, fn($req) { page($req); }) is enough: it finds the socket and takes as many threads as they are worth
 
 fn page($req) { // what the program does. Here: a page that takes some time
     $id = bin2hex(random_bytes(6)); $began = hrtime(true);
