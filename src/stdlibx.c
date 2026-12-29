@@ -1670,7 +1670,7 @@ typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
 #else
 typedef uv_poll_t Look;
 #endif
-typedef struct Eye { Look p; PhJob j; struct Eye *next, *in_door; Door *d; struct Site *site; _Atomic u64 asked, pages; bool only; } Eye; // site: that takes all the connections; the pages that were asked, and those it has made. A thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
+typedef struct Eye { Look p; PhJob j; struct Eye *next, *in_door; Door *d; struct Site *site; _Atomic u64 pages; _Atomic double spent; bool only; } Eye; // site: that takes all the connections; the pages it has made, and how long who asked has waited for them. A thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
 static void door_less(Door *d) { // with the lock, that it leaves
     bool over = d->closed && !d->eyes;
     if (over && d->fd != NO_SOCKET) { sock_close(d->fd); d->fd = NO_SOCKET; }
@@ -2154,7 +2154,7 @@ static Value page_flush(Th *th, Http *h) { // flush(): the answer goes in pieces
 // A site is what one thread makes of a socket: it takes its connections, reads the requests, and calls a function for each, in a coroutine and with $globals of its own. What
 // that writes is the answer. The others that have the same socket, threads or processes, do the same by themselves: a connection stays where it was accepted.
 typedef struct Help { Far f; struct Site *site; } Help; // another thread that does it because we asked
-typedef struct { u32 threads; i64 pages, line; double busy, at; } Load; // of a door: who takes its connections, what they have made, what they have still to make, the seconds that their loops were doing something
+typedef struct { u32 threads; u64 pages; double spent, busy, at; } Load; // of a door: who takes its connections, what they have made and how long each page took, in all, the seconds that their loops were doing something
 typedef struct Site {
     Th *th; Value of, fn, options; Box *globals; // of: the socket. globals: of who called, each page gets a copy
     size_t most; double wait;                 // of a request: how long its body can be; how much it can take to come, and the answer to go
@@ -2163,7 +2163,7 @@ typedef struct Site {
     bool over, now; u32 needs;                // over: no other connection will come. now: they do not even end what they have begun. needs: who else has this struct
     uv_timer_t *again, *tick;                 // again: when no connection could be accepted. tick: of site_tick
     u32 turn, shed;                           // shed: how many connections have to go to others
-    double every, was; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
+    double every, was, late, flat; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
 } Site;
 static const PhTicket nobody = {UINT32_MAX, 0};
 static uv_timer_t *timer_new(Th *th, void *x) { uv_timer_t *t = malloc(sizeof *t); uv_timer_init(uv(th), t); t->data = x; return t; }
@@ -2247,7 +2247,7 @@ static void http_told(Th *th, Task *t) { // the page is ready
         }
     }
     if (w->door && w->door->told) http_say(h, "end");
-    if (w->eye) atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed);
+    if (w->eye) { atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed); atomic_store_explicit(&w->eye->spent, w->eye->spent + ph_now() - h->began, memory_order_relaxed); }
     if (w->door && w->door->turn != w->turn) { w->turn = w->door->turn; w->shed = w->n / w->door->parts; }
     if (w->shed && h->keep && h->s->at == h->s->len) { w->shed--; h->last = true; }
     if (h->up || h->last) h->keep = false;
@@ -2272,8 +2272,8 @@ static void http_go(Th *th, Http *h) { // is the request here?
     drop(th, r);
     t->tell = http_told; t->x = h;
     h->at = PAGE;
-    if (w->door && w->door->told) { h->id = ++w->door->ids; h->began = ph_now(); http_say(h, "start"); }
-    if (w->eye) atomic_store_explicit(&w->eye->asked, w->eye->asked + 1, memory_order_relaxed);
+    h->began = ph_now();
+    if (w->door && w->door->told) { h->id = ++w->door->ids; http_say(h, "start"); }
     *th->last = t;
     th->last = &t->next;
     if (w->tick && !uv_is_active((uv_handle_t *)w->tick)) site_look(w);
@@ -2325,20 +2325,19 @@ static void site_tell(Th *th, Task *t) { // who called was cancelled
     if (w->eye) door_leave(w->door, th); else site_over(th, w);
 }
 
-// ---- How many threads. One more is worth it only if the loops compute nearly all the time: requests that wait cost nothing, however many. Then it is a trial: if the pages in a
-// second do not grow the new ones go away, and the next trial is later. It goes by 1, 2, 4... while it is worth it. When the pages are few because few are asked, and not because
-// they wait for each other or for something outside, what counts is how many there would be if no loop ever slept.
+// ---- How many threads. One more is worth it only if the loops compute nearly all the time: requests that wait cost nothing, however many. Then it is a trial: the new ones stay if
+// there are more pages in a second, or as many, but each a good deal sooner, by a millisecond or more. If not they go away, and the next trial is later, unless more pages than then are made. It goes by 1, 2, 4...
+// while it is worth it. So it stops by itself where pages wait for each other, or for something outside, and where the processors are over.
 static Load door_load(Door *d) {
     Load a = {.at = ph_now()};
     pthread_mutex_lock(&d->lock);
     for (Eye *e = d->all; e; e = e->in_door) {
         double since = atomic_load_explicit(&e->j.th->asleep, memory_order_relaxed);
         a.threads++;
-        a.pages += (i64)atomic_load_explicit(&e->pages, memory_order_relaxed); a.line += (i64)atomic_load_explicit(&e->asked, memory_order_relaxed);
+        a.pages += atomic_load_explicit(&e->pages, memory_order_relaxed); a.spent += atomic_load_explicit(&e->spent, memory_order_relaxed);
         a.busy += a.at - atomic_load_explicit(&e->j.th->slept, memory_order_relaxed) - (since ? a.at - since : 0);
     }
     pthread_mutex_unlock(&d->lock);
-    a.line -= a.pages;
     return a;
 }
 static bool room_left(void) { // a tenth of the memory, or of what we are given
@@ -2375,20 +2374,22 @@ static void site_tick(uv_timer_t *t) { // a window has passed
     Load a = w->from, b = door_load(w->door);
     u32 n = w->nhelp + 1, less = 0;
     bool still = a.threads == n && b.threads == n; // nobody came or went in the middle
-    double time = b.at - a.at, busy = (b.busy - a.busy) / time / n, can = (double)(b.pages - a.pages) / time / (b.line > n ? 1 : busy > 0.001 ? busy : 0.001);
+    double time = b.at - a.at, busy = (b.busy - a.busy) / time / n, pages = (double)(b.pages - a.pages), rate = pages / time, late = pages > 0 ? (b.spent - a.spent) / pages : 0;
     if (still && w->was && b.pages - a.pages < 20 && time < w->every * 8) return; // too few to tell: it goes on
     w->from = b;
     if (!still) return;
     if (w->was) {
-        if (can < w->was * (1 + 0.3 * w->fresh / (n - w->fresh))) { less = w->fresh; w->fresh = 0; w->hold = w->pause; w->pause = w->pause < 128 ? w->pause * 2 : 256; } else w->pause = 4;
+        if (rate > w->was * (1 + 0.3 * w->fresh / (n - w->fresh)) || (rate > w->was * 0.95 && late < w->late * 0.7 && w->late - late > 0.001)) w->pause = 4;
+        else { less = w->fresh; w->fresh = 0; w->flat = w->was; w->hold = w->pause; w->pause = w->pause < 128 ? w->pause * 2 : 256; }
         w->was = 0;
     } else if (busy > 0.8 && n < w->threads && room_left()) {
         w->calm = 0;
-        if (w->hold) { w->hold--; return; }
+        if (w->hold && rate < w->flat * 1.2) { w->hold--; return; }
+        w->hold = 0;
         w->fresh = w->fresh ? w->fresh * 2 : 1;
         if (w->fresh > w->threads - n) w->fresh = w->threads - n;
         for (u32 i = 0; i < w->fresh; i++) if (site_help(w->th, w, false)) { w->threads = n; return; }
-        w->was = can;
+        w->was = rate; w->late = late;
         w->door->parts = (n + w->fresh) / w->fresh; w->door->turn++; // the connections that are open would never go there: each site closes one in parts, after an answer, and who had it opens a new one
     } else if (n > 1 && busy * n / (n - 1) < 0.5) { if (++w->calm > 4) { less = 1; w->calm = w->fresh = 0; } } else w->calm = 0;
     while (less--) { Help *a = w->help[--w->nhelp]; door_leave(w->door, atomic_load(&a->f.on)); }
