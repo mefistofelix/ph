@@ -72,6 +72,8 @@ static void *mem(Th *th, void *p, size_t size) {
     return p;
 }
 static void unmem(Th *th, void *p) { if (p) { th->live--; free(p); } }
+static void *keep(Th *th, size_t size);
+#define WIDEN(th, p, n) do { if (!((n) & ((n) - 1))) { void *q_ = keep(th, ((n) ? (n) * 2 : 1) * sizeof *(p)); if (n) memcpy(q_, p, (n) * sizeof *(p)); __atomic_store_n(&(p), q_, __ATOMIC_RELEASE); } } while (0) // of the program: who is reading the old one can go on
 #define GROW(th, p, n) (((n) & ((n) - 1)) ? (void)0 : (void)((p) = mem(th, p, ((n) ? (n) * 2 : 1) * sizeof *(p))))
 static void *keep(Th *th, size_t size) { // zeroed, lives as long as the VM
     GROW(th, th->own, th->nown);
@@ -87,6 +89,7 @@ enum { SMALL = 320 }; // up to a list of 16 elements
 static void *take(Th *th, size_t size) {
     if (size > SMALL) return mem(th, NULL, size);
     Room **spare = th->spare + (size + 15) / 16, *p = *spare;
+    if (!p && atomic_load_explicit(th->vm->spare + (size + 15) / 16, memory_order_relaxed)) p = atomic_exchange(th->vm->spare + (size + 15) / 16, NULL);
     if (!p) { // many at once: they are near each other, in order, and the next ones are taken without coming here
         enum { MANY = 1 << 14 };
         GROW(th, th->own, th->nown);
@@ -105,6 +108,14 @@ static void give(Th *th, void *p, size_t size) {
     th->spare[(size + 15) / 16] = b;
     th->live--;
 }
+static void give_all(Th *th, void *p, size_t size) { // of a value that other threads had. If one always makes them and another always ends them, it is the first that needs the memory
+    if (size > SMALL) { unmem(th, p); return; }
+    Room *b = p, *_Atomic *spare = th->vm->spare + (size + 15) / 16;
+    b->next = atomic_load(spare);
+    while (!atomic_compare_exchange_weak(spare, &b->next, b)) {} // they are taken all together: the first one cannot come back meanwhile
+    th->live--;
+}
+typedef void Give(Th *, void *, size_t);
 INL void put(char *d, const char *s, size_t n) { // memcpy without the call for short text
     if (n > 16) memcpy(d, s, n);
     else if (n >= 8) { u64 a, b; memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8); memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8); }
@@ -120,12 +131,13 @@ static void task_drop(Th *th, Task *t);
 static void unname(Th *th, Names *k) {
     if (!rc_down(&k->rc)) return;
     for (u32 i = 0; i < k->n; i++) drop(th, STR(k->k[i]));
-    give(th, k, sizeof *k);
+    (k->rc ? give_all : give)(th, k, sizeof *k);
 }
 API void ph_up(u32 *rc) { __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED); }
 API bool ph_down(u32 *rc) { return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == SHARED; }
 API void ph_free(Th *th, Value v) {
-    if (v.t == T_STR) { give(th, v.s, STR_SIZE(v.s->cap)); return; }
+    Give *back = *v.rc ? give_all : give;
+    if (v.t == T_STR) { back(th, v.s, STR_SIZE(v.s->cap)); return; }
     if (v.t == T_MEM) { mem_free(th, v.m); return; }
     if (v.t == T_ARR) {
         Arr *a = v.a;
@@ -133,7 +145,7 @@ API void ph_free(Th *th, Value v) {
             drop(th, a->h ? ENTRY(a)[i].v : a->v[i]);
             if (a->h && ENTRY(a)[i].k) drop(th, STR(ENTRY(a)[i].k));
         }
-        if (a->v != FIRST(a)) give(th, a->v, a->cap * ARR_UNIT(a));
+        if (a->v != FIRST(a)) back(th, a->v, a->cap * ARR_UNIT(a));
         if (a->names) unname(th, a->names);
         give(th, a, ARR_SIZE(a->room));
         return;
@@ -542,10 +554,11 @@ static const u8 base_op[] = {OPS(X, XK) L_C, L_SELF, L_AGAIN, L_CAST}; // withou
 #undef XK
 #define TYPE(p) INT((i64)(intptr_t)(p))
 
+static void names_lock(Th *th, bool on); // while it runs: of who adds functions or types to the program, or looks for them by name
 static Type *type_new(Th *th, const char *name, u8 kind) {
     Type *t = keep(th, sizeof *t);
     *t = (Type){.name = name, .kind = kind, .id = th->vm->ntypes, .known = kind == K_FILE};
-    GROW(th, th->vm->types, th->vm->ntypes);
+    WIDEN(th, th->vm->types, th->vm->ntypes);
     return th->vm->types[th->vm->ntypes++] = t;
 }
 static Value *type_method(Type *t, Str *name, int depth) { // the type itself, then its list in order
@@ -582,7 +595,7 @@ static void mem_free(Th *th, Mem *m) {
     if (m->type->end) m->type->end(th, THING(MEM(m)));
     mem_values(th, m->data, m->type->ct, false);
     drop(th, m->extra);
-    give(th, m, MEM_SIZE(m->type->ct));
+    (m->rc ? give_all : give)(th, m, MEM_SIZE(m->type->ct));
 }
 static Mem *mem_copy(Th *th, u8 *p, Type *type, Value extra) {
     Mem *m = mem_new(th, type);
@@ -594,10 +607,14 @@ static Mem *mem_copy(Th *th, u8 *p, Type *type, Value extra) {
 // ---- Things of C: a database, a connection, a document. The value holds what a library made. Who copies it has the same one, and it ends when nobody
 // has it. Its methods are in the tables of the library, "PDO.exec". each: the array that foreach goes through, or an error with th->failed.
 [[maybe_unused]] static Type *thing_type(Th *th, const char *name, void (*end)(Th *, void *), Value (*each)(Th *, void *)) {
+    names_lock(th, true);
+    for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->end == end) { Type *t = th->vm->types[i]; names_lock(th, false); return t; } // another thread made it
     Type *t = type_new(th, name, K_MEMORY);
-    t->known = true; t->end = end; t->each = each;
+    t->known = true; t->each = each;
     t->ct = keep(th, sizeof(Ctype));
     *t->ct = (Ctype){.name = name, .shape = t->id + 1, .kind = C_STRUCT, .size = sizeof(void *), .align = sizeof(void *), .any = true, .type = t};
+    t->end = end;
+    names_lock(th, false);
     return t;
 }
 [[maybe_unused]] static Value thing(Th *th, Type *t, void *p) { Value v = MEM(mem_new(th, t)); THING(v) = p; return v; }
@@ -766,7 +783,11 @@ API int ph_method(Th *th, Ins *pc, Value *base, Value *name) {
     Type *t = type_of(base + 2), *any = t ? t : th->vm->base[base[2].t];
     Found *known = found(th, any, name->s, base[2].t);
     bool hit = known->type == any && known->name == name->s && known->kind == base[2].t;
+    names_lock(th, true);
     Value *f = hit ? NULL : method_of(th, base + 2, name->s);
+    if (!f && t && t->end) f = std_method(th, t, name->s->s);
+    Clo *m = f && f->t == T_FN ? f->f : NULL;
+    names_lock(th, false);
     if (!f && base[2].t == T_ARR && ((f = named(base + 2, name)) || (f = arr_at(base[2].a, str_hash(name->s), name->s))) && f->t == T_FN && f->f->fn->c) { // $lib.f(): no $this
         *known = (Found){any, name->s, NULL, base[2].t}; // no such method
         adopt(th, base[2].a, f, name->s);
@@ -774,11 +795,10 @@ API int ph_method(Th *th, Ins *pc, Value *base, Value *name) {
         set(th, base + 2, (Value){.t = T_UNDEF});
         return 1;
     }
-    if (!f && t && t->end) f = std_method(th, t, name->s->s);
-    if (!f || f->t != T_FN) return THROW("Error", "%s has no method %s", t ? t->name : type_names[base[2].t], name->s->s);
-    *known = (Found){any, name->s, f->f, base[2].t}; // forgotten when a file adds names
-    base[0] = *f; // not counted: methods are never freed
-    return !(f->f->fn->refs & 1);
+    if (!m) return THROW("Error", "%s has no method %s", t ? t->name : type_names[base[2].t], name->s->s);
+    *known = (Found){any, name->s, m, base[2].t}; // forgotten when a file adds names
+    base[0] = FN(m); // not counted: methods are never freed
+    return !(m->fn->refs & 1);
 }
 
 // ---------------------------------------------------------------------------------- slow paths
@@ -1593,6 +1613,7 @@ struct Task {
     Box *globals; Echo *out;
     Ccall *call;                      // of C, on another thread. Until it returns nothing can be thrown here
     struct Asked *asked;              // who called this function from another thread, and waits for its value
+    struct Far *there;                 // it stands for a function of ph on another thread
     double until, timer;              // until when it waits, negative: no limit. When its timer rings, 0: it has none
 };
 struct Timer { double at; u32 slot, id; }; // a task has one, that is not taken back when it stops waiting: if it rings too early it is set again
@@ -1702,10 +1723,12 @@ static bool co_late(Th *th) { // is there an error for who runs? It goes in th->
     return true;
 }
 static Box *co_globals(Th *th) { return th->now ? th->now->globals : th->home; }
+static void far_stop(struct Far *a);
 static void hurt(Th *th, Task *t, Value err) { // an error from outside is thrown where it waits, or the next time it does
     if (t->over && !t->failed) { drop(th, t->value); t->value = err; t->failed = true; kids_cancel(th, t); return; }
     if (t->over || t->late.t) { drop(th, err); return; }
     if (!t->waits || t->call) { t->late = err; return; }
+    if (t->on && t->on->there) { t->late = err; far_stop(t->on->there); return; } // that ends first, as a child does
     if (t->on) {
         Task *on = t->on, **w = &on->waiters;
         while (*w != t) w = &(*w)->next;
@@ -1968,7 +1991,7 @@ typedef struct {                             // something else that has a loop. 
     void (*wait)(void *x, PhFd *fd, int n);  // of a GUI: sleeps in its loop, for its events and for these
     void *x;
 } PhLoop;
-typedef struct { enum { PH_NULL, PH_BOOL, PH_INT, PH_FLOAT, PH_CALL, PH_JOB, PH_TEXT, PH_ERROR } type; union { i64 i; double d; }; const char *s; size_t len; } PhValue; // text and errors are copied. PH_CALL: see Asked. PH_JOB: see ph_job()
+typedef struct { enum { PH_NULL, PH_BOOL, PH_INT, PH_FLOAT, PH_CALL, PH_JOB, PH_STOP, PH_TEXT, PH_ERROR } type; union { i64 i; double d; }; const char *s; size_t len; } PhValue; // text and errors are copied. PH_CALL: see Asked. PH_JOB: see ph_job(). PH_STOP: see Far
 typedef struct Done { struct Done *next; PhTicket who; PhValue v; } Done; // the text comes after
 typedef struct Work { struct Work *next; void (*f)(void *x); void *x; } Work; // for another thread
 struct Sys {
@@ -1976,10 +1999,15 @@ struct Sys {
     double until;                            // what the timer is set to. Negative: it is not
     _Atomic(Done *) in;                      // what happened, the last one first
     PhLoop *lib, gui; u32 nlib;
-    pthread_t thread[64]; u32 nthreads, idle; // threads for what blocks: made when they are needed. They never run ph code
-    pthread_mutex_t lock; pthread_cond_t more; // for what follows
-    Work *work, **last; u32 nwork; bool quit;
 };
+typedef struct Pool { // all the threads but the first, for calls that block and for functions of ph. Made when one is needed and no other is free; one that has nothing to do for REST seconds goes away
+    pthread_mutex_t lock; pthread_cond_t more, gone; // for what follows
+    Work *work, **last; u32 nwork, idle, threads, most; bool quit;
+    Th *all, *free;                          // of those that ran ph. Who ends leaves its own to the next one, with the loop and the memory: other threads may have values from there
+    pthread_mutex_t names;                   // see names_lock
+} Pool;
+enum { REST = 10 };
+static void names_lock(Th *th, bool on) { if (on) pthread_mutex_lock(&th->vm->pool->names); else pthread_mutex_unlock(&th->vm->pool->names); }
 
 #ifdef _WIN32
 static double ph_now(void) { LARGE_INTEGER a, b; QueryPerformanceCounter(&a); QueryPerformanceFrequency(&b); return (double)a.QuadPart / (double)b.QuadPart; }
@@ -2017,12 +2045,15 @@ static void os_timer(Sys *s, double after) {
 static void os_wait(void *x, PhFd *fd, int n) { struct epoll_event e[16]; epoll_wait(*fd, e, 16, -1); }
 #endif
 #endif
-static void *os_thread(void *x) {
-    Sys *s = x;
+static void *pool_thread(void *x) {
+    Pool *s = x;
     pthread_mutex_lock(&s->lock);
     for (Work *w;;) {
+        struct timespec until;
+        timespec_get(&until, TIME_UTC);
+        until.tv_sec += REST;
         s->idle++;
-        while (!s->work && !s->quit) pthread_cond_wait(&s->more, &s->lock);
+        while (!s->work && !s->quit && pthread_cond_timedwait(&s->more, &s->lock, &until) != ETIMEDOUT) {}
         s->idle--;
         if (!(w = s->work)) break;
         if (!(s->work = w->next)) s->last = &s->work;
@@ -2032,6 +2063,7 @@ static void *os_thread(void *x) {
         free(w);
         pthread_mutex_lock(&s->lock);
     }
+    if (!--s->threads) pthread_cond_signal(&s->gone);
     pthread_mutex_unlock(&s->lock);
     return NULL;
 }
@@ -2070,12 +2102,13 @@ static PhTicket ph_waits(Th *th, double seconds) { // in a native function, that
     if (!old) os_ring(th->sys); // once for all that is there
 }
 static void ph_work(Th *th, void (*f)(void *x), void *x) { // f(x) on another thread; at the end it calls ph_done
-    Sys *s = th->sys;
+    Pool *s = th->vm->pool;
     Work *w = malloc(sizeof *w);
     *w = (Work){NULL, f, x};
     pthread_mutex_lock(&s->lock);
     *s->last = w; s->last = &w->next;
-    if (++s->nwork > s->idle && s->nthreads < 64 && !pthread_create(s->thread + s->nthreads, NULL, os_thread, s)) s->nthreads++;
+    pthread_t t;
+    if (++s->nwork > s->idle && s->threads < s->most && !pthread_create(&t, NULL, pool_thread, s)) { s->threads++; pthread_detach(t); }
     pthread_cond_signal(&s->more);
     pthread_mutex_unlock(&s->lock);
 }
@@ -2197,10 +2230,107 @@ static void done_take(Th *th) {
         next = d->next;
         if (v->type == PH_CALL) back_start(th, (Asked *)(intptr_t)v->i);
         else if (v->type == PH_JOB) { PhJob *j = (PhJob *)(intptr_t)v->i; PhTicket who = j->who; ends(th, who, j->after(th, j)); }
+        else if (v->type == PH_STOP) { t = th->tasks[d->who.slot].t; if (t && t->id == d->who.turn) task_cancel(th, t); }
         else if (t) task_end(th, t, v->type == PH_ERROR ? error_new(th, "Error", "%.*s", (int)v->len, text) : v->type == PH_TEXT ? STR(str_new(th, text, v->len))
             : v->type == PH_FLOAT ? FLT(v->d) : v->type == PH_NULL ? NIL : v->type == PH_BOOL ? BOOL(v->i != 0) : INT(v->i), v->type == PH_ERROR);
         free(d);
     }
+}
+// ---- A function of ph on another thread, with a loop and coroutines of its own. Its arguments, and then its value, go from one to the other as they are,
+// not copied: they are marked as shared, see SHARED, and who writes in them gets a copy, as always.
+static const char *cross(Th *th, Value *v);
+static const char *cross_in(Th *th, u8 *p, Ctype *t) { // the values in a layout
+    if (!t->any) return NULL;
+    if (t->kind == C_ANY) return cross(th, (Value *)p);
+    const char *no = NULL;
+    for (u32 i = 0; i < t->n && !no; i++) { Part q = part(t, i); no = cross_in(th, p + q.off, q.t); }
+    return no;
+}
+static const char *cross(Th *th, Value *v) { // other threads will have it too, with what it holds. Or what cannot leave this one
+    if (v->t < T_STR || *v->rc >= SHARED) return NULL;
+    const char *no = NULL;
+    if (v->t == T_FN) {
+        if (v->f->fn == th->vm->task || v->f->fn == th->vm->done) return "a task";
+        for (u32 i = 0; i < v->f->n && !no; i++) no = cross(th, v->f->cap + i);
+    } else if (v->t == T_MEM) {
+        if (v->m->type->end && !v->m->type->shared) return v->m->type->name;
+        if (!v->m->type->end && !(no = cross_in(th, v->m->data, v->m->type->ct))) no = cross(th, &v->m->extra);
+    } else if (v->t == T_ARR) {
+        Names *k = v->a->names;
+        if (k && k->rc < SHARED) { for (u32 i = 0; i < k->n; i++) cross(th, &STR(k->k[i])); k->rc |= SHARED; }
+        for (u32 i = 0; i < v->a->n && !no; i++) {
+            if (v->a->h && ENTRY(v->a)[i].k) cross(th, &STR(ENTRY(v->a)[i].k));
+            no = cross(th, v->a->h ? &ENTRY(v->a)[i].v : v->a->v + i);
+        }
+    }
+    if (!no) *v->rc |= SHARED;
+    return no;
+}
+typedef struct Far { PhJob j; Value f, args, globals, r; bool failed; _Atomic bool stop; Th *_Atomic on; PhTicket who; } Far; // who: its task there, by id
+static void far_stop(Far *a) { // who waited for it was cancelled
+    atomic_store(&a->stop, true);
+    Th *on = atomic_load(&a->on);
+    if (on) ph_done(on, a->who, (PhValue){PH_STOP});
+}
+static Th *th_new(Vm *vm);
+static Value *names_get(Type *t, const char *name);
+static void ph_loop(Th *th);
+static Th *th_take(Vm *vm) {
+    Pool *s = vm->pool;
+    pthread_mutex_lock(&s->lock);
+    Th *th = s->free;
+    if (th) s->free = th->free;
+    pthread_mutex_unlock(&s->lock);
+    return th ? th : th_new(vm);
+}
+static void far_work(void *x) {
+    Far *a = x;
+    Vm *vm = a->j.th->vm;
+    Th *th = th_take(vm);
+    th->here = &here;
+    Box *own = take(th, sizeof *own);
+    *own = (Box){0, a->globals};
+    Task *t = co_call(th, names_get(vm->root, "_apart")->f, 2, (Value[]){a->f, a->args}, own, th->screen);
+    Value kept = task_value(th, t);
+    drop(th, a->f); drop(th, a->args);
+    a->who = (PhTicket){t->slot, t->id};
+    wake(th, t, NIL, false);
+    atomic_store(&a->on, th);
+    if (atomic_load(&a->stop)) task_cancel(th, t);
+    ph_loop(th);
+    atomic_store(&a->on, NULL);
+    a->r = copy(t->value); a->failed = t->failed; t->seen = true;
+    const char *no = cross(th, &a->r);
+    if (no) { drop(th, a->r); a->r = error_new(th, "TypeError", "runth: %s cannot leave its thread", no); a->failed = true; cross(th, &a->r); }
+    drop(th, kept);
+    finish(th);
+    pthread_mutex_lock(&vm->pool->lock);
+    th->free = vm->pool->free; vm->pool->free = th;
+    pthread_mutex_unlock(&vm->pool->lock);
+    ph_done(a->j.th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)a});
+}
+static Value far_after(Th *th, PhJob *j) {
+    Far *a = (Far *)j;
+    Task *t = task_at(th, j->who), *by = t ? t->waiters : NULL;
+    Value r = a->r;
+    th->failed = a->failed;
+    if (by && by->late.t) { drop(th, r); r = by->late; by->late = NIL; th->failed = true; }
+    free(a);
+    return r;
+}
+NATIVE(apart) { // what runth gave, called
+    Clo *c = (Clo *)(intptr_t)v[n].i;
+    Value args = ARR(arr_new(th)), globals = copy(c->cap[2]);
+    for (int i = 0; i < n; i++) arr_push(th, args.a, copy(v[i]));
+    const char *no = cross(th, c->cap + 1);
+    if (!no) no = cross(th, &args);
+    if (!no) no = cross(th, &globals);
+    if (no) { drop(th, args); drop(th, globals); RAISE("TypeError", "runth: %s cannot leave its thread", no); }
+    Far *a = malloc(sizeof *a);
+    *a = (Far){.j = {.after = far_after, .th = th, .who = ph_waits(th, -1)}, .f = copy(c->cap[1]), .args = args, .globals = globals};
+    task_at(th, a->j.who)->there = a;
+    ph_work(th, far_work, a);
+    return NIL;
 }
 typedef struct { Th *th; Value step, wait; } Added;
 static double added_step(void *x) {
@@ -2282,7 +2412,7 @@ static const PhDef natives[] = {
 #define N(name, min, max, gives, pure) {#name, n_##name, min, max, gives, pure}
     N(type, 1, 1, T_STR, true), N(clock, 0, 0, T_FLT, false), N(lib, 2, 2, T_UNDEF, true),
     N(cstr, 1, 2, T_STR, false), N(cget, 2, 2, T_UNDEF, false), N(cput, 2, 3, T_NULL, false), N(error, 2, 2, T_UNDEF, true),
-    {"{runco}", n_runco, 2, 3, T_UNDEF, false}, {"{runth}", n_runth, 1, 1, T_FN, true}, N(sleep, 1, 1, T_NULL, false), N(promise, 0, 0, T_UNDEF, false), {"Function.wait", n_task_wait, 1, 2, T_UNDEF, false},
+    {"{runco}", n_runco, 2, 3, T_UNDEF, false}, {"{runth}", n_runth, 1, 2, T_FN, true}, {"{apart}", n_apart, 0, 60, T_UNDEF, false}, N(sleep, 1, 1, T_NULL, false), N(promise, 0, 0, T_UNDEF, false), {"Function.wait", n_task_wait, 1, 2, T_UNDEF, false},
     {"Function.cancel", n_task_cancel, 1, 1, T_NULL, false}, {"{task}", n_task, 0, 0, T_UNDEF, false}, {"{done}", n_done, 0, 1, T_NULL, false}, {"loop.add", n_loop_add, 1, 1, T_NULL, false},
     {"{apply}", n_apply, 2, 2, T_UNDEF, false}, {"{array}", n_array, 1, 1, T_UNDEF, true}, {"{throw}", n_throw, 1, 1, T_NULL, true}, {"{unmatched}", n_unmatched, 1, 1, T_NULL, true},
 };
@@ -2299,6 +2429,7 @@ static Value native_dry(Th *th, const Fn *f, int n, Value *v) { // what a native
 static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none; } // in a dry run, all the functions of C
 // Functions that call ph code are written in ph: no C frame in between.
 static const char prelude[] =
+    "fn _apart($f, $args) => $f(...$args);\n"
     "fn suspend($f) { $p = promise(); $f($p[1]); return $p[0].wait() }\n"; // until $f, or who it gives its argument to, calls it
 
 static Value *names_get(Type *t, const char *name) { return arr_get(t->names.a, name); }
@@ -2343,14 +2474,14 @@ static void define(Th *th, Type *in, const char *name, Fn *f) { arr_put(th, writ
 static Fn *fn_new(Th *th, const char *name, const char *file) {
     Fn *f = mem(th, NULL, sizeof *f);
     *f = (Fn){.name = name, .file = file, .exact = 0xFFFF, .id = th->vm->nfns};
-    GROW(th, th->vm->fns, th->vm->nfns);
+    WIDEN(th, th->vm->fns, th->vm->nfns);
     return th->vm->fns[th->vm->nfns++] = f;
 }
 
 // --------------------------------------------------------------------------------------- lexer
 
 typedef struct Node Node;
-enum { N_LIT, N_VAR, N_REG, N_ARR, N_IDX, N_BIN, N_NOT, N_ASSIGN, N_INC, N_AND, N_OR, N_COAL, N_TERN, N_CALL, N_FN, N_ISSET,
+enum { N_LIT, N_VAR, N_REG, N_ARR, N_IDX, N_BIN, N_NOT, N_ASSIGN, N_INC, N_AND, N_OR, N_COAL, N_TERN, N_CALL, N_FN, N_NAME, N_ISSET,
        N_STATE, N_IS, N_UNIT, S_AS, S_EXPR, S_ECHO, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_RETURN, S_BREAK, S_CONTINUE, S_BLOCK, S_TRY, S_THROW, S_UNSET, S_SWITCH, N_MATCH, N_NAMED };
 // Children in a, b, c, d; lists linked by next. op: operation, variable slot or another integer.
 struct Node { u8 kind; bool post; int op; u32 line; Node *a, *b, *c, *d, *next; Value v; Fn *fn; const char *name; };
@@ -3340,9 +3471,10 @@ static Value n_lib(Th *th, int n, Value *v) {
     const char *name = v[0].t == T_STR ? v[0].s->s : "";
     void *lib = dry.on ? (void *)c_nothing : lib_open(name);
     if (!lib) RAISE("Error", "cannot load the library %s", name);
+    names_lock(th, true);
     if (text) {
         Unit u = {.file = "lib", .names = t = type_new(th, "lib", K_FILE)};
-        if (!header(th, &u, v[1].s->s, v[1].s->len)) RAISE("Error", "%s", th->msg);
+        if (!header(th, &u, v[1].s->s, v[1].s->len)) { names_lock(th, false); RAISE("Error", "%s", th->msg); }
     }
     Arr *a = arr_new(th), *from = t->names.t == T_ARR ? t->names.a : NULL;
     if (from) EACH(from, i, x) {
@@ -3352,6 +3484,7 @@ static Value n_lib(Th *th, int n, Value *v) {
         if (!at) {
             if (!text) continue; // headers describe more than each version of a library has
             drop(th, ARR(a));
+            names_lock(th, false);
             RAISE("Error", "%s has no function %s", *name ? name : "the program", f->name);
         }
         Fn *g = fn_new(th, f->name, f->file);
@@ -3361,6 +3494,7 @@ static Value n_lib(Th *th, int n, Value *v) {
         g->c->at = at;
         arr_put(th, a, f->name, FN(function_value(th, g)));
     }
+    names_lock(th, false);
     return ARR(a);
 }
 NATIVE(cstr) { // the text at an address that C returned
@@ -3392,9 +3526,19 @@ NATIVE(cput) { // writes there: a value of this type, or without one the bytes o
     th->failed = FAILED;
     return e;
 }
-NATIVE(runth) { // the same function of C, that runs on another thread
-    if (v[0].t != T_FN || !v[0].f->fn->c) RAISE("TypeError", "runth: expected a call of a function of C, like $lib.f()");
+NATIVE(runth) { // the same function, that runs on another thread. With what $globals, if it is of ph
+    if (v[0].t != T_FN) RAISE("TypeError", "runth: expected a function, got %s", type_names[v[0].t]);
+    if (n > 1 && v[1].t != T_ARR && v[1].t != T_NULL) RAISE("TypeError", "runth ... with: expected an array, got %s", type_names[v[1].t]);
     Fn *f = v[0].f->fn;
+    if (!f->c) {
+        if (f->refs) RAISE("ArgumentError", "runth: %s() has ref arguments, that cannot go to another thread", f->name);
+        Clo *c = mem(th, NULL, sizeof(Clo) + 3 * sizeof(Value));
+        *c = (Clo){.rc = 1, .n = 3, .fn = th->vm->apart};
+        c->cap[0] = INT((i64)(intptr_t)c); // what n_apart gets
+        c->cap[1] = copy(v[0]); c->cap[2] = n > 1 ? copy(v[1]) : NIL;
+        return FN(c);
+    }
+    names_lock(th, true);
     if (!f->c->twin) {
         Fn *g = fn_new(th, f->name, f->file);
         Csig *s = memcpy(keep(th, sizeof *s), f->c->sig, sizeof *s);
@@ -3403,6 +3547,7 @@ NATIVE(runth) { // the same function of C, that runs on another thread
         *g->c = (Cfn){f->c->at, s, true, NULL};
         f->c->twin = function_value(th, g);
     }
+    names_lock(th, false);
     return copy(FN(f->c->twin));
 }
 
@@ -3673,11 +3818,14 @@ static Node *runco(Parser *p) { // in a coroutine. After the word: [detached] a 
     if (!(p->nl && !p->depth) && eat_word(p, "with")) { n->b->next->next = node(p, S_EXPR, expr(p, 1), NULL); n->op = 3; }
     return n;
 }
-static Node *runth(Parser *p) { // the call that follows, on another thread: $c.f(1) becomes {runth}($c["f"])(1)
+static Node *runth(Parser *p) { // the call that follows, or fn() {...}, on another thread [with globals]: f(1) becomes {runth}(f)(1), $c.f(1) {runth}($c["f"])(1)
     Node *n = postfix(p);
-    if (n->kind != N_CALL || (n->name && !n->c)) fail(p, n->line, "runth: expected a call of a function of C, like $lib.f()");
+    if (n->kind == N_FN) { n = node(p, N_CALL, n, NULL); n->post = true; }
+    if (n->kind != N_CALL) fail(p, n->line, "runth: expected a call");
+    if (n->name && !n->c) { n->a = node(p, N_NAME, NULL, NULL); n->a->name = n->name; }
     Node *f = node(p, N_CALL, literal(p, copy(*names_get(p->th->vm->root, "{runth}"))), node(p, S_EXPR, n->c ? node(p, N_IDX, n->c, literal(p, copy(n->v))) : n->a, NULL));
     f->post = true; f->op = 1;
+    if (!(p->nl && !p->depth) && eat_word(p, "with")) { f->b->next = node(p, S_EXPR, expr(p, 1), NULL); f->op = 2; }
     n->a = f; n->c = NULL; n->name = NULL;
     return n;
 }
@@ -4672,6 +4820,12 @@ static u32 ex(Gen *g, Node *n, int dst) {
         emit(g, O_MOV_K, d, 0, constant(g, copy(*f)));
         break;
     }
+    case N_NAME: { // a function, as a value
+        Value *f = find(g->p, n->name);
+        if (!f || f->t != T_FN) fail(g->p, n->line, "function %s does not exist", n->name);
+        emit(g, O_MOV_K, d, 0, constant(g, copy(*f)));
+        break;
+    }
     case N_CALL: {
         u32 fr = 0; k = 0;
         if (n->d) place_args(g, n);
@@ -5639,10 +5793,13 @@ static Value *std_method(Th *th, Type *t, const char *name) { // of a thing of C
     return NULL;
 }
 static Clo *fn_called(Th *th, const char *name) { // a function given by its name, as a text
+    names_lock(th, true);
     Value *v = names_get(th->vm->root, name);
     if (!v) v = std_get(th, name);
     for (u32 i = 0; i < th->vm->nunits && !v; i++) v = names_get(th->vm->units[i]->names, name);
-    return v && v->t == T_FN ? v->f : NULL;
+    Clo *f = v && v->t == T_FN ? v->f : NULL;
+    names_lock(th, false);
+    return f;
 }
 static bool std_as(Th *th, u32 kinds, Value *v) { // converts as PHP does
     enum { I = 1 << T_INT, F = 1 << T_FLT, S = 1 << T_STR, B = 1 << T_BOOL };
@@ -5717,7 +5874,7 @@ static Unit *unit_load(Th *th, const char *file, bool loose) { // NULL: message 
     if (!src) { snprintf(th->msg, sizeof th->msg, "ph: cannot open %s", file); return NULL; }
     Unit *u = keep(th, sizeof *u);
     *u = (Unit){.file = file, .names = type_new(th, file, K_FILE), .loose = loose};
-    GROW(th, th->vm->units, th->vm->nunits);
+    WIDEN(th, th->vm->units, th->vm->nunits);
     th->vm->units[th->vm->nunits++] = u;
     bool ok = n > 2 && !strcmp(file + n - 2, ".h") ? header(th, u, src, len) : load(th, u, src, len, n > 6 && !strcmp(file + n - 6, ".phtml"));
     free(src);
@@ -5813,99 +5970,121 @@ static void ph_def(Th *th, PhDef d) { // a function made in C
 }
 static Fn *ph_load(Th *th, const char *file) { Unit *u = unit_load(th, path_from(th, "", file), false); return u && u->main ? u->main->fn : NULL; } // NULL: message in th->msg
 static void ph_start(Th *th, Fn *f) { wake(th, co_new(th, &(Clo){.fn = f}, STACK, th->home, th->screen), NIL, false); } // the program: it goes on with ph_run or ph_loop
-static Th *ph_new(void) {
-#ifdef _WIN32
-    _setmode(_fileno(stdout), _O_BINARY);
-    _setmode(_fileno(stderr), _O_BINARY);
-#endif
+static Th *th_new(Vm *vm) { // for a thread that is going to run ph
     Th *th = calloc(1, sizeof *th);
-    th->vm = calloc(1, sizeof *th->vm);
+    th->vm = vm;
     th->halt = (Ins){.fn = i_HALT, .op = O_HALT};
     th->last = &th->ready;
     th->sys = calloc(1, sizeof *th->sys);
     th->sys->until = -1;
     os_new(th->sys);
-    th->sys->last = &th->sys->work;
-    pthread_mutex_init(&th->sys->lock, NULL); pthread_cond_init(&th->sys->more, NULL);
     th->here = &here;
     ph_add(th, (PhLoop){.wait = os_wait});
     th->out = th->screen = out_new(th, NULL);
-    th->vm->root = type_new(th, "ph", K_FILE);
     GROW(th, th->state, th->nstate);
     th->state[th->nstate++] = NIL;
     th->globals = th->home = take(th, sizeof(Box));
     *th->home = (Box){1, NIL};
-    arr_put(th, writable(th, &th->vm->root->names), "$globals", INT(0));
+    pthread_mutex_lock(&vm->pool->lock);
+    th->next = vm->pool->all; vm->pool->all = th;
+    pthread_mutex_unlock(&vm->pool->lock);
+    return th;
+}
+static Th *ph_new(void) { // a program without functions, yet, and its first thread
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
+    Vm *vm = calloc(1, sizeof *vm);
+    Pool *s = vm->pool = calloc(1, sizeof *s);
+    s->last = &s->work;
+    s->most = 256;
+    pthread_mutexattr_t again;
+    pthread_mutexattr_init(&again);
+    pthread_mutexattr_settype(&again, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s->names, &again); pthread_mutexattr_destroy(&again);
+    pthread_mutex_init(&s->lock, NULL); pthread_cond_init(&s->more, NULL); pthread_cond_init(&s->gone, NULL);
+    Th *th = th_new(vm);
+    vm->root = type_new(th, "ph", K_FILE);
+    arr_put(th, writable(th, &vm->root->names), "$globals", INT(0));
     static const char *const base[] = {"Null", "Bool", "Int", "Float", NULL, "Str", "Array", "Function"};
     for (u32 i = 0; i < sizeof base / sizeof *base; i++) if (base[i]) {
-        th->vm->base[i] = type_new(th, base[i], K_TYPE);
-        th->vm->base[i]->known = true;
-        arr_put(th, writable(th, &th->vm->root->names), base[i], TYPE(th->vm->base[i]));
+        vm->base[i] = type_new(th, base[i], K_TYPE);
+        vm->base[i]->known = true;
+        arr_put(th, writable(th, &vm->root->names), base[i], TYPE(vm->base[i]));
     }
     for (u32 i = 0; i < sizeof natives / sizeof *natives; i++) ph_def(th, natives[i]);
-    th->vm->task = names_get(th->vm->root, "{task}")->f->fn;
-    th->vm->done = names_get(th->vm->root, "{done}")->f->fn;
-    th->vm->apply = names_get(th->vm->root, "{apply}")->f->fn;
+    vm->task = names_get(vm->root, "{task}")->f->fn;
+    vm->done = names_get(vm->root, "{done}")->f->fn;
+    vm->apply = names_get(vm->root, "{apply}")->f->fn;
+    vm->apart = names_get(vm->root, "{apart}")->f->fn;
     Unit *u = keep(th, sizeof *u);
-    *u = (Unit){.file = "prelude", .names = th->vm->root};
+    *u = (Unit){.file = "prelude", .names = vm->root};
     if (!load(th, u, prelude, sizeof prelude - 1, false)) { fputs(th->msg, stderr); exit(70); }
     return th;
 }
-static i64 ph_end(Th *th) { // returns the blocks left: zero if the reference counts are right
+static void th_end(Th *th) { // what a thread had, but for the memory: other values may be there
     drop(th, th->err);
     drop(th, th->cell);
     drop(th, th->kept);
-    Sys *s = th->sys;
     backs_left(th, true);
-    done_take(th); // who asked something gets zero, and goes on
-    pthread_mutex_lock(&s->lock);
-    s->quit = true;
-    pthread_cond_broadcast(&s->more);
-    pthread_mutex_unlock(&s->lock);
-    for (u32 i = 0; i < s->nthreads; i++) pthread_join(s->thread[i], NULL);
-    pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->more);
+    done_take(th); // who asked something gets zero, and goes on; the jobs that nobody waited for
     box_drop(th, th->home);
     for (Value *p; (p = th->unused); unmem(th, p)) th->unused = (Value *)(intptr_t)p->i;
     if (th->sheet) drop(th, STR(th->sheet));
     for (u32 i = 0; i < th->nstate; i++) drop(th, th->state[i]);
     unmem(th, th->state);
-    done_take(th); // the jobs that nobody waited for
 #ifdef PH_X
     stdx_end(th);
 #endif
     out_drop(th, th->screen);
     unmem(th, th->tasks);
     unmem(th, th->timers);
-    unmem(th, s->lib);
-    os_free(s);
-    free(s);
+    unmem(th, th->sys->lib);
+    os_free(th->sys);
+    free(th->sys);
     for (u32 i = 0; i < 64; i++) if (th->names[i]) unname(th, th->names[i]);
+    unmem(th, th->stack);
+}
+static i64 ph_end(Th *th) { // returns the blocks left: zero if the reference counts are right
+    Vm *vm = th->vm;
+    Pool *s = vm->pool;
+    backs_left(th, true);
+    done_take(th); // or a thread would wait for us
+    pthread_mutex_lock(&s->lock);
+    s->quit = true;
+    pthread_cond_broadcast(&s->more);
+    while (s->threads) pthread_cond_wait(&s->gone, &s->lock);
+    pthread_mutex_unlock(&s->lock);
+    for (Th *t = s->all; t; t = t->next) th_end(t);
     for (int end = 0; end < 2; end++) { // the program
-        fix_fns(th->vm, 0, end);
-        for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->names.t) fix_in(th->vm->types[i]->names.a, end);
-        for (u32 i = 0; i < th->vm->nheld; i++) fix_names(th->vm->held[i], end);
+        fix_fns(vm, 0, end);
+        for (u32 i = 0; i < vm->ntypes; i++) if (vm->types[i]->names.t) fix_in(vm->types[i]->names.a, end);
+        for (u32 i = 0; i < vm->nheld; i++) fix_names(vm->held[i], end);
     }
-    for (u32 i = 0; i < th->vm->nfns; i++) {
-        Fn *f = th->vm->fns[i];
+    for (u32 i = 0; i < vm->nfns; i++) {
+        Fn *f = vm->fns[i];
         for (u32 j = 0; j < f->nk; j++) drop(th, f->k[j]);
         for (u32 j = 0; j < f->nparams && f->params; j++) drop(th, f->params[j].def);
         unmem(th, f->k); unmem(th, f->code); unmem(th, f->line); unmem(th, f->cap); unmem(th, f->tries);
         free(f->loops); free(f->base);
         unmem(th, f);
     }
-    for (u32 i = 0; i < th->vm->ntypes; i++) { drop(th, th->vm->types[i]->names); unmem(th, th->vm->types[i]->list); }
-    drop(th, th->vm->words);
-    for (u32 i = 0; i < th->vm->nheld; i++) unname(th, th->vm->held[i]);
-    unmem(th, th->vm->held);
-    unmem(th, th->vm->types);
-    unmem(th, th->vm->units);
-    for (u32 i = 0; i < th->nown; i++) unmem(th, th->own[i]);
-    unmem(th, th->own);
-    unmem(th, th->vm->fns);
-    unmem(th, th->stack);
-    i64 live = th->live;
-    free(th->vm);
-    free(th);
+    for (u32 i = 0; i < vm->ntypes; i++) { drop(th, vm->types[i]->names); unmem(th, vm->types[i]->list); }
+    drop(th, vm->words);
+    for (u32 i = 0; i < vm->nheld; i++) unname(th, vm->held[i]);
+    unmem(th, vm->held);
+    i64 live = 0;
+    for (Th *t = s->all, *next; t; t = next) {
+        next = t->next;
+        for (u32 i = 0; i < t->nown; i++) unmem(t, t->own[i]);
+        unmem(t, t->own);
+        live += t->live;
+        free(t);
+    }
+    pthread_mutex_destroy(&s->lock); pthread_mutex_destroy(&s->names); pthread_cond_destroy(&s->more); pthread_cond_destroy(&s->gone);
+    free(s);
+    free(vm);
     return live;
 }
 static void dump(Th *th) {

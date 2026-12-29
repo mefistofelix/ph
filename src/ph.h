@@ -80,7 +80,7 @@ struct Type {
     Value names;         // methods, or for a file everything it defines: functions, types as TYPE(), states as "$name"
     Type **list; u32 nlist;
     Ctype *ct;    // null: no layout
-    void (*end)(Th *, void *); Value (*each)(Th *, void *); // of a thing of C, see thing()
+    void (*end)(Th *, void *); Value (*each)(Th *, void *); bool shared; // of a thing of C, see thing()
 };
 enum { SLOTS = 40 };
 
@@ -167,10 +167,12 @@ struct Vm {
     Fn **fns; u32 nfns;
     Type *root;             // names that every file sees
     Type *base[T_MEM + 1];  // types of the values without one. The last is null
-    Fn *task, *done, *apply; // of the functions that stand for a task, for the end of a promise, and for a call with ...
+    Fn *task, *done, *apply, *apart; // of the functions that stand for a task, for the end of a promise, for a call with ... and for one on another thread
     Value words;            // the literal strings, as keys
     Names **held; u32 nheld; // those that compiled code compares with
     int code;               // of the process, when an error had nobody to go to
+    Room *_Atomic spare[21]; // blocks of values that had gone to other threads: see give_all
+    struct Pool *pool;      // its threads
 };
 struct Th {
     Value *r; Ins *pc;      // current frame; r is always up to date, pc only when an op returns 2
@@ -185,7 +187,7 @@ struct Th {
     // Up to here it is put back when C calls ph and returns: see inside
     u32 nstate;
     Value *state;           // the state variables of all files
-    Vm *vm;
+    Vm *vm; Th *next, *free; // next: of all those of the program. free: of those that no thread is using
     // from here on private to ph.c
     Found found[32]; // the last methods called
     void **own; u32 nown;   // blocks that live as long as the program
@@ -265,12 +267,12 @@ INL void dispose(Th *th, u32 *rc, u32 t) { // the same, where records often end
     Arr *a = (Arr *)rc;
     Mem *m = (Mem *)rc;
     size_t size = 0;
-    if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || (a->names->rc > 1 && a->names->rc < SHARED) || a->names->rc >= FOREVER)) {
+    if (t == T_ARR && !*rc && !a->h && a->v == FIRST(a) && (!a->names || (a->names->rc > 1 && a->names->rc < SHARED) || a->names->rc >= FOREVER)) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
         for (u32 i = 0; i < a->n; i++) release(th, a->v[i].rc, a->v[i].t);
         if (a->names) rc_down(&a->names->rc);
         size = ARR_SIZE(a->room);
-    } else if (t == T_MEM && m->extra.t == T_NULL && PLAIN(m->type->ct)) size = MEM_SIZE(m->type->ct);
+    } else if (t == T_MEM && !*rc && m->extra.t == T_NULL && PLAIN(m->type->ct)) size = MEM_SIZE(m->type->ct);
     if (size) {
         Room *b = (Room *)rc, **spare = th->spare + size / 16;
         b->next = *spare;

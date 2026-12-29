@@ -21,7 +21,7 @@ hello!
 11
 TypeError: int cannot be made from string
 Bad: from a thread 1
-TypeError: runth: expected a call of a function of C, like $lib.f()
+1
 Error
 27 21048000 6006[7007,1001,1001]
 20500

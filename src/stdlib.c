@@ -983,7 +983,7 @@ typedef struct { u32 h[8]; u32 k; void (*step)(u32 *h, const u8 *p); } Digest;
 static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 static void md5_step(u32 *h, const u8 *p) {
     static const u8 r[] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
-    static u32 k[64];
+    static _Thread_local u32 k[64];
     if (!k[63]) for (int i = 0; i < 64; i++) k[i] = (u32)(i64)(fabs(sin(i + 1)) * 4294967296.0);
     u32 w[16], a = h[0], b = h[1], c = h[2], d = h[3];
     memcpy(w, p, 64);
@@ -1005,7 +1005,7 @@ static void sha1_step(u32 *h, const u8 *p) {
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
 }
 static void sha256_step(u32 *h, const u8 *p) {
-    static u32 k[64];
+    static _Thread_local u32 k[64];
     if (!k[63]) for (u32 i = 2, j = 0; j < 64; i++) { bool prime = true; for (u32 q = 2; q * q <= i; q++) prime &= i % q != 0; if (prime) { double c = cbrt(i); k[j++] = (u32)((c - floor(c)) * 4294967296.0); } }
     u32 w[64], s[8];
     memcpy(s, h, 32);
