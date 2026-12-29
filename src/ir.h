@@ -18,6 +18,7 @@ typedef struct { u8 op, bits, flag, cls, n; short out, mark; Arg *a; const char 
 typedef struct { Inst *i; u16 n, text, order, preds; } Block; // text: a switch becomes many blocks, all with the number of the first
 typedef struct { Block *b; u32 nb, nv; } Code;
 typedef struct Ways { u64 way[3]; u32 set, many; u64 val[14]; } Ways; // of an instruction: the ways taken, the values of the loads worth guessing
+enum { SHUT = 191 }; // a way that no instruction has: it was seen, and it takes none
 static const char *ir_fns[O_COUNT];
 static u8 ir_cls[4096], ir_rare[4096]; // by number of metadata: the class of a load, the unlikely sides of a branch
 
@@ -288,7 +289,7 @@ static Code *ir_code(u32 op) { // of an operation, read the first time. NULL: wi
         ni++;
         b->n = (u16)(in + ni - b->i);
     }
-    if (nb > 128 || ni > 1000 || ways > 192) what = "size";
+    if (nb > 128 || ni > 1000 || ways > SHUT) what = "size";
     if (what) { if (getenv("PH_IRLOG")) fprintf(stderr, "ir: %s: %s at %.60s\n", op_names[op], what, where); done[op] = &bad; return NULL; }
     (void)text;
     Code *c = malloc(sizeof *c);
@@ -1330,7 +1331,7 @@ static void ir_way(u32 side, u32 bi, bool open) { // to another block of the sam
             while (p.np > p.own && p.path[p.np - 2] < head) p.np -= 2;
             if (p.np == p.own || p.path[p.np - 2] != head) { if (p.np + 2 > PATH) { ir_fail("too deep"); return; } p.path[p.np++] = head; p.path[p.np++] = 0; }
             if (++p.path[p.np - 1] > 64) {
-                if ((g.again = ir_guessing)) memset(ir_ways(a)->way, 0, sizeof(((Ways *)0)->way)); // who knows how long it is: then the region ends here
+                if ((g.again = ir_guessing)) { Ways *w = ir_ways(a); memset(w->way, 0, sizeof w->way); ir_went(w, SHUT); } // who knows how long it is: then the region ends here
                 ir_fail("a long loop in an operation");
                 return;
             }
