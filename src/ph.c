@@ -2276,6 +2276,9 @@ static void far_stop(Far *a) { // who waited for it was cancelled
     if (on) ph_done(on, a->who, (PhValue){PH_STOP});
 }
 static void line_tell(Th *th, struct Line *l);
+#ifdef PH_X
+static void doors_leave(Th *th);
+#endif
 static Th *th_new(Vm *vm);
 static Value *names_get(Type *t, const char *name);
 static void ph_loop(Th *th);
@@ -2308,6 +2311,9 @@ static void far_work(void *x) {
     if (no) { drop(th, a->r); a->r = error_new(th, "TypeError", "runth: %s cannot leave its thread", no); a->failed = true; cross(th, &a->r); }
     drop(th, kept);
     finish(th);
+#ifdef PH_X
+    doors_leave(th);
+#endif
     pthread_mutex_lock(&vm->pool->lock);
     th->free = vm->pool->free; vm->pool->free = th;
     pthread_mutex_unlock(&vm->pool->lock);
