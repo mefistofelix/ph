@@ -138,7 +138,7 @@ Zig as a language stays an option for new parts, since the compiler is already h
 
 ## Checks
 
-- `./test.sh aot`: every test in all three forms, compared with the expected output. A block not released is a failure.
+- `task test-aot`: every test in all three forms, compared with the expected output. A block not released is a failure.
 - A UBSan build ran the full test suite and sources cut at arbitrary points, without crashes.
 - AddressSanitizer, on Linux, **before the new optimizer and not repeated since**: the tests in all three forms, 240 random programs and about 700 cut sources, no errors. In
   the JIT the stencils are instrumented as well (`-Xclang -fsanitize=address -mllvm

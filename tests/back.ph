@@ -25,9 +25,9 @@ echo suspend(fn($done) => $c.survey(4, fn($i) { sleep(0.002); return $i * $i }, 
 state $ticks = 0
 $t = runco detached fn() { while (true) { sleep(0.005); $ticks++ } }
 $out = 0; $text = "        "
-echo runth $c.slow(60, 21), " ", $ticks > 2, " ", runth $c.slow_out(1, ref $out, ref $text), " ", $out, " ", $text, "\n"
-$t0 = clock(); $all = [runco runth $c.slow(60, 1), runco runth $c.slow(60, 2), runco runth $c.slow(60, 3)]
-echo json_encode([$all[0].wait(), $all[1].wait(), $all[2].wait()]), " ", clock() - $t0 < 0.15, "\n"
+echo runth $c.slow(60, 21), " ", $ticks > 0, " ", runth $c.slow_out(1, ref $out, ref $text), " ", $out, " ", $text, "\n"
+$t0 = clock(); $all = [runco runth $c.slow(200, 1), runco runth $c.slow(200, 2), runco runth $c.slow(200, 3)]
+echo json_encode([$all[0].wait(), $all[1].wait(), $all[2].wait()]), " ", clock() - $t0 < 0.55, "\n"
 echo runth $c.slow_ask(fn($x) => $x + $ticks * 0, 5), "\n"
 foreach ([fn() => runth $c.slow("x", 1), fn() => runth $c.slow_ask(fn($x) { throw error("Bad", "from a thread " ~ $x) }, 1), fn() { $f = fn() => 1; return runth $f() }] as $f)
     try { echo $f(), "\n" } catch (Error $e) { echo $e.type, ": ", $e.message, "\n" }

@@ -3,16 +3,19 @@
 # task aot -- file.ph out/name       -> native executable of a program; with --run it is run once first, to see the types of its loops
 # task test, task test-aot           -> the tests; the second one makes them native executables too
 #
-# Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The compiler and the sources of the libraries come the
-# first time they are needed, in tools/ and deps/. The build system of a library is never used: its files and its options are written here.
+# Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The rest comes the first time it is needed: curl or
+# wget, of the system, take hx; hx takes and unpacks the compiler, in tools/, and the sources of the libraries, in deps/. The build system of a library is never used: its files and its options are written here.
 version: '3'
 set: [errexit, nounset, pipefail]
 
 vars:
   ZIG_VERSION: 0.17.0-dev.2313+5b9147ed5
+  HX_VERSION: 1.0.24
+  HX_SHA256: '{{if eq OS "windows"}}600ad92f63e5773f362acf17d8787c7102498ec1bb870d522f6a702a6ad1f291{{else}}95b9735de2e34fb8d8ab8ff526e44eec57964dc93fb52a00887fc8855d95be95{{end}}'
   CPU: '{{if eq ARCH "amd64"}}x86_64{{else}}aarch64{{end}}'
   SYSTEM: '{{if eq OS "darwin"}}macos{{else}}{{OS}}{{end}}'
   ZIG: '{{.ZIG | default (printf "tools/zig-%s-%s-%s/zig%s" .CPU .SYSTEM .ZIG_VERSION exeExt)}}'
+  HX: '{{.HX | default (printf "tools/hx-%s%s" .HX_VERSION exeExt)}}'
   HOST: '{{.CPU}}-{{.SYSTEM}}{{if eq OS "windows"}}-gnu{{else if eq OS "linux"}}-gnu.2.28{{end}}'
   TARGET: '{{.TARGET | default .HOST}}'
   B: 'build/{{.TARGET}}' # what is made on the way, for each target
@@ -21,7 +24,7 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib -isystem deps/pcre2/src {{.B}}/timelib.a {{.B}}/pcre2.a -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src {{.B}}/timelib.a {{.B}}/pcre2.a -lm -lpthread
 
 tasks:
   default:
@@ -76,9 +79,9 @@ tasks:
       - task: lib
         vars:
           NAME: timelib
-          FILES: deps/timelib/*.c
-          GET: >-
-            curl -fL --create-dirs "https://raw.githubusercontent.com/php/php-src/php-8.6.1/ext/date/lib/{LICENSE.rst,astro.c,astro.h,dow.c,duration.c,fallbackmap.h,interval.c,parse_date.c,parse_iso_intervals.c,parse_posix.c,parse_tz.c,timelib.c,timelib.h,timelib_private.h,timezonedb.h,timezonemap.h,tm2unixtime.c,unixtime2tm.c}" -o "deps/timelib/#1"
+          FILES: deps/timelib/ext/date/lib/*.c
+          URL: github://php/php-src?ref=php-8.6.1
+          HOW: -incexc +ext/date/lib
 
   pcre2: # regular expressions, and the tables of Unicode
     internal: true
@@ -87,37 +90,46 @@ tasks:
         vars:
           NAME: pcre2
           FILES: deps/pcre2/src/pcre2_*.c
-          GET: >-
-            mkdir -p deps/pcre2 && curl -fL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz | tar -xz --strip-components=1 -C deps/pcre2
-            && cp deps/pcre2/src/pcre2.h.generic deps/pcre2/src/pcre2.h && cp deps/pcre2/src/pcre2_chartables.c.dist deps/pcre2/src/pcre2_chartables.c
+          URL: https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz
+          THEN: >-
+            cp deps/pcre2/src/pcre2.h.generic deps/pcre2/src/pcre2.h && cp deps/pcre2/src/pcre2_chartables.c.dist deps/pcre2/src/pcre2_chartables.c
             && rm deps/pcre2/src/pcre2_dftables.c deps/pcre2/src/pcre2_fuzzsupport.c deps/pcre2/src/pcre2_jit_test.c
           OPTIONS: >-
             -Ideps/pcre2/src -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DPCRE2_EXPORT= -DHAVE_MEMMOVE=1 -DSUPPORT_PCRE2_8=1 -DSUPPORT_UNICODE=1 -DSUPPORT_JIT=1
             -DHEAP_LIMIT=20000000 -DLINK_SIZE=2 -DMATCH_LIMIT=10000000 -DMATCH_LIMIT_DEPTH=10000000 -DMAX_NAME_COUNT=10000 -DMAX_NAME_SIZE=128
             -DMAX_VARLOOKBEHIND=255 -DNEWLINE_DEFAULT=2 -DPARENS_NEST_LIMIT=250
 
-  lib:
+  lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files
     internal: true
     label: '{{.NAME}} for {{.TARGET}}'
-    deps: [zig]
+    deps: [zig, hx]
     status: ['test -f {{.B}}/{{.NAME}}.a']
     cmds:
-      - test -d deps/{{.NAME}} || { {{.GET}}; }
+      - >-
+        test -d deps/{{.NAME}} || { "{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" deps/{{.NAME}} > /dev/null
+        && {{.THEN | default "true"}}; } || { rm -rf deps/{{.NAME}}; false; }
       - mkdir -p {{.B}}
       - '"{{.ZIG}}" build-lib -target {{.TARGET}} -O ReleaseFast -lc -femit-bin={{.B}}/{{.NAME}}.a -cflags -w -fno-sanitize=all {{.OPTIONS}} -- {{.FILES}}'
 
-  zig: # the compiler. On Windows tar must be the one of the system: that of Git does not open a zip
+  zig: # the compiler
     internal: true
     run: once
-    vars:
-      PACK: 'zig-{{.CPU}}-{{.SYSTEM}}-{{.ZIG_VERSION}}.{{if eq OS "windows"}}zip{{else}}tar.xz{{end}}'
-      TAR: '{{if eq OS "windows"}}{{env "SYSTEMROOT" | toSlash}}/System32/{{end}}tar'
+    deps: [hx]
+    vars: {NAME: 'zig-{{.CPU}}-{{.SYSTEM}}-{{.ZIG_VERSION}}'}
     status: ['test -f "{{.ZIG}}"']
     cmds:
+      - '"{{.HX}}" -delpathseg 1 "https://ziglang.org/builds/{{.NAME}}.{{if eq OS "windows"}}zip{{else}}tar.xz{{end}}" "tools/{{.NAME}}" > /dev/null'
+
+  hx: # takes and unpacks everything else
+    internal: true
+    run: once
+    vars: {URL: 'https://github.com/mefistofelix/hx/releases/download/v{{.HX_VERSION}}/hx{{exeExt}}'}
+    status: ['test -f "{{.HX}}"']
+    cmds:
       - mkdir -p tools
-      - curl -fL "https://ziglang.org/builds/{{.PACK}}" -o "tools/{{.PACK}}"
-      - '"{{.TAR}}" -xf "tools/{{.PACK}}" -C tools'
-      - rm "tools/{{.PACK}}"
+      - curl -fsSL {{.URL}} -o "{{.HX}}.new" || wget -qO "{{.HX}}.new" {{.URL}} # task has no way of its own
+      - echo "{{.HX_SHA256}}  {{.HX}}.new" | sha256sum -c
+      - chmod +x "{{.HX}}.new" && mv "{{.HX}}.new" "{{.HX}}"
 
   # ---- the tests: tests/X.out is the expected output of tests/X.ph or examples/X.ph*
   test:
@@ -126,14 +138,15 @@ tasks:
 
   test-aot:
     desc: every test as a native executable too, built with and without --run
-    cmds: ['"{{.TASK_EXE}}" --concurrency {{numCPU}} checks AOT=1']
+    cmds: ['"{{.TASK_EXE}}" --concurrency {{max 1 (div numCPU 2)}} checks AOT=1']
 
   checks:
     vars:
       SO: '{{if eq OS "windows"}}dll{{else if eq OS "darwin"}}dylib{{else}}so{{end}}'
       FILES:
-        sh: for f in tests/*.out; do n=${f#tests/}; n=${n%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
+        sh: for f in $(ls tests | grep '[.]out$'); do n=${f%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
     cmds:
+      - {cmd: 'test -n "{{.FILES}}"', silent: true} # no tests is an error
       - task: default
       - '"{{.ZIG}}" cc -shared -fPIC -O1 tests/ffi.c -o build/ffi.{{.SO}} -lpthread' # the C library that tests/ffi.ph calls
       - task: check-all
@@ -174,4 +187,4 @@ tasks:
     internal: true
     label: '{{.RUN}}'
     cmds:
-      - '{{.RUN}} > {{.GOT}} 2>&1 && git --no-pager diff --no-index {{.OUT}} {{.GOT}}'
+      - '{{.RUN}} > {{.GOT}} 2>&1 && diff {{.OUT}} {{.GOT}}'

@@ -1,4 +1,4 @@
-// Calls to C; the library is tests/ffi.c, which ./test.sh builds.
+// Calls to C; the library is tests/ffi.c, which `task test` builds.
 require "../tests/ffi.h" as C
 $c = lib("../build/ffi", C)
 fn int_($c, $n) { $s = 0; for ($i = 0; $i < $n; $i++) $s += $c.tiny($i); return $s }

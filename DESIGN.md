@@ -568,9 +568,10 @@ Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are ch
 ### Building
 
 `Taskfile.yml`, run by [Task](https://taskfile.dev): one program without dependencies whose shell is its own, so the same lines work on every system.
-Compiler and sources are downloaded the first time they are needed, at a fixed version. Everything is compiled by zig, from any system to any other:
+The only thing to install is Task. It has no way to download, so `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything, and
+`hx` takes the compiler and the sources the first time they are needed, at a fixed version. Everything is compiled by zig, from any system to any other:
 `task TARGET=aarch64-macos`. The Rust libraries will use rustup in the same way, with zig as the linker.
-`build.sh` and `test.sh` do the same for this computer, and go away once the Taskfile has been run on every system.
+What is on the computer already is used if the variables `ZIG` and `HX` say where it is.
 
 Compiled this way from Windows: Linux x86-64 (all the tests pass there too), Linux ARM64 and macOS ARM64 (never run yet). Android and iOS need the headers of
 their system, that zig does not have.
