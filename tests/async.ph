@@ -58,3 +58,8 @@ $calls = [0]; state $seen = 0;
 loop.add(["step" => fn() { $seen++; return $seen < 5 ? 0.001 : null; }]);
 while ($seen < 5) sleep(0.001); echo "called ", $seen >= 5 ? "enough" : $seen, "\n";
 foreach ([fn() => loop.add(5), fn() => loop.add(["step" => 3]), fn() { $t = spawn same(1) with 5; }, fn() => sleep("x"), fn() { $g = fn() => 1; $g.wait(); }] as $f) try { $f(); } catch (Error $e) { echo $e.type, ": ", $e.message, "\n"; }
+// the last one to end has globals of its own, and what is called from outside has those of the program
+loop.add(["step" => fn() { if ($globals.left) { $globals.left = false; echo "step ", $globals.name, "\n" } return -1 }])
+$globals.name = "program"
+spawn detached fn() { sleep(0.3); echo "last ", $globals.name, "\n"; } with ["name" => "own"]
+$globals.left = true

@@ -183,7 +183,7 @@ struct Vm {
     Timer *timers; u32 ntimers;
     u32 alive, outside, budget; // coroutines not ended; what only a library can end; how many turns before going back to C
     int code;               // of the process, when an error had nobody to go to
-    Box *globals;           // the one that is in state[0]
+    Box *home, *globals;    // $globals of the program, and those of who runs, which are in state[0]
     Fn *task, *done;        // of the functions that stand for a task, and for the end of a promise
     Sys *sys;
     Value kept;             // the arguments of loop.add

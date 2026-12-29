@@ -1647,7 +1647,7 @@ static Value ph_callback(Vm *vm, Value *f, int n, Value *v) { // C calls ph. It 
     Fn *fn = f->f->fn;
     u32 budget = vm->budget;
     if (was) put_away(vm);
-    Task *t = co_new(vm, f->f, 64, was ? was->globals : vm->globals, was ? was->out : vm->screen);
+    Task *t = co_new(vm, f->f, 64, was ? was->globals : vm->home, was ? was->out : vm->screen);
     if (was) { t->up = was->slot; t->up_id = was->id; was->kids++; }
     for (int i = 0; i < n && i < fn->nparams; i++) t->r[i] = copy(v[i]);
     FRAME(t->r)->nargs = (u32)n < fn->nparams ? (u32)n : fn->nparams;
@@ -4863,7 +4863,7 @@ static void ph_def(Vm *vm, PhDef d) { // a function made in C
     define(vm, in, dot ? dot + 1 : d.name, f);
 }
 static Fn *ph_load(Vm *vm, const char *file) { Unit *u = unit_load(vm, path_from(vm, "", file), false); return u && u->main ? u->main->fn : NULL; } // NULL: message in vm->msg
-static void ph_start(Vm *vm, Fn *f) { wake(vm, co_new(vm, &(Clo){.fn = f}, STACK, vm->globals, vm->screen), NIL, false); } // the program: it goes on with ph_run or ph_loop
+static void ph_start(Vm *vm, Fn *f) { wake(vm, co_new(vm, &(Clo){.fn = f}, STACK, vm->home, vm->screen), NIL, false); } // the program: it goes on with ph_run or ph_loop
 static Vm *ph_new(void) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
@@ -4879,8 +4879,8 @@ static Vm *ph_new(void) {
     vm->root = type_new(vm, "ph", K_FILE);
     GROW(vm, vm->state, vm->nstate);
     vm->state[vm->nstate++] = NIL;
-    vm->globals = take(vm, sizeof *vm->globals);
-    *vm->globals = (Box){1, NIL};
+    vm->globals = vm->home = take(vm, sizeof(Box));
+    *vm->home = (Box){1, NIL};
     arr_put(vm, writable(vm, &vm->root->names), "$globals", INT(0));
     static const char *const base[] = {"Null", "Bool", "Int", "Float", NULL, "Str", "Array", "Function"};
     for (u32 i = 0; i < sizeof base / sizeof *base; i++) if (base[i]) {
@@ -4900,7 +4900,7 @@ static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference co
     drop(vm, vm->err);
     drop(vm, vm->cell);
     drop(vm, vm->kept);
-    box_drop(vm, vm->globals);
+    box_drop(vm, vm->home);
     for (u32 i = 0; i < vm->nstate; i++) drop(vm, vm->state[i]);
     unmem(vm, vm->state);
     out_drop(vm, vm->screen);

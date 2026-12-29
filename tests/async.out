@@ -31,3 +31,5 @@ TypeError: loop.add: step cannot be int
 TypeError: spawn ... with: expected an array, got int
 TypeError: sleep(): expected seconds, got string
 TypeError: wait(): this function is not a task
+step program
+last own
