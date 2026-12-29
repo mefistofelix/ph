@@ -1,0 +1,50 @@
+[false,true,true,true,true,[".",".."]]
+[15,"one\ntwo\r\n\nthree",15,true,false,true,"file","dir",false]
+[["one\n","two\r\n","\n","three"],["one","two","","three"],["one","two","three"]]
+["two\r\n\nthree","two","",""]
+[5,"one\ntwo\r\n\nthreea12.5",0,"",[],4,"12.5"]
+[true,18,18,false,false,true,true,0,"line 1\n",7,false]
+["lin",10,"e"," 2","\n",false,"last",true,false,"",true]
+[0,"ne 1",0,"last",false,"",true,0,19,-1,19]
+[true,"line 1\n",4,11," 2\n",true,"line 1\nLINE 2\nlast","LIN","line 1\nLINE 2\nlast"]
+[true,true,"line ",5,true,true,false]
+TypeError: fgets(): Argument #1 ($stream) must be an open stream resource
+[5,true,"line +more",1,"line +more!"]
+[false,"line",false," +more!",false,"",true]
+[false,3]
+[1,"bc"]
+false
+[5,true,"a,b\n",4,3,true,"a,b\nXYZ",true,0,"b\n","XYZ",true,true,true,"a,"]
+50
+4
+1
+"a,\"b c\",\"say \"\"hi\"\"\",,5,1.5,\"x,y\",\"back\\\",\"tab\t\",\none\n\n"
+["a","b c","say \"hi\"","","5","1.5","x,y","back\\\",tab\t\"",""]
+["one"]
+[null]
+["a","b\nc"]
+[null]
+["x\"y","z"]
+[true,true,false,18,[".","..","a.txt","c.log"],["c.log","a.txt","..","."],true,1000000000,true]
+[["a.txt"],2,[],1,[]]
+[true,false,false,false,false,false,false,false,false,true,true,false]
+"ph_files/a.txt"
+["/a/b/c.txt","c.txt","c","/a/b","/a/b/c.txt","txt","c",["dirname","basename","extension","filename"]]
+["c.txt","c.txt","c",".","c.txt","txt","c",["dirname","basename","extension","filename"]]
+["a/b/","b","b","a","a/b","","b",["dirname","basename","filename"]]
+["/","","","/","/","","",["dirname","basename","filename"]]
+["","","","","/","","",["basename","filename"]]
+["a","a","a",".","a","","a",["dirname","basename","filename"]]
+["/a","a","a","/","/a","","a",["dirname","basename","filename"]]
+["a//b//","b","b","a","a//b","","b",["dirname","basename","filename"]]
+["a.b.c","a.b.c","a.b.c",".","a.b.c","c","a.b",["dirname","basename","extension","filename"]]
+[".x",".x",".x",".",".x","x","",["dirname","basename","extension","filename"]]
+["x.","x.","x.",".","x.","","x",["dirname","basename","extension","filename"]]
+["./a","a","a",".","./a","","a",["dirname","basename","filename"]]
+["../a/..","..","..","../a","../a/..","",".",["dirname","basename","extension","filename"]]
+1011011011
+["è 1",false,"è 1",true,false]
+267724
+[5000,672720561,267724]
+"be189143ec6daa22928d8f7f2b0b1600"
+true

@@ -24,12 +24,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a{{if .WIN}} -lws2_32 -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite]
+    deps: [stencils, timelib, pcre2, sqlite, libuv]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -110,6 +110,22 @@ tasks:
           OPTIONS: >-
             -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
             -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
+
+  libuv: # files, sockets, processes
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: libuv
+          URL: github://libuv/libuv?ref=v1.52.1
+          HOW: ' '
+          FILES: >-
+            {{$d := "deps/libuv/src/"}}{{range splitList " " "fs-poll idna inet random strscpy strtok thread-common threadpool timer uv-common uv-data-getter-setters version"}}{{$d}}{{.}}.c {{end}}{{if .WIN}}{{$d}}win/*.c{{else}}{{range
+            splitList " " "async core dl fs getaddrinfo getnameinfo loop-watcher loop pipe poll process random-devurandom signal stream tcp thread tty udp proctitle"}}{{$d}}unix/{{.}}.c {{end}}{{range
+            splitList " " (ternary "bsd-ifaddrs kqueue random-getentropy darwin-proctitle darwin fsevents" "linux procfs-exepath random-getrandom random-sysctl-linux" (contains "macos" .TARGET))}}{{$d}}unix/{{.}}.c {{end}}{{end}}
+          OPTIONS: >-
+            -Ideps/libuv/include -Ideps/libuv/src {{if .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_CRT_DECLARE_NONSTDC_NAMES=0{{else}}-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
+            {{if contains "macos" .TARGET}}-D_DARWIN_UNLIMITED_SELECT=1 -D_DARWIN_USE_64_BIT_INODE=1{{else}}-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112{{end}}{{end}}
 
   lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files
     internal: true

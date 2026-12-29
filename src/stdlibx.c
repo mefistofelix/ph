@@ -7,7 +7,7 @@
 #include "sqlite3.h"
 #include "timelib.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query; }; // what each VM has
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc; Value io_error, std[3]; uv_loop_t *uv; uv_async_t always; }; // what each VM has
 static struct Stdx *stdx_of(Vm *vm) { struct Std *s = std_of(vm); if (!s->x) s->x = keep(vm, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -534,9 +534,11 @@ STD(mb_ucfirst) { return capital(vm, v->s, "/^(.)()/su"); }
 STD(mb_lcfirst) { return cased(vm, v->s, "/^./su", "\\l$0"); }
 STD(mb_convert_case) { i64 how = v[1].i & 3; return how == 0 ? upper(vm, v->s, v[1].i == 0) : how == 1 ? f_mb_strtolower(vm, 1, v) : how == 2 ? capital(vm, v->s, "/(\\p{L})([\\p{L}\\p{M}\\p{N}'\\x{2019}]*)/u") : f_mb_strtolower(vm, 1, v); }
 
+static void uv_end(Vm *vm);
 static void stdx_end(Vm *vm) { // before the VM goes away
     struct Stdx *x = vm->std ? vm->std->x : NULL;
     if (!x) return;
+    uv_end(vm);
     for (Zone *z = x->zones; z; z = z->next) timelib_tzinfo_dtor(z->tz);
     regex_free(vm, x);
     pcre2_match_context_free(x->match);
@@ -785,11 +787,837 @@ STD(st_rows) { return INT(QUERY(v[0])->changed); }
 STD(st_columns) { return INT(QUERY(v[0])->at ? sqlite3_column_count(QUERY(v[0])->s) : 0); }
 STD(st_close) { Query *q = QUERY(v[0]); sqlite3_reset(q->s); q->at = SQLITE_DONE; return BOOL(1); }
 
+// ------------------------------------------------------------------- files, sockets, processes: the functions of PHP, on libuv
+
+// A file cannot tell when it is ready, so its content is read and written by another thread while the other coroutines go on: see ph_job(). What only looks at names
+// (is_file, rename, scandir) is done here. Sockets, pipes, consoles and processes are in the loop of libuv, that joins ours the first time somebody needs it.
+// What libuv calls never runs ph code: it takes what came, and wakes who waits for it.
+// What the world refuses gives false, as in PHP, and error_get_last() says why: ph has no warnings.
+
+typedef struct Stream {
+    union { uv_handle_t h; uv_stream_t s; uv_tcp_t tcp; uv_pipe_t pipe; uv_tty_t tty; };
+    Vm *vm;
+    enum { S_FILE, S_MEMORY, S_UV } kind;
+    uv_file fd;
+    char *b; size_t at, len, room;           // what was read and nobody has taken yet. Of a memory stream, all of it
+    i64 pos;                                 // of a file: where what was read ends. Negative: it has no places
+    enum { LINE, SOME, ALL } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said. take: what it gets
+    bool open, eof, read, write, append, busy, on; // busy: a thread is using it. on: libuv is reading
+    int wrong; u32 waiting;                  // waiting: connections that nobody has accepted
+    PhTicket reader; double timeout;
+    u32 left;                                // who needs this struct: the value, libuv
+    char mode[8];
+} Stream;
+
+static const char *io_text(int e) { // of an error of libuv, in the words of C, as in PHP
+    static const struct { int uv, c; } same[] = {{UV_ENOENT, ENOENT}, {UV_EACCES, EACCES}, {UV_EPERM, EPERM}, {UV_EEXIST, EEXIST}, {UV_EISDIR, EISDIR}, {UV_ENOTDIR, ENOTDIR}, {UV_ENOTEMPTY, ENOTEMPTY},
+        {UV_EINVAL, EINVAL}, {UV_EBADF, EBADF}, {UV_ENOSPC, ENOSPC}, {UV_EROFS, EROFS}, {UV_EPIPE, EPIPE}};
+    for (u32 i = 0; i < sizeof same / sizeof *same; i++) if (same[i].uv == e) return strerror(same[i].c);
+    static _Thread_local char b[128];
+    snprintf(b, sizeof b, "%s", uv_strerror(e));
+    *b = (char)toupper((u8)*b);
+    return b;
+}
+[[gnu::format(printf, 3, 4)]] static Value io_wrong(Vm *vm, int e, const char *what, ...) { // for error_get_last(). e: of libuv, or 0
+    char b[1000];
+    va_list ap;
+    va_start(ap, what);
+    int n = vsnprintf(b, sizeof b, what, ap);
+    va_end(ap);
+    if (n > 800) n = 800;
+    if (e) snprintf(b + n, sizeof b - (size_t)n, ": %s", io_text(e));
+    set(vm, &stdx_of(vm)->io_error, str_lit(vm, b));
+    return NO;
+}
+STD(_wrong) { return io_wrong(vm, 0, "%s", v->s->s); }
+STD(error_get_last) {
+    Value e = stdx_of(vm)->io_error;
+    if (e.t != T_STR) return NIL;
+    Arr *a = arr_new(vm);
+    arr_put(vm, a, "type", INT(2)); arr_put(vm, a, "message", copy(e));
+    return ARR(a);
+}
+STD(error_clear_last) { set(vm, &stdx_of(vm)->io_error, NIL); return NIL; }
+
+// ---- names
+
+#ifdef _WIN32
+#define SLASH "\\"
+#else
+#define SLASH "/"
+#endif
+static bool is_slash(char c) { return c == '/' || c == *SLASH; }
+static int by_name(const void *a, const void *b) { return cmp_str(((Value *)a)->s, ((Value *)b)->s); }
+static int by_name_down(const void *a, const void *b) { return by_name(b, a); }
+#define FS(call) ({ uv_hrtime(); uv_fs_t r; int e = uv_fs_##call; uv_fs_req_cleanup(&r); e; }) // at once, here. uv_hrtime: on Windows libuv gets ready the first time that it is called
+static int fs_stat(const char *path, uv_stat_t *s, bool link) {
+    uv_hrtime();
+    uv_fs_t r;
+    int e = link ? uv_fs_lstat(NULL, &r, path, NULL) : uv_fs_stat(NULL, &r, path, NULL);
+    *s = r.statbuf;
+    uv_fs_req_cleanup(&r);
+    return e;
+}
+static uv_stat_t fs_of(int fd) { uv_fs_t r; uv_fs_fstat(NULL, &r, fd, NULL); uv_fs_req_cleanup(&r); return r.statbuf; }
+static bool fs_is(const char *path, u64 kind, bool link) { uv_stat_t s; return !fs_stat(path, &s, link) && (!kind || (s.st_mode & S_IFMT) == kind); }
+STD(file_exists) { return BOOL(fs_is(v->s->s, 0, false)); }
+STD(is_file) { return BOOL(fs_is(v->s->s, S_IFREG, false)); }
+STD(is_dir) { return BOOL(fs_is(v->s->s, S_IFDIR, false)); }
+STD(is_link) { return BOOL(fs_is(v->s->s, S_IFLNK, true)); }
+STD(is_readable) { return BOOL(!FS(access(NULL, &r, v->s->s, 4, NULL))); }
+STD(is_writable) { return BOOL(!FS(access(NULL, &r, v->s->s, 2, NULL))); }
+#define X(name, get) STD(name) { uv_stat_t s; return fs_stat(v->s->s, &s, false) ? io_wrong(vm, 0, #name "(): stat failed for %s", v->s->s) : INT((i64)(get)); }
+X(filesize, s.st_size) X(filemtime, s.st_mtim.tv_sec) X(fileatime, s.st_atim.tv_sec) X(filectime, s.st_ctim.tv_sec) X(fileperms, s.st_mode) X(fileowner, s.st_uid) X(filegroup, s.st_gid) X(fileinode, s.st_ino)
+#undef X
+static Value stat_value(Vm *vm, uv_stat_t *s) {
+    static const char *const name[] = {"dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime", "blksize", "blocks"};
+    i64 x[] = {(i64)s->st_dev, (i64)s->st_ino, (i64)s->st_mode, (i64)s->st_nlink, (i64)s->st_uid, (i64)s->st_gid, (i64)s->st_rdev, (i64)s->st_size, s->st_atim.tv_sec, s->st_mtim.tv_sec, s->st_ctim.tv_sec, (i64)s->st_blksize, (i64)s->st_blocks};
+    Arr *a = arr_new(vm);
+    for (u32 i = 0; i < 13; i++) arr_push(vm, a, INT(x[i]));
+    for (u32 i = 0; i < 13; i++) arr_put(vm, a, name[i], INT(x[i]));
+    return ARR(a);
+}
+STD(stat) { uv_stat_t s; return fs_stat(v->s->s, &s, false) ? io_wrong(vm, 0, "stat(): stat failed for %s", v->s->s) : stat_value(vm, &s); }
+STD(lstat) { uv_stat_t s; return fs_stat(v->s->s, &s, true) ? io_wrong(vm, 0, "lstat(): Lstat failed for %s", v->s->s) : stat_value(vm, &s); }
+STD(filetype) {
+    uv_stat_t s;
+    if (fs_stat(v->s->s, &s, true)) return io_wrong(vm, 0, "filetype(): Lstat failed for %s", v->s->s);
+    u64 k = s.st_mode & S_IFMT;
+    return str_lit(vm, k == S_IFREG ? "file" : k == S_IFDIR ? "dir" : k == S_IFLNK ? "link" : k == S_IFCHR ? "char" : k == S_IFIFO ? "fifo" : "unknown");
+}
+STD(unlink) { int e = FS(unlink(NULL, &r, v->s->s, NULL)); return e ? io_wrong(vm, e, "unlink(%s)", v->s->s) : YES; }
+STD(rmdir) { int e = FS(rmdir(NULL, &r, v->s->s, NULL)); return e ? io_wrong(vm, e, "rmdir(%s)", v->s->s) : YES; }
+STD(rename) { int e = FS(rename(NULL, &r, v->s->s, v[1].s->s, NULL)); return e ? io_wrong(vm, e, "rename(%s,%s)", v->s->s, v[1].s->s) : YES; }
+STD(link) { int e = FS(link(NULL, &r, v->s->s, v[1].s->s, NULL)); return e ? io_wrong(vm, e, "link()") : YES; }
+STD(symlink) { int e = FS(symlink(NULL, &r, v->s->s, v[1].s->s, fs_is(v->s->s, S_IFDIR, false) ? UV_FS_SYMLINK_DIR : 0, NULL)); return e ? io_wrong(vm, e, "symlink()") : YES; }
+STD(chmod) { int e = FS(chmod(NULL, &r, v->s->s, (int)v[1].i, NULL)); return e ? io_wrong(vm, e, "chmod()") : YES; }
+STD(mkdir) {
+    int e = UV_ENOENT;
+    char *p = v->s->s;
+    if (v[2].i) for (char *s = p + 1; *s; s++) if (is_slash(*s) && s[1] && !is_slash(s[1]) && s[-1] != ':') { char c = *s; *s = 0; if (!fs_is(p, 0, false)) FS(mkdir(NULL, &r, p, (int)v[1].i, NULL)); *s = c; } // those above
+    e = FS(mkdir(NULL, &r, p, (int)v[1].i, NULL));
+    return e ? io_wrong(vm, e, "mkdir()") : YES;
+}
+STD(touch) {
+    double now = (double)time(NULL), m = v[1].t == T_INT ? (double)v[1].i : now, a = v[2].t == T_INT ? (double)v[2].i : m;
+    if (!fs_is(v->s->s, 0, false)) {
+        int fd = FS(open(NULL, &r, v->s->s, UV_FS_O_WRONLY | UV_FS_O_CREAT, 0666, NULL));
+        if (fd < 0) return io_wrong(vm, fd, "touch(): Unable to create file %s because", v->s->s);
+        FS(close(NULL, &r, fd, NULL));
+    }
+    int e = FS(utime(NULL, &r, v->s->s, a, m, NULL));
+    return e ? io_wrong(vm, e, "touch(): Utime failed") : YES;
+}
+static Value fs_link(Vm *vm, const char *path, int (*f)(uv_loop_t *, uv_fs_t *, const char *, uv_fs_cb), const char *name) {
+    uv_hrtime();
+    uv_fs_t r;
+    int e = f(NULL, &r, path, NULL);
+    Value s = e < 0 ? NO : str_lit(vm, r.ptr);
+    uv_fs_req_cleanup(&r);
+    return e < 0 && name ? io_wrong(vm, e, "%s()", name) : s;
+}
+STD(realpath) { return fs_link(vm, *v->s->s ? v->s->s : ".", uv_fs_realpath, NULL); }
+STD(readlink) { return fs_link(vm, v->s->s, uv_fs_readlink, "readlink"); }
+STD(scandir) {
+    uv_hrtime();
+    uv_fs_t r;
+    int e = uv_fs_scandir(NULL, &r, v->s->s, 0, NULL);
+    if (e < 0) { uv_fs_req_cleanup(&r); return io_wrong(vm, e, "scandir(%s): Failed to open directory", v->s->s); }
+    Arr *a = arr_new(vm);
+    arr_push(vm, a, str_lit(vm, ".")); arr_push(vm, a, str_lit(vm, ".."));
+    for (uv_dirent_t d; uv_fs_scandir_next(&r, &d) >= 0;) arr_push(vm, a, str_lit(vm, d.name));
+    uv_fs_req_cleanup(&r);
+    if (v[1].i != 2) qsort(a->v, a->n, sizeof(Value), v[1].i ? by_name_down : by_name);
+    return ARR(a);
+}
+STD(getcwd) { char b[4096]; size_t k = sizeof b; return uv_cwd(b, &k) ? NO : TXT(b, k); }
+STD(chdir) { int e = uv_chdir(v->s->s); return e ? io_wrong(vm, e, "chdir()") : YES; }
+STD(sys_get_temp_dir) { char b[4096]; size_t k = sizeof b; return uv_os_tmpdir(b, &k) ? str_lit(vm, "/tmp") : TXT(b, k); }
+STD(tempnam) {
+    char b[4096]; size_t k = sizeof b;
+    if (!fs_is(v->s->s, S_IFDIR, false)) uv_os_tmpdir(b, &k); else snprintf(b, sizeof b, "%s", v->s->s);
+    k = strlen(b);
+    snprintf(b + k, sizeof b - k, "%s%.60sXXXXXX", k && is_slash(b[k - 1]) ? "" : SLASH, v[1].s->s);
+    uv_hrtime();
+    uv_fs_t r;
+    int fd = uv_fs_mkstemp(NULL, &r, b, NULL);
+    Value s = fd < 0 ? io_wrong(vm, fd, "tempnam()") : str_lit(vm, r.path);
+    uv_fs_req_cleanup(&r);
+    if (fd >= 0) FS(close(NULL, &r, fd, NULL));
+    return s;
+}
+static Value fs_space(Vm *vm, const char *path, bool all) {
+    uv_hrtime();
+    uv_fs_t r;
+    int e = uv_fs_statfs(NULL, &r, path, NULL);
+    double n = e ? 0 : (double)((uv_statfs_t *)r.ptr)->f_bsize * (double)(all ? ((uv_statfs_t *)r.ptr)->f_blocks : ((uv_statfs_t *)r.ptr)->f_bavail);
+    uv_fs_req_cleanup(&r);
+    return e ? io_wrong(vm, e, all ? "disk_total_space()" : "disk_free_space()") : FLT(n);
+}
+STD(disk_free_space) { return fs_space(vm, v->s->s, false); }
+STD(disk_total_space) { return fs_space(vm, v->s->s, true); }
+
+static size_t last_part(const char *s, size_t *n) { // where the last part begins. n: until where, without the slashes at the end
+    size_t end = *n, at;
+    while (end && is_slash(s[end - 1])) end--;
+    for (at = end; at && !is_slash(s[at - 1]) && !(*SLASH == '\\' && at == 2 && s[1] == ':');) at--;
+    *n = end;
+    return at;
+}
+static Value path_base(Vm *vm, Str *s) { size_t n = s->len, at = last_part(s->s, &n); return TXT(s->s + at, n - at); }
+STD(basename) {
+    size_t end = v->s->len, at = last_part(v->s->s, &end), cut = v[1].s->len;
+    if (cut && end - at > cut && !memcmp(v->s->s + end - cut, v[1].s->s, cut)) end -= cut;
+    return TXT(v->s->s + at, end - at);
+}
+static Value path_dir(Vm *vm, Value *path, i64 up) {
+    Str *s = path->s;
+    size_t n = s->len, drive = *SLASH == '\\' && n > 1 && s->s[1] == ':' ? 2 : 0;
+    if (!n) return TXT("", 0);
+    for (; up > 0; up--) {
+        size_t was = n;
+        n = last_part(s->s, &n);
+        if (n < drive) n = drive;
+        while (n > drive && is_slash(s->s[n - 1])) n--;
+        if (n == drive) { if (is_slash(s->s[drive])) return drive ? TXT(s->s, drive + 1) : str_lit(vm, SLASH); return drive ? STR(str_add(vm, str_new(vm, s->s, drive), ".", 1)) : str_lit(vm, "."); }
+        if (n == was) break;
+    }
+    return TXT(s->s, n);
+}
+STD(dirname) { if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($levels) must be greater than or equal to 1"); return path_dir(vm, v, v[1].i); }
+STD(pathinfo) {
+    static const char *const name[] = {"dirname", "basename", "extension", "filename"};
+    Value base = path_base(vm, v->s), x[4] = {v->s->len ? path_dir(vm, v, 1) : (Value){.t = T_UNDEF}, base, {.t = T_UNDEF}, {.t = T_UNDEF}};
+    const char *dot = NULL;
+    for (u32 i = 0; i < base.s->len; i++) if (base.s->s[i] == '.') dot = base.s->s + i;
+    if (dot) x[2] = str_lit(vm, dot + 1);
+    x[3] = TXT(base.s->s, dot ? (size_t)(dot - base.s->s) : base.s->len);
+    Arr *a = arr_new(vm);
+    Value one = TXT("", 0);
+    for (int i = 0; i < 4; i++) {
+        if (x[i].t == T_UNDEF || !(v[1].i >> i & 1)) { drop(vm, x[i]); continue; }
+        if (v[1].i == 15) arr_put(vm, a, name[i], x[i]); else if (!one.s->len) set(vm, &one, x[i]); else drop(vm, x[i]);
+    }
+    if (v[1].i == 15) { drop(vm, one); return ARR(a); }
+    drop(vm, ARR(a));
+    return one;
+}
+static bool name_fits(const char *p, const char *s, i64 how) { // fnmatch. how: 1 no escapes, 2 a slash is only a slash, 4 also a dot at the beginning, 16 no case
+    #define LOW(c) (how & 16 ? tolower((u8)(c)) : (u8)(c))
+    for (const char *from = s;; p++, s++) {
+        if (how & 4 && *s == '.' && (s == from || (how & 2 && s[-1] == '/')) && *p != '.') return false;
+        if (*p == '*') {
+            while (*p == '*') p++;
+            for (;; s++) { if (name_fits(p, s, how & ~4)) return true; if (!*s || (how & 2 && *s == '/')) return false; }
+        }
+        if (!*p || !*s) return *p == *s;
+        if (*p == '?') { if (how & 2 && *s == '/') return false; continue; }
+        const char *end;
+        if (*p == '[' && p[1] && (end = strchr(p + 2, ']'))) {
+            bool no = p[1] == '!' || p[1] == '^', in = false;
+            if (no && end == p + 2 && !(end = strchr(p + 3, ']'))) return false;
+            for (const char *c = p + 1 + no; c < end; c++) if (c[1] == '-' && c + 2 < end) { in |= LOW(*s) >= LOW(*c) && LOW(*s) <= LOW(c[2]); c += 2; } else in |= LOW(*c) == LOW(*s);
+            if (in == no || (how & 2 && *s == '/')) return false;
+            p = end;
+            continue;
+        }
+        if (*p == '\\' && !(how & 1) && p[1]) p++;
+        if (LOW(*p) != LOW(*s)) return false;
+    }
+    #undef LOW
+}
+STD(fnmatch) { return BOOL(name_fits(v->s->s, v[1].s->s, v[2].i)); }
+
+STD(getenv) {
+    if (v->t == T_STR) {
+        size_t len = 0;
+        if (uv_os_getenv(v->s->s, &(char){0}, &(size_t){1}) == UV_ENOENT) return NO;
+        uv_os_getenv(v->s->s, &(char){0}, (len = 1, &len));
+        char *b = malloc(len + 1);
+        len++;
+        Value s = uv_os_getenv(v->s->s, b, &len) ? TXT("", 0) : TXT(b, len);
+        free(b);
+        return s;
+    }
+    uv_env_item_t *e; int k;
+    Arr *a = arr_new(vm);
+    if (!uv_os_environ(&e, &k)) { for (int i = 0; i < k; i++) { Value name = str_lit(vm, e[i].name); i64 at; Str *s; key_norm(&name, &at, &s); set(vm, arr_slot(vm, a, at, s), str_lit(vm, e[i].value)); drop(vm, name); } uv_os_free_environ(e, k); }
+    return ARR(a);
+}
+STD(putenv) {
+    char *eq = strchr(v->s->s, '=');
+    if (!eq) return BOOL(!uv_os_unsetenv(v->s->s));
+    if (eq == v->s->s) RAISE("ValueError", "(): Argument #1 ($assignment) must have a valid syntax");
+    *eq = 0;
+    int e = uv_os_setenv(v->s->s, eq + 1);
+    *eq = '=';
+    return BOOL(!e);
+}
+STD(gethostname) { char b[UV_MAXHOSTNAMESIZE]; size_t k = sizeof b; return uv_os_gethostname(b, &k) ? NO : TXT(b, k); }
+STD(getmypid) { return INT(uv_os_getpid()); }
+
+static Value stream_read(Vm *vm, Value *v, u64 want, int how), stream_write(Vm *vm, Value *v, Str *t);
+
+// ---- whole files
+
+typedef struct { PhJob j; char *path, *b; Str *got; size_t n, room; i64 at, most; int e, flags; Value hold; } FileJob; // got: what was read, from malloc. most: how much, negative for all. flags: of file()
+static void file_take(PhJob *j) { // on another thread, as the next two
+    FileJob *f = (FileJob *)j;
+    uv_stat_t s = {0};
+    uv_fs_t r;
+    int fd = f->e = FS(open(NULL, &r, f->path, UV_FS_O_RDONLY, 0, NULL));
+    if (fd < 0) return;
+    f->e = uv_fs_fstat(NULL, &r, fd, NULL);
+    if (!f->e) s = r.statbuf;
+    uv_fs_req_cleanup(&r);
+    bool whole = (s.st_mode & S_IFMT) == S_IFREG; // the others have no size, and no places
+    i64 left = whole ? (i64)s.st_size - f->at : 0;
+    if (f->most >= 0 && (!whole || left > f->most)) left = f->most;
+    f->room = left > 0 ? (size_t)left + 1 : 8192;
+    if ((s.st_mode & S_IFMT) == S_IFDIR) f->e = UV_EISDIR; else if (f->room > INT32_MAX) f->e = UV_EFBIG; else if (!(f->got = malloc(STR_SIZE(f->room | 15)))) f->e = UV_ENOMEM;
+    while (f->e >= 0 && (f->most < 0 || f->n < (size_t)f->most)) {
+        if (f->n == f->room) {
+            Str *more = f->room > INT32_MAX / 2 ? NULL : realloc(f->got, STR_SIZE((f->room *= 2) | 15));
+            if (!more) { f->e = UV_EFBIG; break; }
+            f->got = more;
+        }
+        size_t want = f->room - f->n;
+        if (f->most >= 0 && want > (size_t)f->most - f->n) want = (size_t)f->most - f->n;
+        f->e = FS(read(NULL, &r, fd, &(uv_buf_t){.base = f->got->s + f->n, .len = (u32)(want < 1 << 30 ? want : 1 << 30)}, 1, whole ? f->at + (i64)f->n : -1, NULL));
+        if (f->e <= 0) break;
+        f->n += (size_t)f->e;
+    }
+    FS(close(NULL, &r, fd, NULL));
+}
+static void file_give(PhJob *j) {
+    FileJob *f = (FileJob *)j;
+    int fd = f->e = FS(open(NULL, &r, f->path, UV_FS_O_WRONLY | UV_FS_O_CREAT | (f->flags & 8 ? UV_FS_O_APPEND : UV_FS_O_TRUNC), 0666, NULL));
+    if (fd < 0) return;
+    f->e = 0;
+    while (f->n < f->room && (f->e = FS(write(NULL, &r, fd, &(uv_buf_t){.base = f->b + f->n, .len = (u32)(f->room - f->n < 1 << 30 ? f->room - f->n : 1 << 30)}, 1, -1, NULL))) > 0) f->n += (size_t)f->e;
+    int e = FS(close(NULL, &r, fd, NULL));
+    if (f->e >= 0) f->e = e;
+}
+static void file_copy(PhJob *j) { FileJob *f = (FileJob *)j; f->e = FS(copyfile(NULL, &r, f->path, f->b, 0, NULL)); }
+static Value file_over(Vm *vm, PhJob *j) { // what the function gives
+    FileJob *f = (FileJob *)j;
+    Value x;
+    if (j->work == file_take) {
+        if (f->e < 0) x = f->e == UV_EISDIR || f->e == UV_ENOMEM || f->e == UV_EFBIG ? io_wrong(vm, f->e, "file_get_contents(): Read failed") : io_wrong(vm, f->e, "%s(%s): Failed to open stream", f->flags < 0 ? "file_get_contents" : "file", f->path);
+        else if (f->flags < 0) { x = STR(str_made(vm, f->got, f->room, f->n)); f->got = NULL; }
+        else {
+            x = ARR(arr_new(vm));
+            for (char *p = f->got->s, *end = p + f->n, *next; p < end; p = next) {
+                char *nl = memchr(p, '\n', (size_t)(end - p));
+                next = nl ? nl + 1 : end;
+                size_t n = (size_t)((nl && !(f->flags & 2) ? nl + 1 : nl ? nl : end) - p);
+                if (nl && f->flags & 2 && n && p[n - 1] == '\r') n--;
+                if (n || !(f->flags & 4)) arr_push(vm, x.a, TXT(p, n));
+            }
+        }
+        free(f->got);
+    } else if (j->work == file_give) x = f->e < 0 ? io_wrong(vm, f->e, "file_put_contents(%s): Failed to open stream", f->path) : INT((i64)f->n);
+    else x = f->e < 0 ? io_wrong(vm, f->e, "copy(%s): Failed to open stream", f->path) : YES;
+    drop(vm, f->hold);
+    give(vm, f, sizeof *f);
+    return x;
+}
+static Value file_job(Vm *vm, void (*work)(PhJob *), Value *path, Value *data, FileJob how) {
+    FileJob *f = take(vm, sizeof *f);
+    *f = how;
+    f->j.work = work; f->j.after = file_over;
+    f->path = path->s->s;
+    f->hold = ARR(arr_new(vm)); // until it ends, also if who asked is gone
+    arr_push(vm, f->hold.a, copy(*path));
+    if (data) { arr_push(vm, f->hold.a, copy(*data)); f->b = data->s->s; f->room = data->s->len; }
+    return ph_job(vm, &f->j);
+}
+STD(file_get_contents) {
+    if (v[4].t == T_INT && v[4].i < 0) RAISE("ValueError", "(): Argument #5 ($length) must be greater than or equal to 0");
+    if (!strcmp(v->s->s, "php://stdin")) return stream_read(vm, &INT(0), v[4].t == T_INT ? (u64)v[4].i : UINT64_MAX, ALL);
+    return file_job(vm, file_take, v, NULL, (FileJob){.at = v[3].i > 0 ? v[3].i : 0, .most = v[4].t == T_INT ? v[4].i : -1, .flags = -1});
+}
+STD(file) { return file_job(vm, file_take, v, NULL, (FileJob){.most = -1, .flags = (int)v[1].i & 6}); }
+STD(file_put_contents) {
+    Value text = NIL;
+    if (v[1].t == T_ARR) { Str *s = str_new(vm, "", 0); EACH(v[1].a, i, x) s = str_text(vm, s, x); text = STR(s); } else text = STR(to_str(vm, v + 1));
+    int fd = !strcmp(v->s->s, "php://stdout") || !strcmp(v->s->s, "php://output") ? 1 : !strcmp(v->s->s, "php://stderr") ? 2 : 0;
+    Value r = fd ? stream_write(vm, &INT(fd), text.s) : file_job(vm, file_give, v, &text, (FileJob){.flags = (int)v[2].i});
+    drop(vm, text);
+    return r;
+}
+STD(copy) { return file_job(vm, file_copy, v, v + 1, (FileJob){}); }
+
+// ---- streams
+
+static void stream_free(Stream *s) { if (--s->left) return; free(s->b); give(s->vm, s, sizeof *s); }
+static void stream_closed(uv_handle_t *h) { stream_free(h->data); }
+static void stream_shut(Stream *s) {
+    if (!s->open) return;
+    s->open = false;
+    if (s->kind == S_UV) uv_close(&s->h, stream_closed); else if (s->kind == S_FILE && s->fd > 2) FS(close(NULL, &r, s->fd, NULL));
+    Task *t = task_at(s->vm, s->reader);
+    if (t) task_end(s->vm, t, NO, false);
+}
+static void stream_end(Vm *vm, void *p) { stream_shut(p); stream_free(p); }
+static Stream *stream_new(Vm *vm, int kind) {
+    Stream *s = take(vm, sizeof *s);
+    *s = (Stream){.vm = vm, .kind = kind, .fd = -1, .open = true, .timeout = -1, .left = 1, .read = true, .write = true, .mode = "r+"};
+    return s;
+}
+static Value stream_value(Vm *vm, Stream *s) {
+    struct Stdx *x = stdx_of(vm);
+    if (!x->stream) x->stream = thing_type(vm, "Stream", stream_end, NULL);
+    return thing(vm, x->stream, s);
+}
+
+static double uv_step(void *x) { uv_run(x, UV_RUN_NOWAIT); int ms = uv_backend_timeout(x); return ms < 0 ? -1 : ms / 1000.0; }
+static uv_loop_t *uv(Vm *vm) { // joins our loop the first time
+    struct Stdx *x = stdx_of(vm);
+    if (x->uv) return x->uv;
+    x->uv = keep(vm, sizeof *x->uv);
+    uv_loop_init(x->uv);
+    uv_async_init(x->uv, &x->always, NULL); // with nothing active uv_run looks at nothing, and what we watch would stay ready for ever
+#ifdef _WIN32
+    PhFd fd = x->uv->iocp; // libuv does not show it, but it is a field of its header
+#else
+    PhFd fd = uv_backend_fd(x->uv);
+    signal(SIGPIPE, SIG_IGN); // who writes gets an error
+#endif
+    ph_add(vm, (PhLoop){.fd = &fd, .step = uv_step, .x = x->uv});
+    return x->uv;
+}
+static void uv_shut(uv_handle_t *h, void *x) { if (!uv_is_closing(h)) uv_close(h, NULL); }
+static void uv_end(Vm *vm) { // the values are gone already: what is left is ours
+    struct Stdx *x = stdx_of(vm);
+    drop(vm, x->io_error);
+    for (int i = 0; i < 3; i++) drop(vm, x->std[i]);
+    if (!x->uv) return;
+    uv_walk(x->uv, uv_shut, NULL);
+    uv_run(x->uv, UV_RUN_DEFAULT);
+    uv_loop_close(x->uv);
+}
+static Stream *stream_uv(Vm *vm, int type) { // a socket, or a pipe
+    Stream *s = stream_new(vm, S_UV);
+    if (type == UV_TCP) uv_tcp_init(uv(vm), &s->tcp); else uv_pipe_init(uv(vm), &s->pipe, 0);
+    s->h.data = s;
+    s->left++;
+    return s;
+}
+static Stream *stream_fd(Vm *vm, int fd) { // 0, 1, 2
+    uv_handle_type k = fd ? UV_FILE : uv_guess_handle(fd); // what we write on 1 and 2 goes out at once
+    Stream *s = stream_new(vm, k == UV_TTY || k == UV_NAMED_PIPE ? S_UV : S_FILE);
+    s->read = !fd; s->write = fd; s->fd = fd; s->pos = -1;
+    strcpy(s->mode, fd ? "w" : "r");
+    if (s->kind == S_FILE) return s;
+    if (k == UV_TTY) uv_tty_init(uv(vm), &s->tty, fd, 0); else { uv_pipe_init(uv(vm), &s->pipe, 0); uv_pipe_open(&s->pipe, fd); }
+    s->h.data = s;
+    s->left++;
+    return s;
+}
+static Stream *stream_of(Vm *vm, Value *v, Value *err) { // NULL: not one, or closed. STDIN, STDOUT, STDERR are 0, 1, 2
+    struct Stdx *x = stdx_of(vm);
+    if (v->t == T_INT && v->i >= 0 && v->i <= 2) { if (!x->std[v->i].t) x->std[v->i] = stream_value(vm, stream_fd(vm, (int)v->i)); v = x->std + v->i; }
+    Stream *s = v->t == T_MEM && x->stream && v->m->type == x->stream ? THING(*v) : NULL;
+    if (s && s->open && !s->busy) return s;
+    *err = s && s->open ? error_new(vm, "Error", "another coroutine is using this stream") : error_new(vm, "TypeError", "(): Argument #1 ($stream) must be an open stream resource");
+    vm->failed = true;
+    return NULL;
+}
+static Value f_fseek(Vm *vm, int n, Value *v);
+#define STREAM(s, i) Value wrong; Stream *s = stream_of(vm, v + i, &wrong); if (!s) return wrong
+
+static void stream_room(Stream *s, size_t n) {
+    if (s->at == s->len) s->at = s->len = 0;
+    if (s->at && s->len + n > s->room) { memmove(s->b, s->b + s->at, s->len - s->at); s->len -= s->at; s->at = 0; }
+    if (s->len + n > s->room) { s->room = (s->len + n) * 2; s->b = realloc(s->b, s->room); if (!s->b) { fputs("ph: out of memory\n", stderr); exit(70); } }
+}
+static bool stream_has(Stream *s) { // enough for the reader? How much, in take
+    size_t n = s->len - s->at;
+    char *nl = s->how == LINE && n ? memchr(s->b + s->at, '\n', n) : NULL;
+    s->take = nl ? (size_t)(nl - s->b) + 1 - s->at : n;
+    if (s->take > s->want) s->take = s->want;
+    return nl || s->eof || (s->how == SOME ? n > 0 : n >= s->want);
+}
+static Value stream_take(Vm *vm, Stream *s) {
+    size_t at = s->at, n = s->take;
+    s->at += n;
+    if (s->wrong) { int e = s->wrong; s->wrong = 0; if (!n) return io_wrong(vm, e, "Read of %llu bytes failed", (unsigned long long)s->want); }
+    return !n && s->how == LINE ? NO : TXT(s->b + at, n);
+}
+typedef struct { PhJob j; Stream *s; Value of, text; int e; } StreamJob;
+static void stream_fill(PhJob *j) { // of a file, on another thread
+    Stream *s = ((StreamJob *)j)->s;
+    while (!stream_has(s)) {
+        size_t n = s->len - s->at > 32768 ? s->len - s->at : 32768;
+        if (s->how != LINE && s->want - (s->len - s->at) > n && s->want < 1u << 30) n = s->want - (s->len - s->at);
+        stream_room(s, n);
+        int e = FS(read(NULL, &r, s->fd, &(uv_buf_t){.base = s->b + s->len, .len = (u32)n}, 1, s->pos, NULL));
+        if (e <= 0) { s->eof = true; s->wrong = e == UV_EOF ? 0 : e; continue; }
+        s->len += (size_t)e;
+        if (s->pos >= 0) s->pos += e;
+    }
+}
+static void stream_pour(PhJob *j) { // writes to a file, on another thread
+    StreamJob *w = (StreamJob *)j;
+    Str *t = w->text.s;
+    for (size_t done = 0; done < t->len; done += (size_t)w->e) {
+        w->e = FS(write(NULL, &r, w->s->fd, &(uv_buf_t){.base = t->s + done, .len = (u32)(t->len - done)}, 1, w->s->append ? -1 : w->s->pos, NULL));
+        if (w->e < 0) return;
+        if (w->s->pos >= 0) w->s->pos += w->e;
+    }
+}
+static Value stream_done(Vm *vm, PhJob *j) {
+    StreamJob *w = (StreamJob *)j;
+    w->s->busy = false;
+    Value x = w->text.t != T_STR ? stream_take(vm, w->s) : w->e < 0 ? io_wrong(vm, w->e, "fwrite(): Write of %u bytes failed", w->text.s->len) : INT(w->text.s->len);
+    drop(vm, w->text);
+    drop(vm, w->of);
+    give(vm, w, sizeof *w);
+    return x;
+}
+static Value stream_job(Vm *vm, Stream *s, Value of, void (*work)(PhJob *), Value text) {
+    StreamJob *w = take(vm, sizeof *w);
+    if (of.t == T_INT) of = stdx_of(vm)->std[of.i];
+    *w = (StreamJob){{.work = work, .after = stream_done}, s, copy(of), text, 0};
+    s->busy = true;
+    return ph_job(vm, &w->j);
+}
+static void uv_room(uv_handle_t *h, size_t n, uv_buf_t *b) { Stream *s = h->data; stream_room(s, 65536); *b = uv_buf_init(s->b + s->len, 65536); }
+static void uv_came(uv_stream_t *h, ssize_t n, const uv_buf_t *b) {
+    Stream *s = h->data;
+    if (n > 0) s->len += (size_t)n;
+    if (n < 0) { s->eof = true; s->wrong = n == UV_EOF ? 0 : (int)n; }
+    bool waits = task_at(s->vm, s->reader);
+    if (waits && stream_has(s)) ends(s->vm, s->reader, stream_take(s->vm, s));
+    if (n < 0 || (!waits && s->len - s->at > 1 << 18)) { uv_read_stop(h); s->on = false; } // who sends has to wait
+}
+static Value stream_read(Vm *vm, Value *v, u64 want, int how) {
+    STREAM(s, 0);
+    if (!s->read) return io_wrong(vm, UV_EBADF, "Read of %llu bytes failed", (unsigned long long)want);
+    if (s->kind == S_UV && task_at(vm, s->reader)) RAISE("Error", "another coroutine is using this stream");
+    s->want = want; s->how = how;
+    if (s->kind != S_UV) s->eof = false;
+    if (stream_has(s)) return stream_take(vm, s);
+    if (s->kind == S_MEMORY) { s->eof = true; stream_has(s); return stream_take(vm, s); }
+    if (s->kind == S_FILE) return stream_job(vm, s, *v, stream_fill, NIL);
+    if (!s->on) { int e = uv_read_start(&s->s, uv_room, uv_came); if (e) return io_wrong(vm, e, "Read of %llu bytes failed", (unsigned long long)want); s->on = true; }
+    s->reader = ph_waits(vm, s->timeout);
+    return NIL;
+}
+typedef struct { uv_write_t r; Vm *vm; PhTicket who; Value text; } Write;
+static void uv_wrote(uv_write_t *r, int e) {
+    Write *w = (Write *)r;
+    ends(w->vm, w->who, e ? io_wrong(w->vm, e, "fwrite(): Send of %u bytes failed", w->text.s->len) : INT(w->text.s->len));
+    drop(w->vm, w->text);
+    give(w->vm, w, sizeof *w);
+}
+static Value stream_write(Vm *vm, Value *v, Str *t) {
+    STREAM(s, 0);
+    if (!s->write) return io_wrong(vm, UV_EBADF, "fwrite(): Write of %u bytes failed", t->len);
+    if (!t->len) return INT(0);
+    if (s->kind == S_MEMORY) {
+        size_t at = s->append ? s->len : s->at, end = at + t->len;
+        if (end > s->room) s->b = realloc(s->b, s->room = end * 2);
+        memcpy(s->b + at, t->s, t->len);
+        s->at = end;
+        if (end > s->len) s->len = end;
+        return INT(t->len);
+    }
+    if (s->kind == S_FILE) {
+        if (s->pos >= 0) s->pos -= (i64)(s->len - s->at); // what was read in advance is forgotten
+        s->at = s->len = 0;
+        if (s->fd == 1) finish(vm);
+        return stream_job(vm, s, *v, stream_pour, copy(STR(t)));
+    }
+    int n = uv_try_write(&s->s, &(uv_buf_t){.base = t->s, .len = t->len}, 1);
+    if (n == (int)t->len) return INT(n);
+    if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) return io_wrong(vm, n, "fwrite(): Send of %u bytes failed", t->len);
+    if (n < 0) n = 0;
+    Write *w = take(vm, sizeof *w);
+    *w = (Write){.vm = vm, .text = copy(STR(t))};
+    int e = uv_write(&w->r, &s->s, &(uv_buf_t){.base = t->s + n, .len = t->len - (u32)n}, 1, uv_wrote);
+    if (e) { drop(vm, w->text); give(vm, w, sizeof *w); return io_wrong(vm, e, "fwrite(): Send of %u bytes failed", t->len); }
+    w->who = ph_waits(vm, -1);
+    return NIL;
+}
+STD(fopen) {
+    const char *path = v->s->s, *m = v[1].s->s;
+    bool plus = strchr(m, '+');
+    int how = *m == 'r' ? 0 : *m == 'w' ? UV_FS_O_CREAT | UV_FS_O_TRUNC : *m == 'a' ? UV_FS_O_CREAT | UV_FS_O_APPEND : *m == 'x' ? UV_FS_O_CREAT | UV_FS_O_EXCL : *m == 'c' ? UV_FS_O_CREAT : -1;
+    if (how < 0) return io_wrong(vm, 0, "fopen(%s): Failed to open stream: `%s' is not a valid mode for fopen", path, m);
+    if (!strcmp(path, "php://stdin") || !strcmp(path, "php://stdout") || !strcmp(path, "php://stderr")) { Value i = INT(path[8] == 'i' ? 0 : path[8] == 'o' ? 1 : 2), e; stream_of(vm, &i, &e); vm->failed = false; return copy(stdx_of(vm)->std[i.i]); }
+    bool memory = !strcmp(path, "php://memory") || !strncmp(path, "php://temp", 10);
+    int fd = memory ? -1 : FS(open(NULL, &r, path, how | (plus ? UV_FS_O_RDWR : *m == 'r' ? UV_FS_O_RDONLY : UV_FS_O_WRONLY), 0666, NULL));
+    if (!memory && fd < 0) return io_wrong(vm, fd, "fopen(%s): Failed to open stream", path);
+    if (!memory && (fs_of(fd).st_mode & S_IFMT) == S_IFDIR) { FS(close(NULL, &r, fd, NULL)); return io_wrong(vm, UV_EISDIR, "fopen(%s): Failed to open stream", path); }
+    Stream *s = stream_new(vm, memory ? S_MEMORY : S_FILE);
+    s->fd = fd; s->read = memory || plus || *m == 'r'; s->write = memory || plus || *m != 'r'; s->append = *m == 'a';
+    s->pos = memory || (fs_of(fd).st_mode & S_IFMT) == S_IFREG ? 0 : -1;
+    snprintf(s->mode, sizeof s->mode, "%s", m);
+    return stream_value(vm, s);
+}
+STD(fclose) { STREAM(s, 0); stream_shut(s); return YES; }
+STD(fread) { if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0"); STREAM(s, 0); return stream_read(vm, v, (u64)v[1].i, s->kind == S_UV ? SOME : ALL); }
+STD(fgets) { if (v[1].t == T_INT && v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0"); return stream_read(vm, v, v[1].t == T_INT ? (u64)v[1].i - 1 : UINT64_MAX, LINE); }
+STD(fgetc) { return stream_read(vm, v, 1, LINE); }
+STD(stream_get_contents) {
+    if (v[2].i >= 0) { Value w[3] = {v[0], v[2], INT(0)}, r = f_fseek(vm, 3, w); if (vm->failed) return r; if (r.i < 0) return NO; }
+    return stream_read(vm, v, v[1].t == T_INT && v[1].i >= 0 ? (u64)v[1].i : UINT64_MAX, ALL);
+}
+STD(fwrite) {
+    if (v[2].t != T_INT || v[2].i >= v[1].s->len) return stream_write(vm, v, v[1].s);
+    Str *t = str_new(vm, v[1].s->s, v[2].i > 0 ? (size_t)v[2].i : 0);
+    Value r = stream_write(vm, v, t);
+    drop(vm, STR(t));
+    return r;
+}
+STD(feof) { STREAM(s, 0); return BOOL(s->eof && s->at == s->len); }
+STD(ftell) { STREAM(s, 0); return s->kind == S_MEMORY ? INT((i64)s->at) : s->kind == S_FILE && s->pos >= 0 ? INT(s->pos - (i64)(s->len - s->at)) : NO; }
+STD(fseek) {
+    STREAM(s, 0);
+    if (s->kind == S_UV || s->pos < 0) return INT(-1);
+    uv_stat_t t = v[2].i == 2 && s->kind == S_FILE ? fs_of(s->fd) : (uv_stat_t){0};
+    i64 to = v[1].i + (v[2].i == 1 ? f_ftell(vm, 1, v).i : v[2].i == 2 ? s->kind == S_MEMORY ? (i64)s->len : (i64)t.st_size : 0);
+    if (to < 0 || (s->kind == S_MEMORY && to > (i64)s->len)) return INT(-1);
+    s->eof = false;
+    if (s->kind == S_MEMORY) s->at = (size_t)to; else { s->pos = to; s->at = s->len = 0; }
+    return INT(0);
+}
+STD(rewind) { Value w[3] = {v[0], INT(0), INT(0)}, r = f_fseek(vm, 3, w); return vm->failed ? r : BOOL(!r.i); }
+STD(ftruncate) {
+    if (v[1].i < 0) RAISE("ValueError", "(): Argument #2 ($size) must be greater than or equal to 0");
+    STREAM(s, 0);
+    if (!s->write || s->kind == S_UV) return NO;
+    if (s->kind == S_FILE) return BOOL(!FS(ftruncate(NULL, &r, s->fd, v[1].i, NULL)));
+    size_t size = (size_t)v[1].i;
+    if (size > s->room) s->b = realloc(s->b, s->room = size);
+    if (size > s->len) memset(s->b + s->len, 0, size - s->len);
+    s->len = size;
+    if (s->at > size) s->at = size;
+    return YES;
+}
+STD(fflush) { STREAM(s, 0); return YES; }
+STD(fsync) { STREAM(s, 0); return BOOL(s->kind == S_FILE && !FS(fsync(NULL, &r, s->fd, NULL))); }
+STD(fstat) { STREAM(s, 0); uv_stat_t t = s->kind == S_FILE ? fs_of(s->fd) : (uv_stat_t){.st_size = s->len, .st_mode = 33206}; return stat_value(vm, &t); }
+STD(stream_isatty) { STREAM(s, 0); return BOOL(s->kind == S_UV ? s->h.type == UV_TTY : s->kind == S_FILE && uv_guess_handle(s->fd) == UV_TTY); }
+STD(stream_set_timeout) { STREAM(s, 0); s->timeout = (double)v[1].i + (double)v[2].i / 1e6; return YES; }
+STD(stream_get_meta_data) {
+    STREAM(s, 0);
+    Arr *a = arr_new(vm);
+    arr_put(vm, a, "timed_out", BOOL(0)); arr_put(vm, a, "blocked", BOOL(1)); arr_put(vm, a, "eof", BOOL(s->eof && s->at == s->len));
+    arr_put(vm, a, "stream_type", str_lit(vm, s->kind == S_MEMORY ? "MEMORY" : s->kind == S_FILE ? "STDIO" : s->h.type == UV_TCP ? "tcp_socket" : s->h.type == UV_TTY ? "tty" : "pipe"));
+    arr_put(vm, a, "mode", str_lit(vm, s->mode)); arr_put(vm, a, "unread_bytes", INT((i64)(s->len - s->at))); arr_put(vm, a, "seekable", BOOL(s->kind != S_UV && s->pos >= 0));
+    return ARR(a);
+}
+STD(fputcsv) { // $stream, $fields, $separator, $enclosure, $escape, $eol
+    Str *out = str_new(vm, "", 0);
+    char sep = *v[2].s->s, q = *v[3].s->s, esc = *v[4].s->s, stop[] = {sep, q, esc ? esc : q, '\n', '\r', '\t', ' ', 0};
+    bool first = true;
+    EACH(v[1].a, i, x) {
+        if (!first) out = str_add(vm, out, &sep, 1);
+        first = false;
+        Str *t = to_str(vm, x);
+        bool in = false, quoted = false;
+        for (u32 k = 0; k < t->len && !quoted; k++) quoted = t->s[k] && strchr(stop, t->s[k]);
+        if (!quoted) out = str_add(vm, out, t->s, t->len);
+        else {
+            out = str_add(vm, out, &q, 1);
+            for (u32 k = 0; k < t->len; k++) { if (esc && esc != q && t->s[k] == esc) in = true; else if (!in && t->s[k] == q) out = str_add(vm, out, &q, 1); else in = false; out = str_add(vm, out, t->s + k, 1); }
+            out = str_add(vm, out, &q, 1);
+        }
+        drop(vm, STR(t));
+    }
+    out = str_add(vm, out, v[5].s->s, v[5].s->len);
+    Value r = stream_write(vm, v, out);
+    drop(vm, STR(out));
+    return r;
+}
+
+STD(is_resource) { struct Stdx *x = stdx_of(vm); return BOOL(v->t == T_MEM && (v->m->type == x->proc || (v->m->type == x->stream && ((Stream *)THING(*v))->open))); }
+
+// ---- sockets. The functions of PHP are in the table, written in ph with these
+
+static Value uv_wrong(Vm *vm, int e) { Arr *a = arr_new(vm); arr_push(vm, a, INT(e < 0 ? -e : e)); arr_push(vm, a, str_lit(vm, io_text(e))); return ARR(a); } // for $error_code and $error_message
+typedef struct { PhJob j; Value host; int family, e; struct addrinfo *list; } Dns;
+static void dns_ask(PhJob *j) { Dns *d = (Dns *)j; d->e = getaddrinfo(d->host.s->s, NULL, &(struct addrinfo){.ai_socktype = SOCK_STREAM, .ai_family = d->family}, &d->list); }
+static Value dns_over(Vm *vm, PhJob *j) {
+    Dns *d = (Dns *)j;
+    Arr *a = arr_new(vm);
+    for (struct addrinfo *i = d->e ? NULL : d->list; i; i = i->ai_next) { char b[80]; if (!uv_ip_name(i->ai_addr, b, sizeof b)) arr_push(vm, a, str_lit(vm, b)); }
+    if (!d->e) freeaddrinfo(d->list);
+    drop(vm, d->host);
+    give(vm, d, sizeof *d);
+    return ARR(a);
+}
+STD(_resolve) { // the addresses of a name
+    uv(vm); // Windows wants its sockets ready
+    Dns *d = take(vm, sizeof *d);
+    *d = (Dns){{.work = dns_ask, .after = dns_over}, copy(v[0]), v[1].i == 4 ? AF_INET : AF_UNSPEC, 0, NULL};
+    return ph_job(vm, &d->j);
+}
+static bool address(const char *host, i64 port, struct sockaddr_storage *to) { return uv_ip4_addr(host, (int)port, (struct sockaddr_in *)to) && uv_ip6_addr(host, (int)port, (struct sockaddr_in6 *)to); }
+typedef struct { uv_connect_t r; Vm *vm; PhTicket who; Stream *s; } Connect;
+static void uv_connected(uv_connect_t *r, int e) {
+    Connect *c = (Connect *)r;
+    if (e) stream_end(c->vm, c->s); else if (c->s->h.type == UV_TCP) uv_tcp_nodelay(&c->s->tcp, 1);
+    ends(c->vm, c->who, e ? uv_wrong(c->vm, e) : stream_value(c->vm, c->s));
+    give(c->vm, c, sizeof *c);
+}
+STD(_connect) { // to an address, or, without a port, to a pipe
+    struct sockaddr_storage to;
+    if (v[1].i >= 0 && address(v->s->s, v[1].i, &to)) return uv_wrong(vm, UV_EINVAL);
+    Connect *c = take(vm, sizeof *c);
+    *c = (Connect){.vm = vm, .s = stream_uv(vm, v[1].i >= 0 ? UV_TCP : UV_NAMED_PIPE)};
+    int e = 0;
+    if (v[1].i >= 0) e = uv_tcp_connect(&c->r, &c->s->tcp, (struct sockaddr *)&to, uv_connected); else uv_pipe_connect(&c->r, &c->s->pipe, v->s->s, uv_connected);
+    if (e) { stream_end(vm, c->s); give(vm, c, sizeof *c); return uv_wrong(vm, e); }
+    c->who = ph_waits(vm, v[2].t == T_FLT ? v[2].d : -1);
+    return NIL;
+}
+static Value stream_next(Vm *vm, Stream *s) { // the next connection
+    s->waiting--;
+    Stream *c = stream_uv(vm, s->h.type);
+    int e = uv_accept(&s->s, &c->s);
+    if (e) { stream_end(vm, c); return io_wrong(vm, e, "stream_socket_accept(): Accept failed"); }
+    if (c->h.type == UV_TCP) uv_tcp_nodelay(&c->tcp, 1);
+    return stream_value(vm, c);
+}
+static void uv_asked(uv_stream_t *h, int e) { Stream *s = h->data; if (e) return; s->waiting++; if (task_at(s->vm, s->reader)) ends(s->vm, s->reader, stream_next(s->vm, s)); }
+STD(_listen) {
+    struct sockaddr_storage at;
+    if (v[1].i >= 0 && address(v->s->s, v[1].i, &at)) return uv_wrong(vm, UV_EINVAL);
+    Stream *s = stream_uv(vm, v[1].i >= 0 ? UV_TCP : UV_NAMED_PIPE);
+    int e = v[1].i >= 0 ? uv_tcp_bind(&s->tcp, (struct sockaddr *)&at, 0) : uv_pipe_bind(&s->pipe, v->s->s);
+    if (!e) e = uv_listen(&s->s, 511, uv_asked);
+    if (e) { stream_end(vm, s); return uv_wrong(vm, e); }
+    s->read = s->write = false;
+    return stream_value(vm, s);
+}
+STD(_accept) {
+    STREAM(s, 0);
+    if (s->kind != S_UV || s->read) return NO;
+    if (task_at(vm, s->reader)) RAISE("Error", "another coroutine is using this stream");
+    if (s->waiting) return stream_next(vm, s);
+    s->reader = ph_waits(vm, v[1].t == T_FLT ? v[1].d : -1);
+    return NIL;
+}
+STD(stream_socket_get_name) {
+    STREAM(s, 0);
+    struct sockaddr_storage a; char b[1100], ip[80]; int size = sizeof a; size_t k = sizeof b;
+    if (s->kind != S_UV) return NO;
+    if (s->h.type != UV_TCP) return (v[1].i ? uv_pipe_getpeername : uv_pipe_getsockname)(&s->pipe, b, &k) ? NO : TXT(b, k);
+    if ((v[1].i ? uv_tcp_getpeername : uv_tcp_getsockname)(&s->tcp, (struct sockaddr *)&a, &size) || uv_ip_name((struct sockaddr *)&a, ip, sizeof ip)) return NO;
+    snprintf(b, sizeof b, a.ss_family == AF_INET6 ? "[%s]:%d" : "%s:%d", ip, ntohs(a.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port));
+    return str_lit(vm, b);
+}
+static void uv_said(uv_shutdown_t *r, int e) { free(r); }
+STD(stream_socket_shutdown) { // the other reads the end, and can still write
+    STREAM(s, 0);
+    if (s->kind != S_UV) return NO;
+    if (!v[1].i) return YES;
+    uv_shutdown_t *r = malloc(sizeof *r);
+    s->write = false;
+    if (!uv_shutdown(r, &s->s, uv_said)) return YES;
+    free(r);
+    return NO;
+}
+
+// ---- processes
+
+typedef struct { uv_process_t h; Vm *vm; bool over; i64 code; int sig; PhTicket who; u32 left; Value command; } Proc;
+static void proc_free(Proc *p) { if (--p->left) return; drop(p->vm, p->command); give(p->vm, p, sizeof *p); }
+static void proc_closed(uv_handle_t *h) { proc_free((Proc *)h); }
+static void proc_end(Vm *vm, void *x) { Proc *p = x; if (p->left > 1) uv_close((uv_handle_t *)&p->h, proc_closed); proc_free(p); }
+static void uv_exited(uv_process_t *h, i64 code, int sig) { Proc *p = (Proc *)h; p->over = true; p->code = sig ? -1 : code; p->sig = sig; ends(p->vm, p->who, INT(p->code)); }
+STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a stream, or null. $cwd, $env. Gives the process and our side of the pipes
+    struct Stdx *x = stdx_of(vm);
+    Stream *mine[16] = {0};
+    uv_stdio_container_t io[16] = {0};
+    char *arg[260], *env[1000], *line = NULL;
+    u32 k = 0, m = 0;
+    int count = 0;
+    Value held = ARR(arr_new(vm));
+    #define AS_TEXT(x) ({ Value t_ = STR(to_str(vm, x)); arr_push(vm, held.a, t_); t_.s->s; })
+    finish(vm);
+    uv_process_options_t o = {.exit_cb = uv_exited, .args = arg, .stdio = io, .flags = UV_PROCESS_WINDOWS_HIDE, .cwd = v[2].t == T_STR ? v[2].s->s : NULL};
+    if (v[0].t == T_ARR) EACH(v[0].a, i, a) { if (k < 255) arg[k++] = AS_TEXT(a); }
+    else {
+        size_t n = strlen(AS_TEXT(v)) + 3;
+        line = malloc(n);
+#ifdef _WIN32
+        snprintf(line, n, "\"%s\"", AS_TEXT(v));
+        arg[k++] = "cmd.exe"; arg[k++] = "/s"; arg[k++] = "/c";
+        o.flags |= UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
+#else
+        strcpy(line, AS_TEXT(v));
+        arg[k++] = "/bin/sh"; arg[k++] = "-c";
+#endif
+        arg[k++] = line;
+    }
+    arg[k] = NULL;
+    o.file = arg[0];
+    if (v[3].t == T_ARR) { EACH(v[3].a, i, e) { Value name = key_at(v[3].a, i); Str *s = to_str(vm, &name); s = str_add(vm, s, "=", 1); s = str_text(vm, s, e); arr_push(vm, held.a, STR(s)); if (m < 999) env[m++] = s->s; } env[m] = NULL; o.env = env; }
+    EACH(v[1].a, i, a) {
+        Value at = key_at(v[1].a, i), wrong;
+        if (at.t != T_INT || at.i < 0 || at.i > 15) continue;
+        if (at.i >= count) count = (int)at.i + 1;
+        Stream *s = a->t == T_NULL || a->t == T_STR ? NULL : stream_of(vm, a, &wrong);
+        if (vm->failed) { for (u32 j = 0; j < 16; j++) if (mine[j]) stream_end(vm, mine[j]); drop(vm, held); free(line); return wrong; }
+        if (a->t == T_STR) {
+            s = mine[at.i] = stream_uv(vm, UV_NAMED_PIPE);
+            bool in = a->s->s[0] == 'r';
+            s->read = !in; s->write = in;
+            io[at.i] = (uv_stdio_container_t){.flags = UV_CREATE_PIPE | (in ? UV_READABLE_PIPE : UV_WRITABLE_PIPE), .data.stream = &s->s};
+        } else if (s && s->fd >= 0) io[at.i] = (uv_stdio_container_t){.flags = UV_INHERIT_FD, .data.fd = s->fd};
+        else if (s && s->kind == S_UV) io[at.i] = (uv_stdio_container_t){.flags = UV_INHERIT_STREAM, .data.stream = &s->s};
+    }
+    o.stdio_count = count;
+    Proc *p = take(vm, sizeof *p);
+    *p = (Proc){.vm = vm, .left = 2, .command = v[0].t == T_ARR ? copy(arr_at(v[0].a, 0, NULL) ? *arr_at(v[0].a, 0, NULL) : NIL) : copy(v[0])};
+    int e = uv_spawn(uv(vm), &p->h, &o);
+    drop(vm, held);
+    free(line);
+    if (!x->proc) x->proc = thing_type(vm, "Process", proc_end, NULL);
+    Value process = thing(vm, x->proc, p);
+    Arr *pipes = arr_new(vm), *r = arr_new(vm);
+    for (u32 i = 0; i < 16; i++) if (mine[i]) { Value s = stream_value(vm, mine[i]); if (e) drop(vm, s); else set(vm, arr_slot(vm, pipes, i, NULL), s); }
+    if (e) { drop(vm, process); drop(vm, ARR(pipes)); drop(vm, ARR(r)); return uv_wrong(vm, e); }
+    arr_push(vm, r, process); arr_push(vm, r, ARR(pipes));
+    return ARR(r);
+    #undef AS_TEXT
+}
+#define PROC(p) struct Stdx *x = stdx_of(vm); if (v->t != T_MEM || !x->proc || v->m->type != x->proc) RAISE("TypeError", "(): Argument #1 ($process) must be an open process resource"); Proc *p = THING(*v)
+STD(proc_close) { PROC(p); if (p->over) return INT(p->code); p->who = ph_waits(vm, -1); return NIL; }
+STD(proc_terminate) { PROC(p); return BOOL(!p->over && !uv_process_kill(&p->h, (int)v[1].i)); }
+STD(proc_get_status) {
+    PROC(p);
+    Arr *a = arr_new(vm);
+    arr_put(vm, a, "command", copy(p->command)); arr_put(vm, a, "pid", INT(p->h.pid)); arr_put(vm, a, "running", BOOL(!p->over)); arr_put(vm, a, "signaled", BOOL(p->sig != 0));
+    arr_put(vm, a, "stopped", BOOL(0)); arr_put(vm, a, "exitcode", INT(p->over ? p->code : -1)); arr_put(vm, a, "termsig", INT(p->sig)); arr_put(vm, a, "stopsig", INT(0));
+    return ARR(a);
+}
+
+STD(escapeshellarg) {
+#ifdef _WIN32
+    const char *q = "\"", *in = NULL, *out = " "; // cmd cannot have these inside
+#else
+    const char *q = "'", *in = "'", *out = "'\\''";
+#endif
+    Str *s = str_new(vm, q, 1);
+    for (u32 i = 0; i < v->s->len; i++) { bool bad = in ? v->s->s[i] == *in : !!strchr("\"%!", v->s->s[i]); s = str_add(vm, s, bad ? out : v->s->s + i, bad ? strlen(out) : 1); }
+    return STR(str_add(vm, s, q, 1));
+}
+
 // ------------------------------------------------------------------------------------ the tables
 
 static const StdConst stdx_consts[] = {
     {"PDO.PARAM_NULL", {.i = 0, .t = T_INT}, NULL}, {"PDO.PARAM_INT", {.i = 1, .t = T_INT}, NULL}, {"PDO.PARAM_STR", {.i = 2, .t = T_INT}, NULL}, {"PDO.PARAM_LOB", {.i = 3, .t = T_INT}, NULL}, {"PDO.PARAM_BOOL", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_DEFAULT", {.i = 0, .t = T_INT}, NULL}, {"PDO.FETCH_ASSOC", {.i = 2, .t = T_INT}, NULL}, {"PDO.FETCH_NUM", {.i = 3, .t = T_INT}, NULL}, {"PDO.FETCH_BOTH", {.i = 4, .t = T_INT}, NULL}, {"PDO.FETCH_OBJ", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_COLUMN", {.i = 7, .t = T_INT}, NULL}, {"PDO.FETCH_KEY_PAIR", {.i = 12, .t = T_INT}, NULL}, {"PDO.FETCH_GROUP", {.i = 65536, .t = T_INT}, NULL}, {"PDO.FETCH_UNIQUE", {.i = 196608, .t = T_INT}, NULL}, {"PDO.ATTR_TIMEOUT", {.i = 2, .t = T_INT}, NULL}, {"PDO.ATTR_ERRMODE", {.i = 3, .t = T_INT}, NULL}, {"PDO.ATTR_SERVER_VERSION", {.i = 4, .t = T_INT}, NULL}, {"PDO.ATTR_CLIENT_VERSION", {.i = 5, .t = T_INT}, NULL}, {"PDO.ATTR_DRIVER_NAME", {.i = 16, .t = T_INT}, NULL}, {"PDO.ATTR_DEFAULT_FETCH_MODE", {.i = 19, .t = T_INT}, NULL}, {"PDO.ERRMODE_EXCEPTION", {.i = 2, .t = T_INT}, NULL},
 #define K(name, n) {#name, INT(n), NULL}
+    K(STDIN, 0), K(STDOUT, 1), K(STDERR, 2), K(SEEK_SET, 0), K(SEEK_CUR, 1), K(SEEK_END, 2), K(FILE_USE_INCLUDE_PATH, 1), K(FILE_IGNORE_NEW_LINES, 2), K(FILE_SKIP_EMPTY_LINES, 4), K(FILE_APPEND, 8), K(LOCK_SH, 1), K(LOCK_EX, 2), K(LOCK_UN, 3), K(LOCK_NB, 4),
+    K(PATHINFO_DIRNAME, 1), K(PATHINFO_BASENAME, 2), K(PATHINFO_EXTENSION, 4), K(PATHINFO_FILENAME, 8), K(PATHINFO_ALL, 15), K(SCANDIR_SORT_ASCENDING, 0), K(SCANDIR_SORT_DESCENDING, 1), K(SCANDIR_SORT_NONE, 2), K(FNM_NOESCAPE, 1), K(FNM_PATHNAME, 2), K(FNM_PERIOD, 4), K(FNM_CASEFOLD, 16),
+    K(GLOB_MARK, 8), K(GLOB_NOCHECK, 16), K(GLOB_NOSORT, 32), K(GLOB_BRACE, 128), K(GLOB_ONLYDIR, 1073741824), K(STREAM_CLIENT_CONNECT, 4), K(STREAM_SERVER_BIND, 4), K(STREAM_SERVER_LISTEN, 8), K(STREAM_SHUT_RD, 0), K(STREAM_SHUT_WR, 1), K(STREAM_SHUT_RDWR, 2),
+    {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
 #undef K
@@ -799,7 +1627,156 @@ static const StdConst stdx_consts[] = {
     K(DATE_RSS, "D, d M Y H:i:s O"), K(DATE_W3C, "Y-m-d\\TH:i:sP"),
 #undef K
 };
+#define PH(...) {#__VA_ARGS__, NULL}
 static const Std stdx_fns[] = {
+    // files
+    {"!error_get_last(): ?array", f_error_get_last}, {"!error_clear_last(): void", f_error_clear_last}, {"!_wrong(string $message): bool", f__wrong},
+    {"!file_exists(path $filename): bool", f_file_exists}, {"!is_file(path $filename): bool", f_is_file}, {"!is_dir(path $filename): bool", f_is_dir}, {"!is_link(path $filename): bool", f_is_link},
+    {"!is_readable(path $filename): bool", f_is_readable}, {"!is_writable(path $filename): bool", f_is_writable}, {"!is_writeable(path $filename): bool", f_is_writable},
+    {"!filesize(path $filename): int|false", f_filesize}, {"!filemtime(path $filename): int|false", f_filemtime}, {"!fileatime(path $filename): int|false", f_fileatime}, {"!filectime(path $filename): int|false", f_filectime},
+    {"!fileperms(path $filename): int|false", f_fileperms}, {"!fileowner(path $filename): int|false", f_fileowner}, {"!filegroup(path $filename): int|false", f_filegroup}, {"!fileinode(path $filename): int|false", f_fileinode},
+    {"!filetype(path $filename): string|false", f_filetype}, {"!stat(path $filename): array|false", f_stat}, {"!lstat(path $filename): array|false", f_lstat},
+    {"!unlink(path $filename, mixed $context = null): bool", f_unlink}, {"!rmdir(path $directory, mixed $context = null): bool", f_rmdir}, {"!rename(path $from, path $to, mixed $context = null): bool", f_rename},
+    {"!link(path $target, path $link): bool", f_link}, {"!symlink(path $target, path $link): bool", f_symlink}, {"!chmod(path $filename, int $permissions): bool", f_chmod},
+    {"!mkdir(path $directory, int $permissions = 511, bool $recursive = false, mixed $context = null): bool", f_mkdir}, {"!touch(path $filename, ?int $mtime = null, ?int $atime = null): bool", f_touch},
+    {"!realpath(path $path): string|false", f_realpath}, {"!readlink(path $path): string|false", f_readlink}, {"!scandir(path $directory, int $sorting_order = 0, mixed $context = null): array|false", f_scandir},
+    {"!getcwd(): string|false", f_getcwd}, {"!chdir(path $directory): bool", f_chdir}, {"!sys_get_temp_dir(): string", f_sys_get_temp_dir}, {"!tempnam(path $directory, path $prefix): string|false", f_tempnam},
+    {"!disk_free_space(path $directory): float|false", f_disk_free_space}, {"!disk_total_space(path $directory): float|false", f_disk_total_space},
+    {"basename(string $path, string $suffix = \"\"): string", f_basename}, {"dirname(string $path, int $levels = 1): string", f_dirname}, {"pathinfo(string $path, int $flags = 15): array|string", f_pathinfo},
+    {"fnmatch(path $pattern, path $filename, int $flags = 0): bool", f_fnmatch}, {"!getenv(?string $name = null, bool $local_only = false): array|string|false", f_getenv}, {"!putenv(path $assignment): bool", f_putenv},
+    {"!gethostname(): string|false", f_gethostname}, {"!getmypid(): int|false", f_getmypid},
+    {"!file_get_contents(path $filename, bool $use_include_path = false, mixed $context = null, int $offset = 0, ?int $length = null): string|false", f_file_get_contents},
+    {"!file(path $filename, int $flags = 0, mixed $context = null): array|false", f_file}, {"!file_put_contents(path $filename, mixed $data, int $flags = 0, mixed $context = null): int|false", f_file_put_contents},
+    {"!copy(path $from, path $to, mixed $context = null): bool", f_copy},
+    {"!fopen(path $filename, string $mode, bool $use_include_path = false, mixed $context = null): resource|false", f_fopen}, {"!fclose(resource $stream): bool", f_fclose}, {"!fread(resource $stream, int $length): string|false", f_fread},
+    {"!fgets(resource $stream, ?int $length = null): string|false", f_fgets}, {"!fgetc(resource $stream): string|false", f_fgetc}, {"!stream_get_contents(resource $stream, ?int $length = null, int $offset = -1): string|false", f_stream_get_contents},
+    {"!fwrite(resource $stream, string $data, ?int $length = null): int|false", f_fwrite}, {"!fputs(resource $stream, string $data, ?int $length = null): int|false", f_fwrite}, {"!feof(resource $stream): bool", f_feof},
+    {"!ftell(resource $stream): int|false", f_ftell}, {"!fseek(resource $stream, int $offset, int $whence = 0): int", f_fseek}, {"!rewind(resource $stream): bool", f_rewind}, {"!ftruncate(resource $stream, int $size): bool", f_ftruncate},
+    {"!fflush(resource $stream): bool", f_fflush}, {"!fsync(resource $stream): bool", f_fsync}, {"!fstat(resource $stream): array|false", f_fstat}, {"!stream_isatty(resource $stream): bool", f_stream_isatty},
+    {"!stream_set_timeout(resource $stream, int $seconds, int $microseconds = 0): bool", f_stream_set_timeout}, {"!stream_get_meta_data(resource $stream): array", f_stream_get_meta_data},
+    {"!fputcsv(resource $stream, array $fields, string $separator = \",\", string $enclosure = \"\\\"\", string $escape = \"\\\\\", string $eol = \"\\n\"): int|false", f_fputcsv}, {"is_resource(mixed $value): bool", f_is_resource},
+    PH(fn fgetcsv($stream, $length = null, $separator = ",", $enclosure = "\"", $escape = "\\") {
+        $l = fgets($stream);
+        if ($l === false) return false;
+        while (substr_count($l, $enclosure) % 2 && ($more = fgets($stream)) !== false) $l ~= $more;
+        $l = preg_replace("/\r?\n$/D", "", $l);
+        return $l === "" ? [null] : str_getcsv($l, $separator, $enclosure, $escape)
+    }),
+    PH(fn readfile($filename) { $s = file_get_contents($filename); if ($s === false) return false; echo $s; return strlen($s) }),
+    PH(fn fpassthru($stream) { $n = 0; while (($s = fread($stream, 65536)) !== false && $s !== "") { echo $s; $n += strlen($s) } return $n }),
+    PH(fn stream_copy_to_stream($from, $to, $length = null, $offset = 0) {
+        if ($offset > 0) fseek($from, $offset, 1);
+        $n = 0;
+        while ($length === null || $n < $length) {
+            $s = fread($from, $length === null ? 65536 : min(65536, $length - $n));
+            if ($s === false || $s === "") break;
+            if (fwrite($to, $s) === false) return false;
+            $n += strlen($s)
+        }
+        return $n
+    }),
+    PH(fn tmpfile() => fopen("php://temp", "w+")),
+    PH(fn readline($prompt = null) { if ($prompt !== null) { echo $prompt; flush() } $l = fgets(0); return $l === false ? false : rtrim($l, "\r\n") }),
+    PH(fn _braces($p) {
+        if (!preg_match("/^(.*?)\\{([^{}]*)\\}(.*)$/sD", $p, ref $m)) return [$p];
+        $r = [];
+        foreach (explode(",", $m[2]) as $x) foreach (_braces($m[1] ~ $x ~ $m[3]) as $y) $r[] = $y;
+        return $r
+    }),
+    PH(fn glob($pattern, $flags = 0) {
+        $all = [];
+        foreach ($flags & 128 ? _braces($pattern) : [$pattern] as $one) {
+            $found = [""]; $parts = explode("/", $one); $last = count($parts) - 1;
+            foreach ($parts as $i: $p) {
+                $next = [];
+                foreach ($found as $d) {
+                    $names = strpbrk($p, "*?[") === false ? [$p] : (scandir($d === "" ? "." : $d) ?: []);
+                    foreach ($names as $name) {
+                        if (count($names) > 1 && !fnmatch($p, $name, 4)) continue;
+                        $f = $d ~ $name;
+                        if ($i < $last ? $f === "" || is_dir($f) : file_exists($f) && (!($flags & 1073741824) || is_dir($f))) $next[] = $i < $last ? $f ~ "/" : ($flags & 8 && is_dir($f) ? $f ~ "/" : $f)
+                    }
+                }
+                $found = $next
+            }
+            foreach ($found as $f) $all[] = $f
+        }
+        return $all || !($flags & 16) ? $all : [$pattern]
+    }),
+    // sockets
+    {"!_resolve(path $host, int $family = 0): array", f__resolve}, {"!_connect(path $host, int $port, ?float $timeout): mixed", f__connect}, {"!_listen(path $host, int $port): mixed", f__listen},
+    {"!_accept(resource $socket, ?float $timeout): mixed", f__accept}, {"!stream_socket_get_name(resource $socket, bool $remote): string|false", f_stream_socket_get_name},
+    {"!stream_socket_shutdown(resource $stream, int $mode): bool", f_stream_socket_shutdown},
+    PH(fn _address($a) {
+        $p = strpos($a, "://"); $kind = $p === false ? "tcp" : substr($a, 0, $p); $a = $p === false ? $a : substr($a, $p + 3);
+        if ($kind === "unix") return [$a, -1];
+        $c = strrpos($a, ":");
+        return $kind === "tcp" && $c !== false ? [trim(substr($a, 0, $c), "[]"), intval(substr($a, $c + 1))] : null
+    }),
+    PH(fn stream_socket_client($address, ref $error_code = null, ref $error_message = null, $timeout = null, $flags = 4, $context = null) {
+        $error_code = 0; $error_message = "";
+        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port or unix://path"];
+        foreach (!$to ? [] : ($to[1] < 0 ? [$to[0]] : _resolve($to[0])) as $ip) {
+            try { $r = _connect($ip, $to[1], $timeout) } catch (TimeoutError $e) { $r = [110, "Connection timed out"] }
+            if (is_object($r)) return $r
+        }
+        $error_code = $r[0]; $error_message = $r[1];
+        return _wrong("stream_socket_client(): Unable to connect to $address ($error_message)")
+    }),
+    PH(fn fsockopen($hostname, $port = -1, ref $error_code = null, ref $error_message = null, $timeout = null) => stream_socket_client($port < 0 ? $hostname : "$hostname:$port", ref $error_code, ref $error_message, $timeout)),
+    PH(fn stream_socket_server($address, ref $error_code = null, ref $error_message = null, $flags = 12, $context = null) {
+        $error_code = 0; $error_message = "";
+        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port or unix://path"];
+        $ip = !$to ? null : ($to[1] < 0 ? $to[0] : (_resolve($to[0])[0] ?? null));
+        if ($ip !== null) $r = _listen($ip, $to[1]);
+        if (is_object($r)) return $r;
+        $error_code = $r[0]; $error_message = $r[1];
+        return _wrong("stream_socket_server(): Unable to connect to $address ($error_message)")
+    }),
+    PH(fn stream_socket_accept($socket, $timeout = null, ref $peer_name = null) {
+        try { $s = _accept($socket, $timeout) } catch (TimeoutError $e) { return _wrong("stream_socket_accept(): Accept failed: Connection timed out") }
+        if ($s) $peer_name = stream_socket_get_name($s, true);
+        return $s
+    }),
+    PH(fn gethostbynamel($hostname) { $r = _resolve($hostname, 4); return $r ? array_values(array_unique($r)) : false }),
+    PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
+    // processes
+    {"!_spawn(string|array $command, array $spec, ?string $cwd, ?array $env): array", f__spawn}, {"!proc_close(resource $process): int", f_proc_close}, {"!proc_terminate(resource $process, int $signal = 15): bool", f_proc_terminate},
+    {"!proc_get_status(resource $process): array", f_proc_get_status}, {"escapeshellarg(path $arg): string", f_escapeshellarg},
+    PH(fn proc_open($command, $descriptor_spec, ref $pipes, $cwd = null, $env_vars = null, $options = null) {
+        $spec = [];
+        foreach ($descriptor_spec as $i: $d) {
+            $spec[$i] = !is_array($d) ? $d : ($d[0] === "pipe" ? $d[1] : ($d[0] === "file" ? fopen($d[1], $d[2]) : ($d[0] === "redirect" ? $spec[$d[1]] : null)));
+            if ($spec[$i] === false) return false
+        }
+        $r = _spawn($command, $spec, $cwd, $env_vars);
+        if (!is_object($r[0])) return _wrong("proc_open(): Failed to run the command: " ~ $r[1]);
+        $pipes = $r[1];
+        return $r[0]
+    }),
+    PH(fn _piped($command) {
+        if ($command === "") throw ["type": "ValueError", "message": "the command must not be empty"];
+        $r = _spawn($command, [0, "w", 2], null, null);
+        return is_object($r[0]) ? [$r[0], $r[1][1]] : _wrong("Unable to run [$command]: " ~ $r[1])
+    }),
+    PH(fn exec($command, ref $output = null, ref $result_code = null) {
+        $p = _piped($command);
+        if (!$p) return false;
+        $lines = is_array($output) ? $output : []; $last = "";
+        while (($l = fgets($p[1])) !== false) { $last = rtrim($l); $lines[] = $last }
+        $output = $lines; $result_code = proc_close($p[0]);
+        return $last
+    }),
+    PH(fn shell_exec($command) { $p = _piped($command); if (!$p) return false; $s = stream_get_contents($p[1]); proc_close($p[0]); return $s === "" ? null : $s }),
+    PH(fn system($command, ref $result_code = null) {
+        $p = _piped($command);
+        if (!$p) return false;
+        $last = "";
+        while (($l = fgets($p[1])) !== false) { echo $l; flush(); $last = rtrim($l) }
+        $result_code = proc_close($p[0]);
+        return $last
+    }),
+    PH(fn passthru($command, ref $result_code = null) { $p = _piped($command); if (!$p) return false; fpassthru($p[1]); $result_code = proc_close($p[0]); return null }),
     // PDO
     {"!PDO(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null): mixed", f_PDO}, {"!PDO.exec(object $this, string $statement): int", f_pdo_exec},
     {"!PDO.query(object $this, string $query, ?int $fetchMode = null, mixed $arg = null): mixed", f_pdo_query}, {"!PDO.prepare(object $this, string $query, array $options = []): mixed", f_pdo_prepare},
@@ -824,7 +1801,6 @@ static const Std stdx_fns[] = {
     {"!preg_last_error(): int", f_preg_last_error}, {"!preg_last_error_msg(): string", f_preg_last_error_msg}, {"!_preg_sets(string $pattern, string $subject, int $limit, int $flags): ?array", f_preg_sets},
     {"mb_strtoupper(string $string, ?string $encoding = null): string", f_mb_strtoupper}, {"mb_strtolower(string $string, ?string $encoding = null): string", f_mb_strtolower}, {"mb_convert_case(string $string, int $mode, ?string $encoding = null): string", f_mb_convert_case},
     {"mb_ucfirst(string $string, ?string $encoding = null): string", f_mb_ucfirst}, {"mb_lcfirst(string $string, ?string $encoding = null): string", f_mb_lcfirst},
-#define PH(...) {#__VA_ARGS__, NULL}
     PH(fn preg_replace_callback($pattern, $callback, $subject, $limit = -1, ref $count = null, $flags = 0) {
         $count = 0;
         if (is_array($subject)) {

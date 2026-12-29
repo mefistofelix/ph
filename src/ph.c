@@ -29,9 +29,17 @@ OPS(X, XK)
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef PH_X
+#include <ctype.h>
+#include <errno.h>
+#include <signal.h>
+#include <uv.h> // here, before our names: Windows has a type INT
+#undef ECHO // and the terminals of Linux this
+#endif
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <winsock2.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -76,13 +84,14 @@ enum { SMALL = 0 }; // leave every block to the sanitizer
 #else
 enum { SMALL = 320 }; // up to a list of 16 elements
 #endif
-static void *take(Vm *vm, size_t size) { // size is a multiple of 16
+static void *take(Vm *vm, size_t size) {
     if (size > SMALL) return mem(vm, NULL, size);
-    Room **spare = vm->spare + size / 16, *p = *spare;
+    Room **spare = vm->spare + (size + 15) / 16, *p = *spare;
     if (!p) { // many at once: they are near each other, in order, and the next ones are taken without coming here
         enum { MANY = 1 << 14 };
         GROW(vm, vm->own, vm->nown);
         u8 *all = vm->own[vm->nown++] = mem(vm, NULL, MANY);
+        size = (size + 15) & ~(size_t)15;
         for (size_t i = MANY / size; i--;) { Room *b = (Room *)(all + i * size); b->next = p; p = b; }
     }
     *spare = p->next;
@@ -92,8 +101,8 @@ static void *take(Vm *vm, size_t size) { // size is a multiple of 16
 static void give(Vm *vm, void *p, size_t size) {
     if (size > SMALL) { unmem(vm, p); return; }
     Room *b = p;
-    b->next = vm->spare[size / 16];
-    vm->spare[size / 16] = b;
+    b->next = vm->spare[(size + 15) / 16];
+    vm->spare[(size + 15) / 16] = b;
     vm->live--;
 }
 INL void put(char *d, const char *s, size_t n) { // memcpy without the call for short text
@@ -144,6 +153,12 @@ static Str *str_new(Vm *vm, const char *s, size_t len) {
     p->rc = 1; p->len = (u32)len; p->cap = cap; p->hash = 0;
     if (s) put(p->s, s, len);
     p->s[len] = 0;
+    return p;
+}
+[[maybe_unused]] static Str *str_made(Vm *vm, Str *p, size_t cap, size_t len) { // p comes from malloc, maybe of another thread, for a text of cap | 15, and has already the text. A small one is copied
+    if (STR_SIZE(cap | 15) <= SMALL) { Str *s = str_new(vm, p->s, len); free(p); return s; }
+    vm->live++;
+    p->rc = 1; p->len = (u32)len; p->cap = (u32)cap | 15; p->hash = 0; p->s[len] = 0;
     return p;
 }
 static Str *str_add(Vm *vm, Str *p, const char *s, size_t len) { // only the caller may own p
@@ -1914,7 +1929,7 @@ typedef struct {                             // something else that has a loop. 
     void (*wait)(void *x, PhFd *fd, int n);  // of a GUI: sleeps in its loop, for its events and for these
     void *x;
 } PhLoop;
-typedef struct { enum { PH_NULL, PH_BOOL, PH_INT, PH_FLOAT, PH_CALL, PH_TEXT, PH_ERROR } type; union { i64 i; double d; }; const char *s; size_t len; } PhValue; // text and errors are copied. PH_CALL: see Asked
+typedef struct { enum { PH_NULL, PH_BOOL, PH_INT, PH_FLOAT, PH_CALL, PH_JOB, PH_TEXT, PH_ERROR } type; union { i64 i; double d; }; const char *s; size_t len; } PhValue; // text and errors are copied. PH_CALL: see Asked. PH_JOB: see ph_job()
 typedef struct Done { struct Done *next; PhTicket who; PhValue v; } Done; // the text comes after
 typedef struct Work { struct Work *next; void (*f)(void *x); void *x; } Work; // for another thread
 struct Sys {
@@ -1999,13 +2014,14 @@ static bool ph_add(Vm *vm, PhLoop l) { // false: too many descriptors
     else if (l.step) { GROW(vm, s->lib, s->nlib); s->lib[s->nlib++] = l; }
     return true;
 }
-[[maybe_unused]] static PhTicket ph_ticket(Vm *vm) { // in a native function, that then returns: its coroutine waits for ph_done
+static PhTicket ph_waits(Vm *vm, double seconds) { // in a native function, that then returns: its coroutine waits for ph_done. seconds: no more than that; negative: no limit
     Task *t = task_new(vm);
     t->outside = true;
     vm->outside++;
-    waits(vm, t, -1);
+    waits(vm, t, seconds);
     return ticket(vm, t);
 }
+[[maybe_unused]] static PhTicket ph_ticket(Vm *vm) { return ph_waits(vm, -1); }
 [[maybe_unused]] static void ph_done(Vm *vm, PhTicket who, PhValue v) { // it happened. From any thread
     size_t len = v.type >= PH_TEXT ? v.len : 0;
     Done *d = malloc(sizeof *d + len + 1), *old = atomic_load(&vm->sys->in);
@@ -2023,6 +2039,21 @@ static void ph_work(Vm *vm, void (*f)(void *x), void *x) { // f(x) on another th
     if (++s->nwork > s->idle && s->nthreads < 64 && !pthread_create(s->thread + s->nthreads, NULL, os_thread, s)) s->nthreads++;
     pthread_cond_signal(&s->more);
     pthread_mutex_unlock(&s->lock);
+}
+typedef struct PhJob { void (*work)(struct PhJob *); Value (*after)(Vm *, struct PhJob *); Vm *vm; PhTicket who; } PhJob; // work: on another thread. after: back on this one, gives the result and frees the job
+static void job_work(void *x) { PhJob *j = x; j->work(j); ph_done(j->vm, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)j}); }
+[[maybe_unused]] static Value ph_job(Vm *vm, PhJob *j) { // how a native function ends, if it blocks: its coroutine waits, the others go on. If there is nobody else it is done here
+    j->vm = vm;
+    if (vm->alive == 1 && !vm->outside && vm->sys->gui.wait == os_wait) { j->work(j); return j->after(vm, j); }
+    j->who = ph_waits(vm, -1);
+    ph_work(vm, job_work, j);
+    return NIL;
+}
+static void ends(Vm *vm, PhTicket who, Value v) { // it has this value, or, if vm->failed, this error. Only from the main thread: the others have ph_done
+    Task *t = task_at(vm, who);
+    bool failed = vm->failed;
+    vm->failed = false;
+    if (t) task_end(vm, t, v, failed); else drop(vm, v);
 }
 static _Thread_local Ccall *away; // the call of C that this thread is doing for a coroutine
 static void c_work(void *x) { Ccall *k = away = x; c_jump(k->f->c->at, &k->q, k->kind, (u8 *)k->out); away = NULL; ph_done(k->vm, k->who, (PhValue){PH_NULL}); }
@@ -2126,6 +2157,7 @@ static void done_take(Vm *vm) {
         const char *text = (char *)(d + 1);
         next = d->next;
         if (v->type == PH_CALL) back_start(vm, (Asked *)(intptr_t)v->i);
+        else if (v->type == PH_JOB) { PhJob *j = (PhJob *)(intptr_t)v->i; PhTicket who = j->who; ends(vm, who, j->after(vm, j)); }
         else if (t) task_end(vm, t, v->type == PH_ERROR ? error_new(vm, "Error", "%.*s", (int)v->len, text) : v->type == PH_TEXT ? STR(str_new(vm, text, v->len))
             : v->type == PH_FLOAT ? FLT(v->d) : v->type == PH_NULL ? NIL : v->type == PH_BOOL ? BOOL(v->i != 0) : INT(v->i), v->type == PH_ERROR);
         free(d);
@@ -5439,9 +5471,10 @@ static const StdConst *std_const(const char *name, size_t n) {
     return NULL;
 }
 static Value std_value(Vm *vm, const StdConst *c) { return c->text ? str_lit(vm, c->text) : c->v; }
+enum { K_PATH = 1 << (T_MEM + 1) }; // text that C sees as a name: no zeros inside
 static u32 std_kinds(const char *s, size_t n) { // int|string, ?array
     static const struct { const char *name; u32 bits; } kinds[] = {{"int", 1 << T_INT}, {"float", 1 << T_FLT}, {"string", 1 << T_STR}, {"bool", 1 << T_BOOL}, {"false", 1 << T_BOOL}, {"true", 1 << T_BOOL}, {"null", 1 << T_NULL}, {"void", 1 << T_NULL},
-        {"array", 1 << T_ARR}, {"callable", 1 << T_FN | 1 << T_STR}, {"object", 1 << T_MEM}, {"mixed", (1 << (T_MEM + 1)) - 1}};
+        {"array", 1 << T_ARR}, {"callable", 1 << T_FN | 1 << T_STR}, {"object", 1 << T_MEM}, {"resource", 1 << T_MEM | 1 << T_INT}, {"path", 1 << T_STR | K_PATH}, {"mixed", (1 << (T_MEM + 1)) - 1}};
     u32 bits = 0;
     if (n && *s == '?') { bits = 1 << T_NULL; s++; n--; }
     for (size_t k; n; s += k, n -= k) {
@@ -5570,10 +5603,13 @@ static bool std_args(Vm *vm, Fn *f, u32 *count, Value *v) { // the arguments of 
     for (u32 i = 0; i < n; i++) {
         Param *p = f->params + (i < most ? i : most - 1);
         if (v[i].t == T_UNDEF && v[i].i == 1) { v[i] = copy(p->def); continue; }
-        if (LIKELY(p->kinds >> v[i].t & 1)) continue;
-        if (std_as(vm, p->kinds, v + i)) continue;
+        if (LIKELY(p->kinds >> v[i].t & 1) || std_as(vm, p->kinds, v + i)) {
+            if (LIKELY(!(p->kinds & K_PATH)) || !memchr(v[i].s->s, 0, v[i].s->len)) continue;
+            set(vm, &vm->err, error_new(vm, "ValueError", "%s(): Argument #%u ($%s) must not contain any null bytes", f->name, i + 1 - self, p->name));
+            return false;
+        }
         bool named = !(f->more && i >= most - 1);
-        set(vm, &vm->err, error_new(vm, "TypeError", "%s(): Argument #%u%s%s%s must be of type %s, %s given", f->name, i + 1 - self, named ? " ($" : "", named ? p->name : "", named ? ")" : "", p->type, v[i].t == T_MEM ? v[i].m->type->name : v[i].t == T_BOOL ? v[i].i ? "true" : "false" : type_names[v[i].t]));
+        set(vm, &vm->err, error_new(vm, "TypeError", "%s(): Argument #%u%s%s%s must be of type %s, %s given", f->name, i + 1 - self, named ? " ($" : "", named ? p->name : "", named ? ")" : "", p->kinds & K_PATH ? "string" : p->type, v[i].t == T_MEM ? v[i].m->type->name : v[i].t == T_BOOL ? v[i].i ? "true" : "false" : type_names[v[i].t]));
         return false;
     }
     for (; n < most - f->more; n++) v[n] = copy(f->params[n].def);
@@ -5741,9 +5777,6 @@ static Vm *ph_new(void) {
 static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference counts are right
     drop(vm, vm->err);
     drop(vm, vm->cell);
-#ifdef PH_X
-    stdx_end(vm);
-#endif
     drop(vm, vm->kept);
     Sys *s = vm->sys;
     backs_left(vm, true);
@@ -5758,6 +5791,10 @@ static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference co
     if (vm->unused) unmem(vm, vm->unused);
     for (u32 i = 0; i < vm->nstate; i++) drop(vm, vm->state[i]);
     unmem(vm, vm->state);
+    done_take(vm); // the jobs that nobody waited for
+#ifdef PH_X
+    stdx_end(vm);
+#endif
     out_drop(vm, vm->screen);
     unmem(vm, vm->tasks);
     unmem(vm, vm->timers);
