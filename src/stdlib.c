@@ -2,23 +2,23 @@
 // is in stdlibx.c. The tables are at the end; ph.c includes this file, turns a prototype into a function when a program names it, and
 // calls it with arguments that already are of those types.
 
-#define STD(name) static Value f_##name(Vm *vm, int n, Value *v)
-#define TXT(s, len) STR(str_new(vm, s, len))
+#define STD(name) static Value f_##name(Th *th, int n, Value *v)
+#define TXT(s, len) STR(str_new(th, s, len))
 #define YES BOOL(1)
 #define NO BOOL(0)
 
-struct Std { u32 mt[624], at; bool seeded; int json; struct Stdx *x; }; // of each Vm. x: see stdlibx.c
-static struct Std *std_of(Vm *vm) { return vm->std ? vm->std : (vm->std = keep(vm, sizeof(struct Std))); }
+struct Std { u32 mt[624], at; bool seeded; int json; struct Stdx *x; }; // of each Th. x: see stdlibx.c
+static struct Std *std_of(Th *th) { return th->std ? th->std : (th->std = keep(th, sizeof(struct Std))); }
 static u8 low(u8 c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static u8 up(u8 c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
 static int order(Value *a, Value *b) { int d = compare(a, b); return d == 2 ? 1 : d; }
-static Str *str_text(Vm *vm, Str *s, Value *v) { char b[40]; u32 len; const char *t = text(v, b, &len); return str_add(vm, s, t, len); }
-static Str *str_puts(Vm *vm, Str *s, const char *t) { return str_add(vm, s, t, strlen(t)); }
-static Str *str_fill(Vm *vm, Str *s, char c, i64 n) { while (n-- > 0) s = str_add(vm, s, &c, 1); return s; }
-static Str *str_lower(Vm *vm, Str *s) { Str *t = str_new(vm, s->s, s->len); for (u32 i = 0; i < t->len; i++) t->s[i] = (char)low((u8)t->s[i]); return t; }
-static Value echo(Vm *vm, Str *s) { Value v = STR(s); ph_echo(vm, &v); drop(vm, v); return NIL; }
+static Str *str_text(Th *th, Str *s, Value *v) { char b[40]; u32 len; const char *t = text(v, b, &len); return str_add(th, s, t, len); }
+static Str *str_puts(Th *th, Str *s, const char *t) { return str_add(th, s, t, strlen(t)); }
+static Str *str_fill(Th *th, Str *s, char c, i64 n) { while (n-- > 0) s = str_add(th, s, &c, 1); return s; }
+static Str *str_lower(Th *th, Str *s) { Str *t = str_new(th, s->s, s->len); for (u32 i = 0; i < t->len; i++) t->s[i] = (char)low((u8)t->s[i]); return t; }
+static Value echo(Th *th, Str *s) { Value v = STR(s); ph_echo(th, &v); drop(th, v); return NIL; }
 static Value *val_at(Arr *a, u32 i) { return a->h ? &ENTRY(a)[i].v : a->v + i; } // T_UNDEF: a hole
-static void arr_keep(Vm *vm, Arr *to, Arr *from, u32 at) { Str *s; i64 k = key_of(from, at, &s); set(vm, arr_slot(vm, to, k, s), copy(*val_at(from, at))); } // the same key and value
+static void arr_keep(Th *th, Arr *to, Arr *from, u32 at) { Str *s; i64 k = key_of(from, at, &s); set(th, arr_slot(th, to, k, s), copy(*val_at(from, at))); } // the same key and value
 static bool arr_plain(Arr *a) { return !a->keyed && a->n == a->count; } // a list without holes
 
 // -------------------------------------------------------------------------------------- numbers
@@ -78,14 +78,14 @@ STD(log) {
     if (b == 1 || b <= 0) { if (b == 1) return FLT(NAN); RAISE("ValueError", "(): Argument #2 ($base) must be greater than 0"); }
     return FLT(b == 2.718281828459045 ? log(v->d) : b == 2 ? log2(v->d) : b == 10 ? log10(v->d) : log(v->d) / log(b));
 }
-STD(pow) { Value r = NIL; if (ph_arith(vm, NULL, &r, v, v + 1, O_POW)) { vm->failed = true; r = vm->err; vm->err = NIL; } return r; }
+STD(pow) { Value r = NIL; if (ph_arith(th, NULL, &r, v, v + 1, O_POW)) { th->failed = true; r = th->err; th->err = NIL; } return r; }
 STD(fpow) { return FLT(pow(v[0].d, v[1].d)); }
 STD(intdiv) {
     if (!v[1].i) RAISE("DivisionByZeroError", "Division by zero");
     if (v[1].i == -1 && v->i == INT64_MIN) RAISE("ArithmeticError", "Division of PHP_INT_MIN by -1 is not an integer");
     return INT(v->i / v[1].i);
 }
-static Value best(Vm *vm, int n, Value *v, int want) { // max and min
+static Value best(Th *th, int n, Value *v, int want) { // max and min
     Value *b = NULL;
     if (n == 1) {
         if (v->t != T_ARR) RAISE("TypeError", "(): Argument #1 ($value) must be of type array, %s given", type_names[v->t]);
@@ -94,20 +94,20 @@ static Value best(Vm *vm, int n, Value *v, int want) { // max and min
     } else for (int i = 0; i < n; i++) if (!b || order(v + i, b) == want) b = v + i;
     return copy(*b);
 }
-STD(max) { return best(vm, n, v, 1); }
-STD(min) { return best(vm, n, v, -1); }
+STD(max) { return best(th, n, v, 1); }
+STD(min) { return best(th, n, v, -1); }
 STD(clamp) {
     if ((v[1].t == T_FLT && isnan(v[1].d)) || (v[2].t == T_FLT && isnan(v[2].d))) RAISE("ValueError", "(): Argument #%d ($%s) must not be NAN", v[1].t == T_FLT && isnan(v[1].d) ? 2 : 3, v[1].t == T_FLT && isnan(v[1].d) ? "min" : "max");
     if (order(v + 1, v + 2) > 0) RAISE("ValueError", "(): Argument #2 ($min) must be smaller than or equal to argument #3 ($max)");
     return copy(order(v, v + 2) > 0 ? v[2] : order(v + 1, v) > 0 ? v[1] : v[0]);
 }
-static Value total(Vm *vm, Arr *a, i64 from, int op) {
+static Value total(Th *th, Arr *a, i64 from, int op) {
     Value r = INT(from), x;
-    EACH(a, i, e) if (e->t != T_ARR && e->t != T_FN) { if (!to_num(e, &x) && !(e->t == T_STR && str_num(e->s, &x))) x = INT(0); ph_arith(vm, NULL, &r, &r, &x, op); }
+    EACH(a, i, e) if (e->t != T_ARR && e->t != T_FN) { if (!to_num(e, &x) && !(e->t == T_STR && str_num(e->s, &x))) x = INT(0); ph_arith(th, NULL, &r, &r, &x, op); }
     return r;
 }
-STD(array_sum) { return total(vm, v->a, 0, O_ADD); }
-STD(array_product) { return total(vm, v->a, 1, O_MUL); }
+STD(array_sum) { return total(th, v->a, 0, O_ADD); }
+STD(array_product) { return total(th, v->a, 1, O_MUL); }
 static Value from_base(Str *s, int base) {
     u32 i = 0;
     if (s->len > 1 && *s->s == '0' && ((base == 16 && low((u8)s->s[1]) == 'x') || (base == 8 && low((u8)s->s[1]) == 'o') || (base == 2 && low((u8)s->s[1]) == 'b'))) i = 2;
@@ -122,7 +122,7 @@ static Value from_base(Str *s, int base) {
     }
     return big ? FLT(d) : INT(whole);
 }
-static Value to_base(Vm *vm, u64 x, u32 base) {
+static Value to_base(Th *th, u64 x, u32 base) {
     char b[65], *p = b + 65;
     do *--p = "0123456789abcdefghijklmnopqrstuvwxyz"[x % base]; while (x /= base);
     return TXT(p, (size_t)(b + 65 - p));
@@ -130,13 +130,13 @@ static Value to_base(Vm *vm, u64 x, u32 base) {
 STD(bindec) { return from_base(v->s, 2); }
 STD(hexdec) { return from_base(v->s, 16); }
 STD(octdec) { return from_base(v->s, 8); }
-STD(decbin) { return to_base(vm, (u64)v->i, 2); }
-STD(dechex) { return to_base(vm, (u64)v->i, 16); }
-STD(decoct) { return to_base(vm, (u64)v->i, 8); }
+STD(decbin) { return to_base(th, (u64)v->i, 2); }
+STD(dechex) { return to_base(th, (u64)v->i, 16); }
+STD(decoct) { return to_base(th, (u64)v->i, 8); }
 STD(base_convert) {
     for (int i = 1; i < 3; i++) if (v[i].i < 2 || v[i].i > 36) RAISE("ValueError", "(): Argument #%d ($%s) must be between 2 and 36 (inclusive)", i + 1, i == 1 ? "from_base" : "to_base");
     Value x = from_base(v->s, (int)v[1].i);
-    if (x.t == T_INT) return to_base(vm, (u64)x.i, (u32)v[2].i);
+    if (x.t == T_INT) return to_base(th, (u64)x.i, (u32)v[2].i);
     if (isinf(x.d)) return TXT("", 0);
     char b[1100], *p = b + sizeof b;
     double d = floor(x.d);
@@ -148,13 +148,13 @@ STD(number_format) {
     bool minus = v->t == T_INT ? v->i < 0 : v->d < 0, whole_number = v->t == T_INT && dec >= 0;
     double d = round_to(fabs(dbl(*v)), dec, 1);
     if (dec < 0) dec = 0;
-    if (!isfinite(d)) return str_lit(vm, isnan(d) ? "nan" : "inf");
+    if (!isfinite(d)) return str_lit(th, isnan(d) ? "nan" : "inf");
     char b[800];
     int len = whole_number ? snprintf(b, sizeof b, "%llu%s", v->i < 0 ? -(unsigned long long)v->i : (unsigned long long)v->i, dec ? "." : "") : snprintf(b, sizeof b, "%.*f", (int)dec, d), whole = whole_number ? len - (dec > 0) : dec ? len - (int)dec - 1 : len;
     if (whole_number) memset(b + len, '0', (size_t)dec);
-    Str *s = str_new(vm, minus && d != 0 ? "-" : "", minus && d != 0), *point = v[2].t == T_STR ? v[2].s : NULL, *comma = v[3].t == T_STR ? v[3].s : NULL;
-    for (int i = 0; i < whole; i++) { if (i && (whole - i) % 3 == 0) s = comma ? str_add(vm, s, comma->s, comma->len) : str_add(vm, s, ",", 1); s = str_add(vm, s, b + i, 1); }
-    if (dec) { s = point ? str_add(vm, s, point->s, point->len) : str_add(vm, s, ".", 1); s = str_add(vm, s, b + whole + 1, (size_t)dec); }
+    Str *s = str_new(th, minus && d != 0 ? "-" : "", minus && d != 0), *point = v[2].t == T_STR ? v[2].s : NULL, *comma = v[3].t == T_STR ? v[3].s : NULL;
+    for (int i = 0; i < whole; i++) { if (i && (whole - i) % 3 == 0) s = comma ? str_add(th, s, comma->s, comma->len) : str_add(th, s, ",", 1); s = str_add(th, s, b + i, 1); }
+    if (dec) { s = point ? str_add(th, s, point->s, point->len) : str_add(th, s, ".", 1); s = str_add(th, s, b + whole + 1, (size_t)dec); }
     return STR(s);
 }
 
@@ -192,17 +192,17 @@ static i64 rand_in(struct Std *s, i64 min, i64 max, u64 (*bits)(struct Std *, bo
     for (u64 limit = most - most % span - 1; x > limit; ) x = bits(s, wide);
     return (i64)((u64)min + x % span);
 }
-STD(mt_srand) { if (v->t == T_NULL) { u32 seed; chance(&seed, 4); mt_seed(std_of(vm), seed); } else mt_seed(std_of(vm), (u32)v->i); return NIL; }
+STD(mt_srand) { if (v->t == T_NULL) { u32 seed; chance(&seed, 4); mt_seed(std_of(th), seed); } else mt_seed(std_of(th), (u32)v->i); return NIL; }
 STD(mt_rand) {
-    if (v->t == T_NULL && v[1].t == T_NULL) return INT(mt_next(std_of(vm)) >> 1);
+    if (v->t == T_NULL && v[1].t == T_NULL) return INT(mt_next(std_of(th)) >> 1);
     if (v[1].t == T_NULL || v->t == T_NULL) RAISE("ArgumentCountError", "() expects exactly 2 arguments, 1 given");
     if (v[1].i < v->i) RAISE("ValueError", "(): Argument #2 ($max) must be greater than or equal to argument #1 ($min)");
-    return INT(rand_in(std_of(vm), v->i, v[1].i, mt_bits));
+    return INT(rand_in(std_of(th), v->i, v[1].i, mt_bits));
 }
 STD(rand) {
-    if (v->t == T_NULL && v[1].t == T_NULL) return INT(mt_next(std_of(vm)) >> 1);
+    if (v->t == T_NULL && v[1].t == T_NULL) return INT(mt_next(std_of(th)) >> 1);
     if (v[1].t == T_NULL || v->t == T_NULL) RAISE("ArgumentCountError", "() expects exactly 2 arguments, 1 given");
-    return INT(v[1].i < v->i ? rand_in(std_of(vm), v[1].i, v->i, mt_bits) : rand_in(std_of(vm), v->i, v[1].i, mt_bits));
+    return INT(v[1].i < v->i ? rand_in(std_of(th), v[1].i, v->i, mt_bits) : rand_in(std_of(th), v->i, v[1].i, mt_bits));
 }
 STD(mt_getrandmax) { return INT(2147483647); }
 STD(random_int) {
@@ -211,7 +211,7 @@ STD(random_int) {
 }
 STD(random_bytes) {
     if (v->i < 1) RAISE("ValueError", "(): Argument #1 ($length) must be greater than 0");
-    Str *s = str_new(vm, NULL, (size_t)v->i);
+    Str *s = str_new(th, NULL, (size_t)v->i);
     chance(s->s, s->len);
     return STR(s);
 }
@@ -219,8 +219,8 @@ STD(lcg_value) { u64 x; chance(&x, 8); return FLT((double)(x >> 11) / 9007199254
 
 // ------------------------------------------------------------------------------- types and text
 
-STD(gettype) { static const char *const t[] = {"NULL", "boolean", "integer", "double", "", "string", "array", "object", "object"}; return str_lit(vm, t[v->t]); }
-STD(get_debug_type) { return str_lit(vm, v->t == T_FN ? "Closure" : v->t == T_MEM ? v->m->type->name : type_names[v->t]); }
+STD(gettype) { static const char *const t[] = {"NULL", "boolean", "integer", "double", "", "string", "array", "object", "object"}; return str_lit(th, t[v->t]); }
+STD(get_debug_type) { return str_lit(th, v->t == T_FN ? "Closure" : v->t == T_MEM ? v->m->type->name : type_names[v->t]); }
 STD(is_object) { return BOOL(v->t == T_MEM || v->t == T_FN); }
 STD(is_int) { return BOOL(v->t == T_INT); }
 STD(is_float) { return BOOL(v->t == T_FLT); }
@@ -230,11 +230,11 @@ STD(is_array) { return BOOL(v->t == T_ARR); }
 STD(is_null) { return BOOL(v->t == T_NULL); }
 STD(is_scalar) { return BOOL(v->t && v->t <= T_STR); }
 STD(is_numeric) { Value x; return BOOL(v->t == T_INT || v->t == T_FLT || (v->t == T_STR && str_num(v->s, &x) == 2)); }
-STD(is_callable) { return BOOL(v->t == T_FN || (v->t == T_STR && fn_called(vm, v->s->s))); }
-STD(function_exists) { return BOOL(fn_called(vm, v->s->s) != NULL); }
+STD(is_callable) { return BOOL(v->t == T_FN || (v->t == T_STR && fn_called(th, v->s->s))); }
+STD(function_exists) { return BOOL(fn_called(th, v->s->s) != NULL); }
 STD(boolval) { return BOOL(truth(v)); }
 STD(floatval) { Value x; return v->t == T_ARR ? FLT(v->a->count != 0) : to_num(v, &x) || (v->t == T_STR && str_num(v->s, &x)) ? FLT(dbl(x)) : FLT(0); }
-STD(strval) { return STR(to_str(vm, v)); }
+STD(strval) { return STR(to_str(th, v)); }
 static i64 int_of(Value *v) { // (int)$x
     Value x = INT(0);
     if (v->t == T_ARR) return v->a->count != 0;
@@ -290,7 +290,7 @@ static void mask_of(Str *s, bool *m) { // a..z is a range
         else m[c] = true;
     }
 }
-static Value trimmed(Vm *vm, Value *v, int sides) {
+static Value trimmed(Th *th, Value *v, int sides) {
     bool m[256];
     mask_of(v[1].s, m);
     const char *a = v->s->s, *b = a + v->s->len;
@@ -298,18 +298,18 @@ static Value trimmed(Vm *vm, Value *v, int sides) {
     if (sides & 2) while (b > a && m[(u8)b[-1]]) b--;
     return b - a == v->s->len ? copy(*v) : TXT(a, (size_t)(b - a));
 }
-STD(trim) { return trimmed(vm, v, 3); }
-STD(ltrim) { return trimmed(vm, v, 1); }
-STD(rtrim) { return trimmed(vm, v, 2); }
+STD(trim) { return trimmed(th, v, 3); }
+STD(ltrim) { return trimmed(th, v, 1); }
+STD(rtrim) { return trimmed(th, v, 2); }
 STD(strlen) { return INT(v->s->len); }
-STD(strtolower) { return STR(str_lower(vm, v->s)); }
-STD(strtoupper) { Str *s = str_new(vm, v->s->s, v->s->len); for (u32 i = 0; i < s->len; i++) s->s[i] = (char)up((u8)s->s[i]); return STR(s); }
-STD(ucfirst) { Str *s = str_new(vm, v->s->s, v->s->len); *s->s = (char)up((u8)*s->s); return STR(s); }
-STD(lcfirst) { Str *s = str_new(vm, v->s->s, v->s->len); *s->s = (char)low((u8)*s->s); return STR(s); }
+STD(strtolower) { return STR(str_lower(th, v->s)); }
+STD(strtoupper) { Str *s = str_new(th, v->s->s, v->s->len); for (u32 i = 0; i < s->len; i++) s->s[i] = (char)up((u8)s->s[i]); return STR(s); }
+STD(ucfirst) { Str *s = str_new(th, v->s->s, v->s->len); *s->s = (char)up((u8)*s->s); return STR(s); }
+STD(lcfirst) { Str *s = str_new(th, v->s->s, v->s->len); *s->s = (char)low((u8)*s->s); return STR(s); }
 STD(ucwords) {
     bool m[256];
     mask_of(v[1].s, m);
-    Str *s = str_new(vm, v->s->s, v->s->len);
+    Str *s = str_new(th, v->s->s, v->s->len);
     for (u32 i = 0; i < s->len; i++) if (!i || m[(u8)s->s[i - 1]]) s->s[i] = (char)up((u8)s->s[i]);
     return STR(s);
 }
@@ -324,18 +324,18 @@ STD(substr) { u32 a, k; piece(v->s->len, v[1].i, v + 2, &a, &k); return k == v->
 STD(str_repeat) {
     if (v[1].i < 0) RAISE("ValueError", "(): Argument #2 ($times) must be greater than or equal to 0");
     if (v->s->len && v[1].i > (i64)(UINT32_MAX / 2) / v->s->len) RAISE("Error", "(): the text would be too long");
-    Str *s = str_new(vm, NULL, (size_t)v[1].i * v->s->len);
+    Str *s = str_new(th, NULL, (size_t)v[1].i * v->s->len);
     if (v->s->len == 1) memset(s->s, *v->s->s, s->len); else for (i64 i = 0; i < v[1].i; i++) memcpy(s->s + i * v->s->len, v->s->s, v->s->len);
     return STR(s);
 }
-STD(strrev) { u32 k = v->s->len; Str *s = str_new(vm, NULL, k); for (u32 i = 0; i < k; i++) s->s[i] = v->s->s[k - 1 - i]; return STR(s); }
-static Str *padded(Vm *vm, const char *t, u32 len, u32 chars, i64 want, Str *pad, u32 (*step)(const char *, const char *), i64 side) {
+STD(strrev) { u32 k = v->s->len; Str *s = str_new(th, NULL, k); for (u32 i = 0; i < k; i++) s->s[i] = v->s->s[k - 1 - i]; return STR(s); }
+static Str *padded(Th *th, const char *t, u32 len, u32 chars, i64 want, Str *pad, u32 (*step)(const char *, const char *), i64 side) {
     i64 all = want - chars, left = side == 0 ? all : side == 2 ? all / 2 : 0;
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     for (int half = 0; half < 2; half++) {
         const char *p = pad->s, *end = p + pad->len;
-        for (i64 i = half ? all - left : left; i > 0; i--) { if (p == end) p = pad->s; u32 k = step ? step(p, end) : 1; s = str_add(vm, s, p, k); p += k; }
-        if (!half) s = str_add(vm, s, t, len);
+        for (i64 i = half ? all - left : left; i > 0; i--) { if (p == end) p = pad->s; u32 k = step ? step(p, end) : 1; s = str_add(th, s, p, k); p += k; }
+        if (!half) s = str_add(th, s, t, len);
     }
     return s;
 }
@@ -344,28 +344,28 @@ STD(str_pad) {
     if (v[1].i < 0 || v[1].i <= v->s->len) return copy(*v);
     if (!v[2].s->len) RAISE("ValueError", "(): Argument #3 ($pad_string) must not be empty");
     if (v[3].i < 0 || v[3].i > 2) RAISE("ValueError", "(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH");
-    return STR(padded(vm, v->s->s, v->s->len, v->s->len, v[1].i, v[2].s, NULL, v[3].i));
+    return STR(padded(th, v->s->s, v->s->len, v->s->len, v[1].i, v[2].s, NULL, v[3].i));
 }
 
 // ---- where something is
-static Value index_of(Vm *vm, Value *v, bool fold, bool last) {
+static Value index_of(Th *th, Value *v, bool fold, bool last) {
     i64 len = v->s->len, from = v[2].i, k = v[1].s->len;
     if (from > len || from < -len) RAISE("ValueError", "(): Argument #3 ($offset) must be contained in argument #1 ($haystack)");
-    Str *h = fold ? str_lower(vm, v->s) : v->s, *x = fold ? str_lower(vm, v[1].s) : v[1].s;
+    Str *h = fold ? str_lower(th, v->s) : v->s, *x = fold ? str_lower(th, v[1].s) : v[1].s;
     i64 a = from >= 0 ? from : last ? 0 : len + from, b = last && from < 0 && -from >= k ? len + from + k : len;
     const char *p = (last ? seek_last : seek)(h->s + a, (size_t)(b - a), x->s, x->len);
     Value r = p ? INT(p - h->s) : NO;
-    if (fold) { drop(vm, STR(h)); drop(vm, STR(x)); }
+    if (fold) { drop(th, STR(h)); drop(th, STR(x)); }
     return r;
 }
-STD(strpos) { return index_of(vm, v, false, false); }
-STD(stripos) { return index_of(vm, v, true, false); }
-STD(strrpos) { return index_of(vm, v, false, true); }
-STD(strripos) { return index_of(vm, v, true, true); }
-static Value around(Vm *vm, Value *v, Value at) { return at.t != T_INT ? at : v[2].i ? TXT(v->s->s, (size_t)at.i) : TXT(v->s->s + at.i, v->s->len - (size_t)at.i); }
-STD(strstr) { return around(vm, v, index_of(vm, (Value[]){v[0], v[1], INT(0)}, false, false)); }
-STD(stristr) { return around(vm, v, index_of(vm, (Value[]){v[0], v[1], INT(0)}, true, false)); }
-STD(strrchr) { const char *p = seek_last(v->s->s, v->s->len, v[1].s->s, 1); return around(vm, v, p ? INT(p - v->s->s) : NO); }
+STD(strpos) { return index_of(th, v, false, false); }
+STD(stripos) { return index_of(th, v, true, false); }
+STD(strrpos) { return index_of(th, v, false, true); }
+STD(strripos) { return index_of(th, v, true, true); }
+static Value around(Th *th, Value *v, Value at) { return at.t != T_INT ? at : v[2].i ? TXT(v->s->s, (size_t)at.i) : TXT(v->s->s + at.i, v->s->len - (size_t)at.i); }
+STD(strstr) { return around(th, v, index_of(th, (Value[]){v[0], v[1], INT(0)}, false, false)); }
+STD(stristr) { return around(th, v, index_of(th, (Value[]){v[0], v[1], INT(0)}, true, false)); }
+STD(strrchr) { const char *p = seek_last(v->s->s, v->s->len, v[1].s->s, 1); return around(th, v, p ? INT(p - v->s->s) : NO); }
 STD(str_contains) { return BOOL(seek(v->s->s, v->s->len, v[1].s->s, v[1].s->len) != NULL); }
 STD(str_starts_with) { return BOOL(v->s->len >= v[1].s->len && !memcmp(v->s->s, v[1].s->s, v[1].s->len)); }
 STD(str_ends_with) { return BOOL(v->s->len >= v[1].s->len && !memcmp(v->s->s + v->s->len - v[1].s->len, v[1].s->s, v[1].s->len)); }
@@ -427,12 +427,12 @@ static int cmp_natural(const char *x, u32 n, const char *y, u32 m, bool fold) { 
 #define FIRST_N(s) ((s)->len < (u64)v[2].i ? (s)->len : (size_t)v[2].i)
 STD(strcmp) { return INT(cmp_text(v->s->s, v->s->len, v[1].s->s, v[1].s->len, false)); }
 STD(strcasecmp) { return INT(cmp_text(v->s->s, v->s->len, v[1].s->s, v[1].s->len, true)); }
-static Value cmp_first(Vm *vm, Value *v, bool fold) {
+static Value cmp_first(Th *th, Value *v, bool fold) {
     if (v[2].i < 0) RAISE("ValueError", "(): Argument #3 ($length) must be greater than or equal to 0");
     return INT(cmp_text(v->s->s, FIRST_N(v->s), v[1].s->s, FIRST_N(v[1].s), fold));
 }
-STD(strncmp) { return cmp_first(vm, v, false); }
-STD(strncasecmp) { return cmp_first(vm, v, true); }
+STD(strncmp) { return cmp_first(th, v, false); }
+STD(strncasecmp) { return cmp_first(th, v, true); }
 STD(strnatcmp) { return INT(cmp_natural(v->s->s, v->s->len, v[1].s->s, v[1].s->len, false)); }
 STD(strnatcasecmp) { return INT(cmp_natural(v->s->s, v->s->len, v[1].s->s, v[1].s->len, true)); }
 STD(substr_compare) {
@@ -455,14 +455,14 @@ static size_t alike(const char *a, size_t an, const char *b, size_t bn) {
 }
 STD(similar_text) {
     size_t all = (size_t)v->s->len + v[1].s->len, k = alike(v->s->s, v->s->len, v[1].s->s, v[1].s->len);
-    set(vm, v + 2, FLT(all ? (double)k * 2 * 100 / (double)all : 0));
+    set(th, v + 2, FLT(all ? (double)k * 2 * 100 / (double)all : 0));
     return INT((i64)k);
 }
 STD(levenshtein) {
     i64 a = v->s->len, b = v[1].s->len, ins = v[2].i, rep = v[3].i, del = v[4].i;
     if (!a) return INT(b * ins);
     if (!b) return INT(a * del);
-    i64 *row = mem(vm, NULL, (size_t)(b + 1) * 2 * sizeof *row), *next = row + b + 1;
+    i64 *row = mem(th, NULL, (size_t)(b + 1) * 2 * sizeof *row), *next = row + b + 1;
     for (i64 j = 0; j <= b; j++) row[j] = j * ins;
     i64 *p = row, *q = next;
     for (i64 i = 0; i < a; i++) {
@@ -476,7 +476,7 @@ STD(levenshtein) {
         i64 *t = p; p = q; q = t;
     }
     i64 r = p[b];
-    unmem(vm, row);
+    unmem(th, row);
     return INT(r);
 }
 STD(soundex) {
@@ -498,12 +498,12 @@ STD(explode) {
     Str *sep = v->s, *s = v[1].s;
     i64 limit = v[2].i ? v[2].i : 1;
     if (!sep->len) RAISE("ValueError", "(): Argument #1 ($separator) must not be empty, use str_split() to split a string into characters");
-    Arr *a = arr_new(vm);
-    if (!s->len) { if (limit >= 0) arr_push(vm, a, copy(v[1])); return ARR(a); }
+    Arr *a = arr_new(th);
+    if (!s->len) { if (limit >= 0) arr_push(th, a, copy(v[1])); return ARR(a); }
     const char *p = s->s, *end = p + s->len, *q;
-    while ((limit < 0 || a->count + 1 < limit) && (q = seek(p, (size_t)(end - p), sep->s, sep->len))) { arr_push(vm, a, TXT(p, (size_t)(q - p))); p = q + sep->len; }
-    arr_push(vm, a, TXT(p, (size_t)(end - p)));
-    while (limit < 0 && limit++ && a->count) arr_del(vm, a, --a->next, NULL);
+    while ((limit < 0 || a->count + 1 < limit) && (q = seek(p, (size_t)(end - p), sep->s, sep->len))) { arr_push(th, a, TXT(p, (size_t)(q - p))); p = q + sep->len; }
+    arr_push(th, a, TXT(p, (size_t)(end - p)));
+    while (limit < 0 && limit++ && a->count) arr_del(th, a, --a->next, NULL);
     return ARR(a);
 }
 STD(implode) {
@@ -511,22 +511,22 @@ STD(implode) {
     if (v->t == T_ARR && a->t == T_NULL) { a = v; sep = NULL; }
     else if (v->t == T_ARR) RAISE("TypeError", "(): Argument #1 ($separator) must be of type string, array given");
     else if (a->t == T_NULL) RAISE("TypeError", "(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given");
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     bool first = true;
-    EACH(a->a, i, x) { if (!first && sep) s = str_add(vm, s, sep->s->s, sep->s->len); s = str_text(vm, s, x); first = false; }
+    EACH(a->a, i, x) { if (!first && sep) s = str_add(th, s, sep->s->s, sep->s->len); s = str_text(th, s, x); first = false; }
     return STR(s);
 }
 STD(str_split) {
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0");
-    Arr *a = arr_new(vm);
-    for (u32 i = 0, k; i < v->s->len; i += k) { k = v->s->len - i; if (k > v[1].i) k = (u32)v[1].i; arr_push(vm, a, TXT(v->s->s + i, k)); }
+    Arr *a = arr_new(th);
+    for (u32 i = 0, k; i < v->s->len; i += k) { k = v->s->len - i; if (k > v[1].i) k = (u32)v[1].i; arr_push(th, a, TXT(v->s->s + i, k)); }
     return ARR(a);
 }
 STD(chunk_split) {
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0");
-    Str *s = str_new(vm, "", 0);
-    for (u32 i = 0, k; i < v->s->len; i += k) { k = v->s->len - i; if (k > v[1].i) k = (u32)v[1].i; s = str_add(vm, str_add(vm, s, v->s->s + i, k), v[2].s->s, v[2].s->len); }
-    return STR(v->s->len ? s : str_add(vm, s, v[2].s->s, v[2].s->len));
+    Str *s = str_new(th, "", 0);
+    for (u32 i = 0, k; i < v->s->len; i += k) { k = v->s->len - i; if (k > v[1].i) k = (u32)v[1].i; s = str_add(th, str_add(th, s, v->s->s + i, k), v[2].s->s, v[2].s->len); }
+    return STR(v->s->len ? s : str_add(th, s, v[2].s->s, v[2].s->len));
 }
 STD(wordwrap) {
     Str *t = v->s, *br = v[2].s;
@@ -534,13 +534,13 @@ STD(wordwrap) {
     if (!t->len) return TXT("", 0);
     if (!br->len) RAISE("ValueError", "(): Argument #3 ($break) must not be empty");
     if (!width && v[3].i) RAISE("ValueError", "(): Argument #4 ($cut_long_words) cannot be true when argument #2 ($width) is 0");
-    Str *s = str_new(vm, "", 0);
-    #define UPTO(to) s = str_add(vm, s, t->s + start, (size_t)((to) - start))
+    Str *s = str_new(th, "", 0);
+    #define UPTO(to) s = str_add(th, s, t->s + start, (size_t)((to) - start))
     for (; i < t->len; i++) {
         if (t->s[i] == *br->s && (br->len == 1 || i + br->len < t->len) && !memcmp(t->s + i, br->s, br->len)) { UPTO(i + br->len); i += br->len - 1; start = space = i + 1; }
-        else if (t->s[i] == ' ') { if (i - start >= width) { UPTO(i); s = str_add(vm, s, br->s, br->len); start = i + 1; } space = i; }
-        else if (i - start >= width && v[3].i && start >= space) { UPTO(i); s = str_add(vm, s, br->s, br->len); start = space = i; }
-        else if (i - start >= width && start < space) { UPTO(space); s = str_add(vm, s, br->s, br->len); start = space = space + 1; }
+        else if (t->s[i] == ' ') { if (i - start >= width) { UPTO(i); s = str_add(th, s, br->s, br->len); start = i + 1; } space = i; }
+        else if (i - start >= width && v[3].i && start >= space) { UPTO(i); s = str_add(th, s, br->s, br->len); start = space = i; }
+        else if (i - start >= width && start < space) { UPTO(space); s = str_add(th, s, br->s, br->len); start = space = space + 1; }
     }
     UPTO(i);
     return STR(s);
@@ -554,48 +554,48 @@ STD(str_word_count) {
     const char *b = v->s->s, *p = b, *end = p + v->s->len;
     if (p < end && ((*p == '\'' && !(v[2].t == T_STR && strchr(v[2].s->s, '\''))) || (*p == '-' && !(v[2].t == T_STR && strchr(v[2].s->s, '-'))))) p++;
     if (end > p && end[-1] == '-' && !(v[2].t == T_STR && strchr(v[2].s->s, '-'))) end--;
-    Arr *a = arr_new(vm);
+    Arr *a = arr_new(th);
     i64 k = 0;
     for (const char *s; p < end; p++) {
         for (s = p; p < end && m[(u8)*p]; ) p++;
         if (p == s) continue;
         k++;
-        if (v[1].i) set(vm, arr_slot(vm, a, v[1].i == 1 ? a->next : s - b, NULL), TXT(s, (size_t)(p - s)));
+        if (v[1].i) set(th, arr_slot(th, a, v[1].i == 1 ? a->next : s - b, NULL), TXT(s, (size_t)(p - s)));
     }
     if (v[1].i) return ARR(a);
-    drop(vm, ARR(a));
+    drop(th, ARR(a));
     return INT(k);
 }
 STD(count_chars) {
     i64 k[256] = {0};
     if (v[1].i < 0 || v[1].i > 4) RAISE("ValueError", "(): Argument #2 ($mode) must be between 0 and 4 (inclusive)");
     for (u32 i = 0; i < v->s->len; i++) k[(u8)v->s->s[i]]++;
-    Arr *a = arr_new(vm); Str *s = str_new(vm, "", 0);
+    Arr *a = arr_new(th); Str *s = str_new(th, "", 0);
     for (int i = 0; i < 256; i++) {
         char c = (char)i;
-        if (v[1].i == 0 || (v[1].i == 1 && k[i]) || (v[1].i == 2 && !k[i])) set(vm, arr_slot(vm, a, i, NULL), INT(k[i]));
-        if ((v[1].i == 3 && k[i]) || (v[1].i == 4 && !k[i])) s = str_add(vm, s, &c, 1);
+        if (v[1].i == 0 || (v[1].i == 1 && k[i]) || (v[1].i == 2 && !k[i])) set(th, arr_slot(th, a, i, NULL), INT(k[i]));
+        if ((v[1].i == 3 && k[i]) || (v[1].i == 4 && !k[i])) s = str_add(th, s, &c, 1);
     }
-    if (v[1].i < 3) { drop(vm, STR(s)); return ARR(a); }
-    drop(vm, ARR(a));
+    if (v[1].i < 3) { drop(th, STR(s)); return ARR(a); }
+    drop(th, ARR(a));
     return STR(s);
 }
 
 // ---- replacements
-static Str *replaced(Vm *vm, Str *in, Str *from, Str *to, bool fold, i64 *times) { // new reference
+static Str *replaced(Th *th, Str *in, Str *from, Str *to, bool fold, i64 *times) { // new reference
     if (!from->len || from->len > in->len) { in->rc++; return in; }
-    Str *h = fold ? str_lower(vm, in) : in, *x = fold ? str_lower(vm, from) : from, *s = NULL;
+    Str *h = fold ? str_lower(th, in) : in, *x = fold ? str_lower(th, from) : from, *s = NULL;
     const char *p = h->s, *end = p + h->len, *q;
     for (; (q = seek(p, (size_t)(end - p), x->s, x->len)); p = q + x->len, ++*times) {
-        if (!s) s = str_new(vm, "", 0);
-        s = str_add(vm, str_add(vm, s, in->s + (p - h->s), (size_t)(q - p)), to->s, to->len);
+        if (!s) s = str_new(th, "", 0);
+        s = str_add(th, str_add(th, s, in->s + (p - h->s), (size_t)(q - p)), to->s, to->len);
     }
-    if (s) s = str_add(vm, s, in->s + (p - h->s), (size_t)(end - p)); else in->rc++, s = in;
-    if (fold) { drop(vm, STR(h)); drop(vm, STR(x)); }
+    if (s) s = str_add(th, s, in->s + (p - h->s), (size_t)(end - p)); else in->rc++, s = in;
+    if (fold) { drop(th, STR(h)); drop(th, STR(x)); }
     return s;
 }
-static Value replace_in(Vm *vm, Value *v, Value *in, bool fold, i64 *times) {
-    Str *s = to_str(vm, in);
+static Value replace_in(Th *th, Value *v, Value *in, bool fold, i64 *times) {
+    Str *s = to_str(th, in);
     Value one = v[0], none = TXT("", 0);
     Arr *with = v[1].t == T_ARR ? v[1].a : NULL;
     u32 at = 0;
@@ -603,28 +603,28 @@ static Value replace_in(Vm *vm, Value *v, Value *in, bool fold, i64 *times) {
         Value *from = v->t == T_ARR ? val_at(v->a, i) : &one, *to = with ? &none : v + 1;
         if (from->t == T_UNDEF) continue;
         if (with) { while (at < with->n && val_at(with, at)->t == T_UNDEF) at++; if (at < with->n) to = val_at(with, at++); }
-        Str *f = to_str(vm, from), *t = to_str(vm, to), *r = replaced(vm, s, f, t, fold, times);
-        drop(vm, STR(f)); drop(vm, STR(t)); drop(vm, STR(s));
+        Str *f = to_str(th, from), *t = to_str(th, to), *r = replaced(th, s, f, t, fold, times);
+        drop(th, STR(f)); drop(th, STR(t)); drop(th, STR(s));
         s = r;
     }
-    drop(vm, none);
+    drop(th, none);
     return STR(s);
 }
-static Value replace_all(Vm *vm, Value *v, bool fold) {
+static Value replace_all(Th *th, Value *v, bool fold) {
     i64 times = 0;
     if (v->t == T_STR && v[1].t == T_ARR) RAISE("TypeError", "(): Argument #2 ($replace) must be of type string when argument #1 ($search) is a string");
     Value r;
-    if (v[2].t == T_ARR) { r = ARR(arr_new(vm)); EACH(v[2].a, i, x) { Str *s; i64 k = key_of(v[2].a, i, &s); set(vm, arr_slot(vm, r.a, k, s), replace_in(vm, v, x, fold, &times)); } }
-    else r = replace_in(vm, v, v + 2, fold, &times);
-    set(vm, v + 3, INT(times));
+    if (v[2].t == T_ARR) { r = ARR(arr_new(th)); EACH(v[2].a, i, x) { Str *s; i64 k = key_of(v[2].a, i, &s); set(th, arr_slot(th, r.a, k, s), replace_in(th, v, x, fold, &times)); } }
+    else r = replace_in(th, v, v + 2, fold, &times);
+    set(th, v + 3, INT(times));
     return r;
 }
-STD(str_replace) { return replace_all(vm, v, false); }
-STD(str_ireplace) { return replace_all(vm, v, true); }
+STD(str_replace) { return replace_all(th, v, false); }
+STD(str_ireplace) { return replace_all(th, v, true); }
 STD(substr_replace) {
     if (v->t == T_STR) for (int i = 2; i < 4; i++) if (v[i].t == T_ARR) RAISE("TypeError", "(): Argument #%d ($%s) cannot be an array when working on a single string", i + 1, i == 2 ? "offset" : "length");
     Value one = v[0], none = TXT("", 0);
-    Arr *r = arr_new(vm);
+    Arr *r = arr_new(th);
     u32 at[4] = {0};
     for (u32 i = 0, k = v->t == T_ARR ? v->a->n : 1; i < k; i++) {
         Value *in = v->t == T_ARR ? val_at(v->a, i) : &one, *w[4];
@@ -636,20 +636,20 @@ STD(substr_replace) {
             while (at[j] < a->n && val_at(a, at[j])->t == T_UNDEF) at[j]++;
             w[j] = at[j] < a->n ? val_at(a, at[j]++) : NULL;
         }
-        Str *s = to_str(vm, in), *t = to_str(vm, w[1] ? w[1] : &none), *to;
+        Str *s = to_str(th, in), *t = to_str(th, w[1] ? w[1] : &none), *to;
         Value size = !w[3] || (w[3]->t == T_NULL && w[3] == v + 3) ? NIL : INT(int_of(w[3]));
         u32 a, len;
         piece(s->len, w[2] ? int_of(w[2]) : 0, &size, &a, &len);
-        to = str_add(vm, str_add(vm, str_new(vm, s->s, a), t->s, t->len), s->s + a + len, s->len - a - len);
-        drop(vm, STR(s)); drop(vm, STR(t));
+        to = str_add(th, str_add(th, str_new(th, s->s, a), t->s, t->len), s->s + a + len, s->len - a - len);
+        drop(th, STR(s)); drop(th, STR(t));
         Str *key = NULL; i64 n = 0;
         if (v->t == T_ARR) n = key_of(v->a, i, &key);
-        set(vm, arr_slot(vm, r, n, key), STR(to));
+        set(th, arr_slot(th, r, n, key), STR(to));
     }
-    drop(vm, none);
+    drop(th, none);
     if (v->t == T_ARR) return ARR(r);
     Value s = copy(*arr_at(r, 0, NULL));
-    drop(vm, ARR(r));
+    drop(th, ARR(r));
     return s;
 }
 typedef struct { Str *from, *to; } Pair;
@@ -662,59 +662,59 @@ STD(strtr) {
         char m[256];
         for (int i = 0; i < 256; i++) m[i] = (char)i;
         for (u32 i = 0; i < k; i++) m[(u8)v[1].s->s[i]] = v[2].s->s[i];
-        Str *s = str_new(vm, v->s->s, v->s->len);
+        Str *s = str_new(th, v->s->s, v->s->len);
         for (u32 i = 0; i < s->len; i++) s->s[i] = m[(u8)s->s[i]];
         return STR(s);
     }
-    Pair *p = mem(vm, NULL, (v[1].a->count + 1) * sizeof *p);
+    Pair *p = mem(th, NULL, (v[1].a->count + 1) * sizeof *p);
     u32 k = 0;
     bool first[256] = {0};
     EACH(v[1].a, i, x) {
         Value key = key_at(v[1].a, i);
-        Str *from = to_str(vm, &key);
-        if (!from->len) { drop(vm, STR(from)); continue; }
+        Str *from = to_str(th, &key);
+        if (!from->len) { drop(th, STR(from)); continue; }
         first[(u8)*from->s] = true;
-        p[k++] = (Pair){from, to_str(vm, x)};
+        p[k++] = (Pair){from, to_str(th, x)};
     }
     qsort(p, k, sizeof *p, longer);
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     u32 done = 0, i = 0;
     while (i < v->s->len) {
         u32 j = 0;
         if (first[(u8)v->s->s[i]]) while (j < k && (p[j].from->len > v->s->len - i || memcmp(v->s->s + i, p[j].from->s, p[j].from->len))) j++; else j = k;
         if (j == k) { i++; continue; }
-        s = str_add(vm, str_add(vm, s, v->s->s + done, i - done), p[j].to->s, p[j].to->len);
+        s = str_add(th, str_add(th, s, v->s->s + done, i - done), p[j].to->s, p[j].to->len);
         done = i += p[j].from->len;
     }
-    s = str_add(vm, s, v->s->s + done, i - done);
-    for (u32 j = 0; j < k; j++) { drop(vm, STR(p[j].from)); drop(vm, STR(p[j].to)); }
-    unmem(vm, p);
+    s = str_add(th, s, v->s->s + done, i - done);
+    for (u32 j = 0; j < k; j++) { drop(th, STR(p[j].from)); drop(th, STR(p[j].to)); }
+    unmem(th, p);
     return STR(s);
 }
 STD(nl2br) {
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     const char *t = v->s->s, *tag = v[1].i ? "<br />" : "<br>";
     for (u32 i = 0; i < v->s->len; i++) {
         bool two = (t[i] == '\r' && t[i + 1] == '\n') || (t[i] == '\n' && t[i + 1] == '\r');
-        if (t[i] == '\n' || t[i] == '\r') s = str_puts(vm, s, tag);
-        s = str_add(vm, s, t + i, 1 + two);
+        if (t[i] == '\n' || t[i] == '\r') s = str_puts(th, s, tag);
+        s = str_add(th, s, t + i, 1 + two);
         i += two;
     }
     return STR(s);
 }
 STD(addslashes) {
-    Str *s = str_new(vm, "", 0);
-    for (u32 i = 0; i < v->s->len; i++) { char c = v->s->s[i]; if (!c) s = str_add(vm, s, "\\0", 2); else { if (c == '\'' || c == '"' || c == '\\') s = str_add(vm, s, "\\", 1); s = str_add(vm, s, &c, 1); } }
+    Str *s = str_new(th, "", 0);
+    for (u32 i = 0; i < v->s->len; i++) { char c = v->s->s[i]; if (!c) s = str_add(th, s, "\\0", 2); else { if (c == '\'' || c == '"' || c == '\\') s = str_add(th, s, "\\", 1); s = str_add(th, s, &c, 1); } }
     return STR(s);
 }
 STD(stripslashes) {
-    Str *s = str_new(vm, "", 0);
-    for (u32 i = 0; i < v->s->len; i++) { char c = v->s->s[i]; if (c == '\\') { if (++i >= v->s->len) break; c = v->s->s[i] == '0' ? 0 : v->s->s[i]; } s = str_add(vm, s, &c, 1); }
+    Str *s = str_new(th, "", 0);
+    for (u32 i = 0; i < v->s->len; i++) { char c = v->s->s[i]; if (c == '\\') { if (++i >= v->s->len) break; c = v->s->s[i] == '0' ? 0 : v->s->s[i]; } s = str_add(th, s, &c, 1); }
     return STR(s);
 }
 STD(quotemeta) {
-    Str *s = str_new(vm, "", 0);
-    for (u32 i = 0; i < v->s->len; i++) { if (v->s->s[i] && strchr(".\\+*?[^]$()", v->s->s[i])) s = str_add(vm, s, "\\", 1); s = str_add(vm, s, v->s->s + i, 1); }
+    Str *s = str_new(th, "", 0);
+    for (u32 i = 0; i < v->s->len; i++) { if (v->s->s[i] && strchr(".\\+*?[^]$()", v->s->s[i])) s = str_add(th, s, "\\", 1); s = str_add(th, s, v->s->s + i, 1); }
     return STR(s);
 }
 
@@ -750,8 +750,8 @@ STD(mb_check_encoding) { u32 c, k; for (const char *p = v->s->s, *end = p + v->s
 STD(mb_substr) { u32 a, k; piece(chars(v->s), v[1].i, v + 2, &a, &k); a = char_at(v->s, a); const char *p = v->s->s + a, *q = p, *end = v->s->s + v->s->len; while (k--) q += char_len(q, end); return TXT(p, (size_t)(q - p)); }
 STD(mb_str_split) {
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0");
-    Arr *a = arr_new(vm);
-    for (const char *p = v->s->s, *end = p + v->s->len, *q; p < end; p = q) { q = p; for (i64 i = 0; i < v[1].i && q < end; i++) q += char_len(q, end); arr_push(vm, a, TXT(p, (size_t)(q - p))); }
+    Arr *a = arr_new(th);
+    for (const char *p = v->s->s, *end = p + v->s->len, *q; p < end; p = q) { q = p; for (i64 i = 0; i < v[1].i && q < end; i++) q += char_len(q, end); arr_push(th, a, TXT(p, (size_t)(q - p))); }
     return ARR(a);
 }
 STD(mb_strpos) {
@@ -768,26 +768,26 @@ STD(mb_str_pad) {
     u32 k = chars(v->s);
     if (!v[2].s->len) RAISE("ValueError", "(): Argument #3 ($pad_string) must not be empty");
     if (v[3].i < 0 || v[3].i > 2) RAISE("ValueError", "(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH");
-    return v[1].i <= k ? copy(*v) : STR(padded(vm, v->s->s, v->s->len, k, v[1].i, v[2].s, char_len, v[3].i));
+    return v[1].i <= k ? copy(*v) : STR(padded(th, v->s->s, v->s->len, k, v[1].i, v[2].s, char_len, v[3].i));
 }
 
 // ---- other alphabets
 STD(chr) { char c = (char)(v->i & 255); return TXT(&c, 1); }
 STD(ord) { return INT((u8)*v->s->s); }
-static Value hex(Vm *vm, const void *p, size_t len) { Str *s = str_new(vm, NULL, len * 2); for (size_t i = 0; i < len; i++) { u8 c = ((const u8 *)p)[i]; s->s[i * 2] = "0123456789abcdef"[c >> 4]; s->s[i * 2 + 1] = "0123456789abcdef"[c & 15]; } return STR(s); }
+static Value hex(Th *th, const void *p, size_t len) { Str *s = str_new(th, NULL, len * 2); for (size_t i = 0; i < len; i++) { u8 c = ((const u8 *)p)[i]; s->s[i * 2] = "0123456789abcdef"[c >> 4]; s->s[i * 2 + 1] = "0123456789abcdef"[c & 15]; } return STR(s); }
 static int digit16(char c) { c = (char)low((u8)c); return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
-STD(bin2hex) { return hex(vm, v->s->s, v->s->len); }
+STD(bin2hex) { return hex(th, v->s->s, v->s->len); }
 STD(hex2bin) {
     if (v->s->len & 1) return NO;
-    Str *s = str_new(vm, NULL, v->s->len / 2);
-    for (u32 i = 0; i < s->len; i++) { int a = digit16(v->s->s[i * 2]), b = digit16(v->s->s[i * 2 + 1]); if (a < 0 || b < 0) { drop(vm, STR(s)); return NO; } s->s[i] = (char)(a << 4 | b); }
+    Str *s = str_new(th, NULL, v->s->len / 2);
+    for (u32 i = 0; i < s->len; i++) { int a = digit16(v->s->s[i * 2]), b = digit16(v->s->s[i * 2 + 1]); if (a < 0 || b < 0) { drop(th, STR(s)); return NO; } s->s[i] = (char)(a << 4 | b); }
     return STR(s);
 }
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 STD(base64_encode) {
     const u8 *p = (const u8 *)v->s->s;
     u32 len = v->s->len, i = 0;
-    Str *s = str_new(vm, NULL, ((size_t)len + 2) / 3 * 4);
+    Str *s = str_new(th, NULL, ((size_t)len + 2) / 3 * 4);
     for (char *q = s->s; i < len; i += 3, q += 4) {
         u32 x = (u32)p[i] << 16 | (i + 1 < len ? (u32)p[i + 1] << 8 : 0) | (i + 2 < len ? p[i + 2] : 0);
         q[0] = b64[x >> 18]; q[1] = b64[x >> 12 & 63]; q[2] = i + 1 < len ? b64[x >> 6 & 63] : '='; q[3] = i + 2 < len ? b64[x & 63] : '=';
@@ -795,31 +795,31 @@ STD(base64_encode) {
     return STR(s);
 }
 STD(base64_decode) {
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     u32 x = 0, k = 0, pad = 0;
     for (u32 i = 0; i < v->s->len; i++) {
         char c = v->s->s[i];
         if (c == '=') { pad++; continue; }
         const char *at = c ? strchr(b64, c) : NULL;
-        if (!at) { if (v[1].i && !strchr(" \t\r\n", c)) { drop(vm, STR(s)); return NO; } continue; }
-        if (pad && v[1].i) { drop(vm, STR(s)); return NO; }
+        if (!at) { if (v[1].i && !strchr(" \t\r\n", c)) { drop(th, STR(s)); return NO; } continue; }
+        if (pad && v[1].i) { drop(th, STR(s)); return NO; }
         x = x << 6 | (u32)(at - b64);
-        if (++k % 4) { char o = (char)(x >> (8 - k % 4 * 2)); if (k % 4 > 1) s = str_add(vm, s, &o, 1); } else { char o = (char)x; s = str_add(vm, s, &o, 1); }
+        if (++k % 4) { char o = (char)(x >> (8 - k % 4 * 2)); if (k % 4 > 1) s = str_add(th, s, &o, 1); } else { char o = (char)x; s = str_add(th, s, &o, 1); }
     }
-    if (v[1].i && (k % 4 == 1 || (pad && (pad > 2 || (k + pad) % 4)))) { drop(vm, STR(s)); return NO; }
+    if (v[1].i && (k % 4 == 1 || (pad && (pad > 2 || (k + pad) % 4)))) { drop(th, STR(s)); return NO; }
     return STR(s);
 }
-static Str *url_add(Vm *vm, Str *s, const char *t, size_t len, bool raw) {
+static Str *url_add(Th *th, Str *s, const char *t, size_t len, bool raw) {
     for (size_t i = 0; i < len; i++) {
         u8 c = (u8)t[i];
         char b[4] = {'%', "0123456789ABCDEF"[c >> 4], "0123456789ABCDEF"[c & 15]};
         bool plain = is_digit((char)c) || (low(c) >= 'a' && low(c) <= 'z') || c == '-' || c == '_' || c == '.' || (raw && c == '~');
-        s = plain ? str_add(vm, s, t + i, 1) : c == ' ' && !raw ? str_add(vm, s, "+", 1) : str_add(vm, s, b, 3);
+        s = plain ? str_add(th, s, t + i, 1) : c == ' ' && !raw ? str_add(th, s, "+", 1) : str_add(th, s, b, 3);
     }
     return s;
 }
-static Str *url_plain(Vm *vm, const char *t, size_t len, bool raw) {
-    Str *s = str_new(vm, NULL, len);
+static Str *url_plain(Th *th, const char *t, size_t len, bool raw) {
+    Str *s = str_new(th, NULL, len);
     char *to = s->s;
     for (size_t i = 0; i < len; i++) {
         char c = t[i];
@@ -831,33 +831,33 @@ static Str *url_plain(Vm *vm, const char *t, size_t len, bool raw) {
     s->len = (u32)(to - s->s);
     return s;
 }
-STD(urlencode) { return STR(url_add(vm, str_new(vm, "", 0), v->s->s, v->s->len, false)); }
-STD(rawurlencode) { return STR(url_add(vm, str_new(vm, "", 0), v->s->s, v->s->len, true)); }
-STD(urldecode) { return STR(url_plain(vm, v->s->s, v->s->len, false)); }
-STD(rawurldecode) { return STR(url_plain(vm, v->s->s, v->s->len, true)); }
-static Str *query(Vm *vm, Str *s, Arr *a, Str *up, Value *v) {
+STD(urlencode) { return STR(url_add(th, str_new(th, "", 0), v->s->s, v->s->len, false)); }
+STD(rawurlencode) { return STR(url_add(th, str_new(th, "", 0), v->s->s, v->s->len, true)); }
+STD(urldecode) { return STR(url_plain(th, v->s->s, v->s->len, false)); }
+STD(rawurldecode) { return STR(url_plain(th, v->s->s, v->s->len, true)); }
+static Str *query(Th *th, Str *s, Arr *a, Str *up, Value *v) {
     Str *sep = v[2].t == T_STR ? v[2].s : NULL;
     bool raw = v[3].i == 2;
     EACH(a, i, x) {
         Value k = key_at(a, i);
         if (x->t == T_NULL || x->t == T_FN) continue;
-        Str *name = up ? str_add(vm, str_new(vm, up->s, up->len), "%5B", 3) : k.t == T_INT ? str_add(vm, str_new(vm, "", 0), v[1].s->s, v[1].s->len) : str_new(vm, "", 0);
+        Str *name = up ? str_add(th, str_new(th, up->s, up->len), "%5B", 3) : k.t == T_INT ? str_add(th, str_new(th, "", 0), v[1].s->s, v[1].s->len) : str_new(th, "", 0);
         char b[40]; u32 len; const char *t = text(&k, b, &len);
-        name = url_add(vm, name, t, len, raw);
-        if (up) name = str_add(vm, name, "%5D", 3);
-        if (x->t == T_ARR) s = query(vm, s, x->a, name, v);
+        name = url_add(th, name, t, len, raw);
+        if (up) name = str_add(th, name, "%5D", 3);
+        if (x->t == T_ARR) s = query(th, s, x->a, name, v);
         else {
-            if (s->len) s = sep ? str_add(vm, s, sep->s, sep->len) : str_add(vm, s, "&", 1);
-            s = str_add(vm, str_add(vm, s, name->s, name->len), "=", 1);
+            if (s->len) s = sep ? str_add(th, s, sep->s, sep->len) : str_add(th, s, "&", 1);
+            s = str_add(th, str_add(th, s, name->s, name->len), "=", 1);
             t = text(x, b, &len);
-            s = x->t == T_BOOL ? str_add(vm, s, x->i ? "1" : "0", 1) : url_add(vm, s, t, len, raw);
+            s = x->t == T_BOOL ? str_add(th, s, x->i ? "1" : "0", 1) : url_add(th, s, t, len, raw);
         }
-        drop(vm, STR(name));
+        drop(th, STR(name));
     }
     return s;
 }
-STD(http_build_query) { return STR(query(vm, str_new(vm, "", 0), v->a, NULL, v)); }
-static void form_put(Vm *vm, Value *form, Str *name, Value x) { // name: a[b][], as in a form. It takes both
+STD(http_build_query) { return STR(query(th, str_new(th, "", 0), v->a, NULL, v)); }
+static void form_put(Th *th, Value *form, Str *name, Value x) { // name: a[b][], as in a form. It takes both
     char *s = name->s;
     while (*s == ' ') s++;
     char *b = strchr(s, '[');
@@ -867,25 +867,25 @@ static void form_put(Vm *vm, Value *form, Str *name, Value x) { // name: a[b][],
     for (size_t i = 0; i < len; i++) if (s[i] == '.' || s[i] == ' ') s[i] = '_';
     Value *at = form;
     for (bool more = len > 0; more; ) {
-        Arr *a = at->t == T_ARR || at->t == T_NULL ? writable(vm, at) : (set(vm, at, ARR(arr_new(vm))), at->a);
+        Arr *a = at->t == T_ARR || at->t == T_NULL ? writable(th, at) : (set(th, at, ARR(arr_new(th))), at->a);
         Value key = TXT(s, len);
         i64 i; Str *ks;
-        if (len || s == name->s) { key_norm(&key, &i, &ks); at = arr_slot(vm, a, i, ks); } else at = arr_slot(vm, a, a->next, NULL);
-        drop(vm, key);
+        if (len || s == name->s) { key_norm(&key, &i, &ks); at = arr_slot(th, a, i, ks); } else at = arr_slot(th, a, a->next, NULL);
+        drop(th, key);
         char *close = b && *b == '[' ? strchr(b, ']') : NULL;
         if ((more = close != NULL)) { s = b + 1; len = (size_t)(close - s); b = close + 1; }
     }
-    if (len || at != form) set(vm, at, x); else drop(vm, x);
-    drop(vm, STR(name));
+    if (len || at != form) set(th, at, x); else drop(th, x);
+    drop(th, STR(name));
 }
 STD(parse_str) { // a[b][]=1&c=2
-    set(vm, v + 1, ARR(arr_new(vm)));
+    set(th, v + 1, ARR(arr_new(th)));
     const char *p = v->s->s, *end = p + v->s->len, *e;
     for (; p < end; p = e + 1) {
         if (!(e = memchr(p, '&', (size_t)(end - p)))) e = end;
         const char *eq = memchr(p, '=', (size_t)(e - p));
         if (e == p || eq == p) continue;
-        form_put(vm, v + 1, url_plain(vm, p, (size_t)((eq ? eq : e) - p), false), eq ? STR(url_plain(vm, eq + 1, (size_t)(e - eq - 1), false)) : TXT("", 0));
+        form_put(th, v + 1, url_plain(th, p, (size_t)((eq ? eq : e) - p), false), eq ? STR(url_plain(th, eq + 1, (size_t)(e - eq - 1), false)) : TXT("", 0));
     }
     return NIL;
 }
@@ -925,29 +925,29 @@ STD(parse_url) {
     if ((q = memchr(s, '#', (size_t)(end - s)))) { PART(7, q + 1, end); end = q; }
     if ((q = memchr(s, '?', (size_t)(end - s)))) { PART(6, q + 1, end); end = q; }
     if (s < end || (!host && !part_at[0] && !part_at[6] && !part_at[7])) PART(5, s, end);
-    Arr *a = arr_new(vm);
+    Arr *a = arr_new(th);
     Value one = NIL;
     for (int i = 0; i < 8; i++) {
         if (i == 2 ? port < 0 : !part_at[i]) continue;
-        Str *t = i == 2 ? NULL : str_new(vm, part_at[i], len[i]);
+        Str *t = i == 2 ? NULL : str_new(th, part_at[i], len[i]);
         for (u32 k = 0; t && k < t->len; k++) if ((u8)t->s[k] < 32 || t->s[k] == 127) t->s[k] = '_';
         Value x = t ? STR(t) : INT(port);
         if (v[1].i == i) one = copy(x);
-        arr_put(vm, a, names[i], x);
+        arr_put(th, a, names[i], x);
     }
     if (v[1].i < 0) return ARR(a);
-    drop(vm, ARR(a));
+    drop(th, ARR(a));
     if (v[1].i > 7) RAISE("ValueError", "(): Argument #2 ($component) must be a valid URL component identifier, %lld given", (long long)v[1].i);
     return one;
 }
 enum { ENT_COMPAT_ = 2, ENT_SINGLE = 1, ENT_IGNORE_ = 4, ENT_SUBSTITUTE_ = 8, ENT_HTML5_ = 48 };
 STD(htmlspecialchars) {
     i64 f = v[1].i;
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     for (const char *p = v->s->s, *end = p + v->s->len; p < end; ) {
         u32 c, k = utf8(p, end, &c);
         if (!k) {
-            if (f & ENT_SUBSTITUTE_) s = str_add(vm, s, "\xEF\xBF\xBD", 3); else if (!(f & ENT_IGNORE_)) { drop(vm, STR(s)); return TXT("", 0); }
+            if (f & ENT_SUBSTITUTE_) s = str_add(th, s, "\xEF\xBF\xBD", 3); else if (!(f & ENT_IGNORE_)) { drop(th, STR(s)); return TXT("", 0); }
             p += utf8_bad(p, end);
             continue;
         }
@@ -960,18 +960,18 @@ STD(htmlspecialchars) {
             while (q < end && (is_digit(*q) || (low((u8)*q) >= 'a' && low((u8)*q) <= 'z'))) q++;
             if (q > from && q < end && *q == ';') e = NULL;
         }
-        s = e ? str_puts(vm, s, e) : str_add(vm, s, p, k);
+        s = e ? str_puts(th, s, e) : str_add(th, s, p, k);
         p += k;
     }
     return STR(s);
 }
 STD(htmlspecialchars_decode) {
     static const struct { const char *from; char to; int need; } all[] = {{"&lt;", '<', 0}, {"&gt;", '>', 0}, {"&quot;", '"', ENT_COMPAT_}, {"&#039;", '\'', ENT_SINGLE}, {"&#39;", '\'', ENT_SINGLE}, {"&#x27;", '\'', ENT_SINGLE}, {"&amp;", '&', 0}};
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(th, "", 0);
     for (u32 i = 0; i < v->s->len; ) {
         u32 k = 0;
         if (v->s->s[i] == '&') while (k < 7 && ((all[k].need & v[1].i) != all[k].need || strncmp(v->s->s + i, all[k].from, strlen(all[k].from)))) k++; else k = 7;
-        s = str_add(vm, s, k < 7 ? &all[k].to : v->s->s + i, 1);
+        s = str_add(th, s, k < 7 ? &all[k].to : v->s->s + i, 1);
         i += k < 7 ? (u32)strlen(all[k].from) : 1;
     }
     return STR(s);
@@ -1030,36 +1030,36 @@ static void digest(Digest *d, const u8 *p, size_t len, bool big, u8 *out) { // k
     for (u32 k = 0; k < d->k * 4; k++) out[k] = (u8)(d->h[k / 4] >> (big ? 24 - k % 4 * 8 : k % 4 * 8));
 }
 static u32 crc(Str *s) { u32 c = ~0u; for (u32 i = 0; i < s->len; i++) { c ^= (u8)s->s[i]; for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); } return ~c; }
-static Value hashed(Vm *vm, const char *name, Str *s, bool raw) {
+static Value hashed(Th *th, const char *name, Str *s, bool raw) {
     Digest d = !strcmp(name, "md5") ? (Digest){{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476}, 4, md5_step} : !strcmp(name, "sha1") ? (Digest){{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}, 5, sha1_step}
         : (Digest){{0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19}, 8, sha256_step};
     u8 out[32];
     if (!strcmp(name, "crc32b")) { u32 c = crc(s); for (int i = 0; i < 4; i++) out[i] = (u8)(c >> (24 - 8 * i)); d.k = 1; }
     else digest(&d, (const u8 *)s->s, s->len, d.step != md5_step, out);
-    return raw ? TXT((char *)out, d.k * 4) : hex(vm, out, d.k * 4);
+    return raw ? TXT((char *)out, d.k * 4) : hex(th, out, d.k * 4);
 }
-STD(md5) { return hashed(vm, "md5", v->s, v[1].i); }
-STD(sha1) { return hashed(vm, "sha1", v->s, v[1].i); }
+STD(md5) { return hashed(th, "md5", v->s, v[1].i); }
+STD(sha1) { return hashed(th, "sha1", v->s, v[1].i); }
 STD(crc32) { return INT(crc(v->s)); }
 STD(hash) {
-    Str *a = str_lower(vm, v->s);
+    Str *a = str_lower(th, v->s);
     bool ok = !strcmp(a->s, "md5") || !strcmp(a->s, "sha1") || !strcmp(a->s, "sha256") || !strcmp(a->s, "crc32b");
-    Value r = ok ? hashed(vm, a->s, v[1].s, v[2].i) : NIL;
-    drop(vm, STR(a));
+    Value r = ok ? hashed(th, a->s, v[1].s, v[2].i) : NIL;
+    drop(th, STR(a));
     if (!ok) RAISE("ValueError", "(): Argument #1 ($algo) must be a valid hashing algorithm");
     return r;
 }
 STD(uniqid) {
     struct timespec t; timespec_get(&t, TIME_UTC);
     char b[60];
-    Str *s = str_new(vm, v->s->s, v->s->len);
-    s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, "%08llx%05lx", (long long)t.tv_sec, (long)(t.tv_nsec / 1000)));
-    if (v[1].i) { u32 x; chance(&x, 4); s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, "%.8f", x / 4294967296.0 * 10)); }
+    Str *s = str_new(th, v->s->s, v->s->len);
+    s = str_add(th, s, b, (size_t)snprintf(b, sizeof b, "%08llx%05lx", (long long)t.tv_sec, (long)(t.tv_nsec / 1000)));
+    if (v[1].i) { u32 x; chance(&x, 4); s = str_add(th, s, b, (size_t)snprintf(b, sizeof b, "%.8f", x / 4294967296.0 * 10)); }
     return STR(s);
 }
 STD(str_shuffle) {
-    Str *s = str_new(vm, v->s->s, v->s->len);
-    for (i64 left = (i64)s->len - 1; left > 0; left--) { i64 k = rand_in(std_of(vm), 0, left, mt_bits); char c = s->s[left]; s->s[left] = s->s[k]; s->s[k] = c; }
+    Str *s = str_new(th, v->s->s, v->s->len);
+    for (i64 left = (i64)s->len - 1; left > 0; left--) { i64 k = rand_in(std_of(th), 0, left, mt_bits); char c = s->s[left]; s->s[left] = s->s[k]; s->s[k] = c; }
     return STR(s);
 }
 static bool every(Value *v, const char *set, bool alpha, bool upper, bool lower) {
@@ -1072,43 +1072,43 @@ static bool between(Value *v, u8 a, u8 b, const char *extra, int not_alnum) {
     for (u32 i = 0; i < v->s->len; i++) { u8 c = (u8)v->s->s[i]; if (!((c >= a && c <= b) || (c && strchr(extra, c))) || (not_alnum && (is_digit((char)c) || (low(c) >= 'a' && low(c) <= 'z')))) return false; }
     return true;
 }
-static Value *one_char(Vm *vm, Value *v) { // a small integer is a character
-    if (v->t == T_INT) { char c = (char)v->i; set(vm, v, v->i >= -128 && v->i < 256 ? TXT(&c, 1) : STR(to_str(vm, v))); }
+static Value *one_char(Th *th, Value *v) { // a small integer is a character
+    if (v->t == T_INT) { char c = (char)v->i; set(th, v, v->i >= -128 && v->i < 256 ? TXT(&c, 1) : STR(to_str(th, v))); }
     return v;
 }
-STD(ctype_digit) { return BOOL(every(one_char(vm, v), "0123456789", 0, 0, 0)); }
-STD(ctype_alpha) { return BOOL(every(one_char(vm, v), "", 1, 0, 0)); }
-STD(ctype_alnum) { return BOOL(every(one_char(vm, v), "0123456789", 1, 0, 0)); }
-STD(ctype_upper) { return BOOL(every(one_char(vm, v), "", 0, 1, 0)); }
-STD(ctype_lower) { return BOOL(every(one_char(vm, v), "", 0, 0, 1)); }
-STD(ctype_space) { return BOOL(every(one_char(vm, v), " \t\n\r\v\f", 0, 0, 0)); }
-STD(ctype_xdigit) { return BOOL(every(one_char(vm, v), "0123456789abcdefABCDEF", 0, 0, 0)); }
-STD(ctype_punct) { return BOOL(between(one_char(vm, v), 33, 126, "", 1)); }
-STD(ctype_print) { return BOOL(between(one_char(vm, v), 32, 126, "", 0)); }
-STD(ctype_graph) { return BOOL(between(one_char(vm, v), 33, 126, "", 0)); }
-STD(ctype_cntrl) { return BOOL(between(one_char(vm, v), 0, 31, "\x7F", 0)); }
+STD(ctype_digit) { return BOOL(every(one_char(th, v), "0123456789", 0, 0, 0)); }
+STD(ctype_alpha) { return BOOL(every(one_char(th, v), "", 1, 0, 0)); }
+STD(ctype_alnum) { return BOOL(every(one_char(th, v), "0123456789", 1, 0, 0)); }
+STD(ctype_upper) { return BOOL(every(one_char(th, v), "", 0, 1, 0)); }
+STD(ctype_lower) { return BOOL(every(one_char(th, v), "", 0, 0, 1)); }
+STD(ctype_space) { return BOOL(every(one_char(th, v), " \t\n\r\v\f", 0, 0, 0)); }
+STD(ctype_xdigit) { return BOOL(every(one_char(th, v), "0123456789abcdefABCDEF", 0, 0, 0)); }
+STD(ctype_punct) { return BOOL(between(one_char(th, v), 33, 126, "", 1)); }
+STD(ctype_print) { return BOOL(between(one_char(th, v), 32, 126, "", 0)); }
+STD(ctype_graph) { return BOOL(between(one_char(th, v), 33, 126, "", 0)); }
+STD(ctype_cntrl) { return BOOL(between(one_char(th, v), 0, 31, "\x7F", 0)); }
 STD(str_getcsv) {
     for (int i = 1; i < 4; i++) if (v[i].s->len != 1 && !(i == 3 && !v[i].s->len)) RAISE("ValueError", "(): Argument #%d ($%s) must be %s", i + 1, i == 1 ? "separator" : i == 2 ? "enclosure" : "escape", i == 3 ? "empty or a single character" : "a single character");
     char sep = *v[1].s->s, q = *v[2].s->s, esc = v[3].s->len ? *v[3].s->s : 0;
     const char *p = v->s->s, *end = p + v->s->len;
-    Arr *a = arr_new(vm);
-    if (p == end) { arr_push(vm, a, NIL); return ARR(a); }
+    Arr *a = arr_new(th);
+    if (p == end) { arr_push(th, a, NIL); return ARR(a); }
     for (;; p++) {
         const char *s = p;
         while (s < end && is_space(*s) && *s != sep) s++;
-        Str *t = str_new(vm, "", 0);
+        Str *t = str_new(th, "", 0);
         if (s < end && *s == q) {
             for (p = s + 1; p < end; p++) {
-                if (esc && esc != q && *p == esc && p + 1 < end) { t = str_add(vm, t, p++, 2); continue; }
+                if (esc && esc != q && *p == esc && p + 1 < end) { t = str_add(th, t, p++, 2); continue; }
                 if (*p == q) { if (p + 1 < end && p[1] == q) p++; else { p++; break; } }
-                t = str_add(vm, t, p, 1);
+                t = str_add(th, t, p, 1);
             }
             for (s = p; p < end && *p != sep; ) p++;
         } else for (s = p; p < end && *p != sep; ) p++;
         const char *to = p;
         if (p == end) while (to > s && (to[-1] == '\n' || to[-1] == '\r')) to--;
-        t = str_add(vm, t, s, (size_t)(to - s));
-        arr_push(vm, a, STR(t));
+        t = str_add(th, t, s, (size_t)(to - s));
+        arr_push(th, a, STR(t));
         if (p >= end) return ARR(a);
     }
 }
@@ -1125,19 +1125,19 @@ static u32 shortest(double x, int digits, char e, char *b) { // as %g, but 1.0e+
     *at = 0;
     return (u32)snprintf(b, 64, "%s%s%c%+d", t, strchr(t, '.') ? "" : ".0", e, ex);
 }
-static Str *aligned(Vm *vm, Str *s, const char *t, size_t len, i64 width, char pad, bool left, bool sign) { // sign: goes before the zeros
+static Str *aligned(Th *th, Str *s, const char *t, size_t len, i64 width, char pad, bool left, bool sign) { // sign: goes before the zeros
     i64 more = width - (i64)len;
-    if (!left && more > 0) { if (sign && pad == '0' && len) { s = str_add(vm, s, t++, 1); len--; } s = str_fill(vm, s, pad, more); }
-    s = str_add(vm, s, t, len);
-    return left ? str_fill(vm, s, pad, more) : s;
+    if (!left && more > 0) { if (sign && pad == '0' && len) { s = str_add(th, s, t++, 1); len--; } s = str_fill(th, s, pad, more); }
+    s = str_add(th, s, t, len);
+    return left ? str_fill(th, s, pad, more) : s;
 }
-static Value formatted(Vm *vm, Str *f, u32 n, Value *v) {
-    Str *s = str_new(vm, "", 0);
+static Value formatted(Th *th, Str *f, u32 n, Value *v) {
+    Str *s = str_new(th, "", 0);
     u32 next = 0;
-    #define BAD(...) do { drop(vm, STR(s)); RAISE(__VA_ARGS__); } while (0)
+    #define BAD(...) do { drop(th, STR(s)); RAISE(__VA_ARGS__); } while (0)
     for (const char *p = f->s, *end = p + f->len; p < end; p++) {
-        if (*p != '%') { const char *q = memchr(p, '%', (size_t)(end - p)); if (!q) q = end; s = str_add(vm, s, p, (size_t)(q - p)); p = q - 1; continue; }
-        if (p[1] == '%') { s = str_add(vm, s, p++, 1); continue; }
+        if (*p != '%') { const char *q = memchr(p, '%', (size_t)(end - p)); if (!q) q = end; s = str_add(th, s, p, (size_t)(q - p)); p = q - 1; continue; }
+        if (p[1] == '%') { s = str_add(th, s, p++, 1); continue; }
         i64 at = -1, width = 0, digits = -1;
         char pad = ' ', *q;
         bool left = false, plus = false;
@@ -1156,7 +1156,7 @@ static Value formatted(Vm *vm, Str *f, u32 n, Value *v) {
         }
         if (*p == 'l') p++;
         if (p >= end) BAD("ValueError", "Missing format specifier at end of string");
-        if (*p == '%') { s = str_add(vm, s, p, 1); continue; }
+        if (*p == '%') { s = str_add(th, s, p, 1); continue; }
         if (!strchr("bcdeEfFgGhHosuxX", *p)) BAD("ValueError", "Unknown format specifier \"%c\"", *p);
         if (at < 0) at = next++;
         if (at >= n) { u32 need = (u32)at + 2; for (const char *r = p + 1; r < end && next == at + 1; r++) if (*r == '%') { if (r[1] == '%') r++; else if (!is_digit(r[1]) || !strchr(r, '$')) need++; } BAD("ArgumentCountError", "%u arguments are required, %u given", need, n + 1); }
@@ -1164,132 +1164,132 @@ static Value formatted(Vm *vm, Str *f, u32 n, Value *v) {
         char b[1200]; u32 len = 0;
         double d;
         switch (*p) {
-        case 's': { char tb[40]; const char *t = text(x, tb, &len); if (digits >= 0 && len > digits) len = (u32)digits; s = aligned(vm, s, t, len, width, pad, left, false); break; }
-        case 'c': b[0] = (char)int_of(x); s = str_add(vm, s, b, 1); break;
+        case 's': { char tb[40]; const char *t = text(x, tb, &len); if (digits >= 0 && len > digits) len = (u32)digits; s = aligned(th, s, t, len, width, pad, left, false); break; }
+        case 'c': b[0] = (char)int_of(x); s = str_add(th, s, b, 1); break;
         case 'd': {
             i64 i = int_of(x);
             len = (u32)snprintf(b, sizeof b, plus ? "%+lld" : "%lld", (long long)i);
-            s = aligned(vm, s, b, len, width, left && pad == '0' ? ' ' : pad, left, i < 0 || plus);
+            s = aligned(th, s, b, len, width, left && pad == '0' ? ' ' : pad, left, i < 0 || plus);
             break;
         }
-        case 'u': len = (u32)snprintf(b, sizeof b, "%llu", (unsigned long long)int_of(x)); s = aligned(vm, s, b, len, width, left && pad == '0' ? ' ' : pad, left, false); break;
+        case 'u': len = (u32)snprintf(b, sizeof b, "%llu", (unsigned long long)int_of(x)); s = aligned(th, s, b, len, width, left && pad == '0' ? ' ' : pad, left, false); break;
         case 'b': case 'o': case 'x': case 'X': {
-            Value t = to_base(vm, (u64)int_of(x), *p == 'b' ? 2 : *p == 'o' ? 8 : 16);
+            Value t = to_base(th, (u64)int_of(x), *p == 'b' ? 2 : *p == 'o' ? 8 : 16);
             if (*p == 'X') for (u32 i = 0; i < t.s->len; i++) t.s->s[i] = (char)up((u8)t.s->s[i]);
-            s = aligned(vm, s, t.s->s, t.s->len, width, pad, left, false);
-            drop(vm, t);
+            s = aligned(th, s, t.s->s, t.s->len, width, pad, left, false);
+            drop(th, t);
             break;
         }
         default:
-            d = f_floatval(vm, 1, x).d;
-            if (isnan(d) || isinf(d)) { const char *t = isnan(d) ? "NaN" : d < 0 ? "-Inf" : plus ? "+Inf" : "Inf"; s = aligned(vm, s, t, strlen(t), width, pad, left, false); break; }
+            d = f_floatval(th, 1, x).d;
+            if (isnan(d) || isinf(d)) { const char *t = isnan(d) ? "NaN" : d < 0 ? "-Inf" : plus ? "+Inf" : "Inf"; s = aligned(th, s, t, strlen(t), width, pad, left, false); break; }
             if (digits < 0) digits = digits == -1 && strchr("gGhH", *p) && p[-1] == '*' ? 17 : 6;
             if (digits > 500) digits = 500;
             if (plus && d >= 0) b[len++] = '+';
             if (strchr("gGhH", *p)) len += shortest(d, digits ? (digits > 40 ? 40 : (int)digits) : 1, *p == 'g' || *p == 'h' ? 'e' : 'E', b + len);
             else if (*p == 'e' || *p == 'E') { len += (u32)snprintf(b + len, sizeof b - len, "%.*e", (int)digits, d); char *e = strchr(b, 'e'); len = (u32)(e - b) + (u32)snprintf(e, 10, "%c%+d", *p, atoi(e + 1)); }
             else len += (u32)snprintf(b + len, sizeof b - len, "%.*f", (int)digits, d);
-            s = aligned(vm, s, b, len, width, pad, left, d < 0 || plus);
+            s = aligned(th, s, b, len, width, pad, left, d < 0 || plus);
         }
     }
     return STR(s);
 }
-static Value formatted_list(Vm *vm, Value *v) {
+static Value formatted_list(Th *th, Value *v) {
     Arr *a = v[1].a;
-    Value *list = mem(vm, NULL, (a->count + 1) * sizeof *list), r;
+    Value *list = mem(th, NULL, (a->count + 1) * sizeof *list), r;
     u32 k = 0;
     EACH(a, i, x) list[k++] = *x;
-    r = formatted(vm, v->s, k, list);
-    unmem(vm, list);
-    if (vm->failed && error_is(&r, "ArgumentCountError")) { drop(vm, r); return error_new(vm, "ValueError", "The arguments array must contain %u items, %u given", k + 1, k); }
+    r = formatted(th, v->s, k, list);
+    unmem(th, list);
+    if (th->failed && error_is(&r, "ArgumentCountError")) { drop(th, r); return error_new(th, "ValueError", "The arguments array must contain %u items, %u given", k + 1, k); }
     return r;
 }
-static Value printed(Vm *vm, Value s) { if (vm->failed) return s; Value len = INT(s.s->len); echo(vm, s.s); return len; }
-STD(sprintf) { return formatted(vm, v->s, (u32)n - 1, v + 1); }
-STD(printf) { return printed(vm, formatted(vm, v->s, (u32)n - 1, v + 1)); }
-STD(vsprintf) { return formatted_list(vm, v); }
-STD(vprintf) { return printed(vm, formatted_list(vm, v)); }
+static Value printed(Th *th, Value s) { if (th->failed) return s; Value len = INT(s.s->len); echo(th, s.s); return len; }
+STD(sprintf) { return formatted(th, v->s, (u32)n - 1, v + 1); }
+STD(printf) { return printed(th, formatted(th, v->s, (u32)n - 1, v + 1)); }
+STD(vsprintf) { return formatted_list(th, v); }
+STD(vprintf) { return printed(th, formatted_list(th, v)); }
 
 // ------------------------------------------------------------------------- values seen as text
 
-STD(print) { ph_echo(vm, v); return INT(1); }
-STD(ob_start) { vm->out = out_new(vm, vm->out); return YES; }
-static Value ob(Vm *vm, bool text, bool show, bool end) { // what is in the buffer: given, sent to the one outside, closed
-    Echo *o = vm->out;
+STD(print) { ph_echo(th, v); return INT(1); }
+STD(ob_start) { th->out = out_new(th, th->out); return YES; }
+static Value ob(Th *th, bool text, bool show, bool end) { // what is in the buffer: given, sent to the one outside, closed
+    Echo *o = th->out;
     if (!o->up) return NO;
     Value s = STR(o->s);
-    o->s = str_new(vm, "", 0);
-    if (end) { vm->out = o->up; o->up->rc++; out_drop(vm, o); }
-    if (show) { Echo *in = vm->out; if (!end) vm->out = o->up; ph_echo(vm, &s); vm->out = in; }
+    o->s = str_new(th, "", 0);
+    if (end) { th->out = o->up; o->up->rc++; out_drop(th, o); }
+    if (show) { Echo *in = th->out; if (!end) th->out = o->up; ph_echo(th, &s); th->out = in; }
     if (text) return s;
-    drop(vm, s);
+    drop(th, s);
     return YES;
 }
-STD(ob_get_clean) { return ob(vm, true, false, true); }
-STD(ob_get_flush) { return ob(vm, true, true, true); }
-STD(ob_end_clean) { return ob(vm, false, false, true); }
-STD(ob_end_flush) { return ob(vm, false, true, true); }
-STD(ob_clean) { return ob(vm, false, false, false); }
-STD(ob_flush) { return ob(vm, false, true, false); }
-STD(ob_get_contents) { return vm->out->up ? TXT(vm->out->s->s, vm->out->s->len) : NO; }
-STD(ob_get_length) { return vm->out->up ? INT(vm->out->s->len) : NO; }
-STD(ob_get_level) { i64 k = 0; for (Echo *o = vm->out; o->up; o = o->up) k++; return INT(k); }
+STD(ob_get_clean) { return ob(th, true, false, true); }
+STD(ob_get_flush) { return ob(th, true, true, true); }
+STD(ob_end_clean) { return ob(th, false, false, true); }
+STD(ob_end_flush) { return ob(th, false, true, true); }
+STD(ob_clean) { return ob(th, false, false, false); }
+STD(ob_flush) { return ob(th, false, true, false); }
+STD(ob_get_contents) { return th->out->up ? TXT(th->out->s->s, th->out->s->len) : NO; }
+STD(ob_get_length) { return th->out->up ? INT(th->out->s->len) : NO; }
+STD(ob_get_level) { i64 k = 0; for (Echo *o = th->out; o->up; o = o->up) k++; return INT(k); }
 #ifdef PH_X
-static Value page_flush(Vm *vm, struct Http *page); // of a server, see stdlibx.c
+static Value page_flush(Th *th, struct Http *page); // of a server, see stdlibx.c
 #else
-#define page_flush(vm, page) NIL
+#define page_flush(th, page) NIL
 #endif
-STD(flush) { struct Http *page = page_of(vm->out); if (page) return page_flush(vm, page); finish(vm); return NIL; }
+STD(flush) { struct Http *page = page_of(th->out); if (page) return page_flush(th, page); finish(th); return NIL; }
 
-static Str *shown(Vm *vm, Str *s, Value *v, u32 in) { // print_r
-    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(vm, v->m)); s = shown(vm, s, &a, in); drop(vm, a); return s; }
-    if (v->t == T_MEM) return str_puts(vm, str_puts(vm, s, v->m->type->name), " Object\n");
-    if (v->t != T_ARR) return str_text(vm, s, v);
-    s = str_fill(vm, str_puts(vm, s, "Array\n"), ' ', in);
-    s = str_puts(vm, s, "(\n");
-    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = str_puts(vm, str_fill(vm, s, ' ', in + 4), "["); s = str_puts(vm, str_text(vm, s, &k), "] => "); s = str_puts(vm, shown(vm, s, x, in + 8), "\n"); }
-    return str_puts(vm, str_fill(vm, s, ' ', in), ")\n");
+static Str *shown(Th *th, Str *s, Value *v, u32 in) { // print_r
+    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(th, v->m)); s = shown(th, s, &a, in); drop(th, a); return s; }
+    if (v->t == T_MEM) return str_puts(th, str_puts(th, s, v->m->type->name), " Object\n");
+    if (v->t != T_ARR) return str_text(th, s, v);
+    s = str_fill(th, str_puts(th, s, "Array\n"), ' ', in);
+    s = str_puts(th, s, "(\n");
+    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = str_puts(th, str_fill(th, s, ' ', in + 4), "["); s = str_puts(th, str_text(th, s, &k), "] => "); s = str_puts(th, shown(th, s, x, in + 8), "\n"); }
+    return str_puts(th, str_fill(th, s, ' ', in), ")\n");
 }
-STD(print_r) { Str *s = shown(vm, str_new(vm, "", 0), v, 0); if (v[1].i) return STR(s); echo(vm, s); return YES; }
-static Str *dumped(Vm *vm, Str *s, Value *v, u32 in) { // var_dump
+STD(print_r) { Str *s = shown(th, str_new(th, "", 0), v, 0); if (v[1].i) return STR(s); echo(th, s); return YES; }
+static Str *dumped(Th *th, Str *s, Value *v, u32 in) { // var_dump
     char b[80];
-    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(vm, v->m)); s = dumped(vm, s, &a, in); drop(vm, a); return s; }
-    s = str_fill(vm, s, ' ', in);
-    if (v->t == T_MEM) return str_puts(vm, str_puts(vm, str_puts(vm, s, "object("), v->m->type->name), ")\n");
+    if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(th, v->m)); s = dumped(th, s, &a, in); drop(th, a); return s; }
+    s = str_fill(th, s, ' ', in);
+    if (v->t == T_MEM) return str_puts(th, str_puts(th, str_puts(th, s, "object("), v->m->type->name), ")\n");
     if (v->t == T_ARR) {
-        s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, "array(%u) {\n", v->a->count));
+        s = str_add(th, s, b, (size_t)snprintf(b, sizeof b, "array(%u) {\n", v->a->count));
         EACH(v->a, i, x) {
             Value k = key_at(v->a, i);
-            s = str_puts(vm, str_fill(vm, s, ' ', in + 2), k.t == T_STR ? "[\"" : "[");
-            s = str_puts(vm, str_text(vm, s, &k), k.t == T_STR ? "\"]=>\n" : "]=>\n");
-            s = dumped(vm, s, x, in + 2);
+            s = str_puts(th, str_fill(th, s, ' ', in + 2), k.t == T_STR ? "[\"" : "[");
+            s = str_puts(th, str_text(th, s, &k), k.t == T_STR ? "\"]=>\n" : "]=>\n");
+            s = dumped(th, s, x, in + 2);
         }
-        return str_puts(vm, str_fill(vm, s, ' ', in), "}\n");
+        return str_puts(th, str_fill(th, s, ' ', in), "}\n");
     }
-    if (v->t == T_NULL) return str_puts(vm, s, "NULL\n");
-    if (v->t == T_BOOL) return str_puts(vm, s, v->i ? "bool(true)\n" : "bool(false)\n");
-    if (v->t == T_STR) { s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, "string(%u) \"", v->s->len)); return str_puts(vm, str_text(vm, s, v), "\"\n"); }
-    if (v->t == T_FN) return str_puts(vm, str_puts(vm, str_puts(vm, s, "function("), v->f->fn->name), ")\n");
-    return str_puts(vm, str_text(vm, str_puts(vm, s, v->t == T_INT ? "int(" : "float("), v), ")\n");
+    if (v->t == T_NULL) return str_puts(th, s, "NULL\n");
+    if (v->t == T_BOOL) return str_puts(th, s, v->i ? "bool(true)\n" : "bool(false)\n");
+    if (v->t == T_STR) { s = str_add(th, s, b, (size_t)snprintf(b, sizeof b, "string(%u) \"", v->s->len)); return str_puts(th, str_text(th, s, v), "\"\n"); }
+    if (v->t == T_FN) return str_puts(th, str_puts(th, str_puts(th, s, "function("), v->f->fn->name), ")\n");
+    return str_puts(th, str_text(th, str_puts(th, s, v->t == T_INT ? "int(" : "float("), v), ")\n");
 }
-STD(var_dump) { for (int i = 0; i < n; i++) echo(vm, dumped(vm, str_new(vm, "", 0), v + i, 0)); return NIL; }
-static Str *source(Vm *vm, Str *s, Value *v, u32 in) { // var_export: in the syntax of ph
-    if (v->t == T_MEM) { Value a = ARR(mem_arr(vm, v->m)); s = source(vm, s, &a, in); drop(vm, a); return s; }
-    if (v->t == T_NULL || v->t == T_BOOL) return str_puts(vm, s, !v->t ? "null" : v->i ? "true" : "false");
+STD(var_dump) { for (int i = 0; i < n; i++) echo(th, dumped(th, str_new(th, "", 0), v + i, 0)); return NIL; }
+static Str *source(Th *th, Str *s, Value *v, u32 in) { // var_export: in the syntax of ph
+    if (v->t == T_MEM) { Value a = ARR(mem_arr(th, v->m)); s = source(th, s, &a, in); drop(th, a); return s; }
+    if (v->t == T_NULL || v->t == T_BOOL) return str_puts(th, s, !v->t ? "null" : v->i ? "true" : "false");
     if (v->t == T_STR) {
-        s = str_add(vm, s, "'", 1);
-        for (u32 i = 0; i < v->s->len; i++) { if (v->s->s[i] == '\'' || v->s->s[i] == '\\') s = str_add(vm, s, "\\", 1); s = str_add(vm, s, v->s->s + i, 1); }
-        return str_add(vm, s, "'", 1);
+        s = str_add(th, s, "'", 1);
+        for (u32 i = 0; i < v->s->len; i++) { if (v->s->s[i] == '\'' || v->s->s[i] == '\\') s = str_add(th, s, "\\", 1); s = str_add(th, s, v->s->s + i, 1); }
+        return str_add(th, s, "'", 1);
     }
-    if (v->t == T_FLT) { u32 at = s->len; s = str_text(vm, s, v); return isfinite(v->d) && !strpbrk(s->s + at, ".N") ? str_puts(vm, s, ".0") : s; }
-    if (v->t != T_ARR) return str_text(vm, s, v);
-    if (!v->a->count) return str_puts(vm, s, "[]");
-    s = str_puts(vm, s, "[\n");
+    if (v->t == T_FLT) { u32 at = s->len; s = str_text(th, s, v); return isfinite(v->d) && !strpbrk(s->s + at, ".N") ? str_puts(th, s, ".0") : s; }
+    if (v->t != T_ARR) return str_text(th, s, v);
+    if (!v->a->count) return str_puts(th, s, "[]");
+    s = str_puts(th, s, "[\n");
     bool list = arr_plain(v->a);
-    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = str_fill(vm, s, ' ', in + 2); if (!list) s = str_puts(vm, source(vm, s, &k, 0), ": "); s = str_puts(vm, source(vm, s, x, in + 2), ",\n"); }
-    return str_puts(vm, str_fill(vm, s, ' ', in), "]");
+    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = str_fill(th, s, ' ', in + 2); if (!list) s = str_puts(th, source(th, s, &k, 0), ": "); s = str_puts(th, source(th, s, x, in + 2), ",\n"); }
+    return str_puts(th, str_fill(th, s, ' ', in), "]");
 }
-STD(var_export) { Str *s = source(vm, str_new(vm, "", 0), v, 0); if (v[1].i) return STR(s); return echo(vm, s); }
+STD(var_export) { Str *s = source(th, str_new(th, "", 0), v, 0); if (v[1].i) return STR(s); return echo(th, s); }
 
 // ---- JSON
 enum { J_TAG = 1, J_AMP = 2, J_APOS = 4, J_QUOT = 8, J_OBJECT = 16, J_NUMERIC = 32, J_SLASHES = 64, J_PRETTY = 128, J_UNICODE = 256, J_PARTIAL = 512, J_FRACTION = 1024, J_BIGINT = 2, J_IGNORE = 1 << 20, J_SUBSTITUTE = 1 << 21, J_THROW = 1 << 22 };
@@ -1299,12 +1299,12 @@ static const char *json_message(int e) {
         "Recursion detected", "Inf and NaN cannot be JSON encoded", "Type is not supported", "The decoded property name is invalid", "Single unpaired high surrogate in Unicode escape"};
     return m[e];
 }
-typedef struct { Vm *vm; Str *s; i64 flags; int error; i64 depth, in; const char *p, *end; } Json;
-static void json_puts(Json *j, const char *t) { j->s = str_puts(j->vm, j->s, t); }
-static void json_line(Json *j) { if (j->flags & J_PRETTY) { json_puts(j, "\n"); j->s = str_fill(j->vm, j->s, ' ', j->in * 4); } }
+typedef struct { Th *th; Str *s; i64 flags; int error; i64 depth, in; const char *p, *end; } Json;
+static void json_puts(Json *j, const char *t) { j->s = str_puts(j->th, j->s, t); }
+static void json_line(Json *j) { if (j->flags & J_PRETTY) { json_puts(j, "\n"); j->s = str_fill(j->th, j->s, ' ', j->in * 4); } }
 static void json_text(Json *j, Str *t) {
     Value x;
-    if (j->flags & J_NUMERIC && str_num(t, &x) == 2) { j->s = str_text(j->vm, j->s, &x); return; }
+    if (j->flags & J_NUMERIC && str_num(t, &x) == 2) { j->s = str_text(j->th, j->s, &x); return; }
     u32 start = j->s->len;
     json_puts(j, "\"");
     for (const char *p = t->s, *end = p + t->len; p < end; ) {
@@ -1325,25 +1325,25 @@ static void json_text(Json *j, Str *t) {
         else if (c < 32 || (c > 127 && (!(j->flags & J_UNICODE) || ((c == 0x2028 || c == 0x2029) && !(j->flags & 2048))))) {
             if (c > 0xFFFF) snprintf(b, sizeof b, "\\u%04x\\u%04x", 0xD7C0 + (c >> 10), 0xDC00 + (c & 1023)); else snprintf(b, sizeof b, "\\u%04x", c);
             json_puts(j, b);
-        } else j->s = str_add(j->vm, j->s, p, k);
+        } else j->s = str_add(j->th, j->s, p, k);
         p += k;
     }
     json_puts(j, "\"");
 }
 static void json_put(Json *j, Value *v) {
     if (v->t == T_NULL || v->t == T_BOOL) { json_puts(j, !v->t ? "null" : v->i ? "true" : "false"); return; }
-    if (v->t == T_INT) { j->s = str_text(j->vm, j->s, v); return; }
+    if (v->t == T_INT) { j->s = str_text(j->th, j->s, v); return; }
     if (v->t == T_FLT) {
         if (!isfinite(v->d)) { j->error = J_INF; json_puts(j, "0"); return; }
         u32 at = j->s->len;
-        j->s = str_text(j->vm, j->s, v);
+        j->s = str_text(j->th, j->s, v);
         char *e = strchr(j->s->s + at, 'E');
         if (e) *e = 'e';
         if (j->flags & J_FRACTION && !strpbrk(j->s->s + at, ".N")) json_puts(j, ".0");
         return;
     }
     if (v->t == T_STR) { json_text(j, v->s); return; }
-    if (v->t == T_MEM) { Value a = ARR(mem_arr(j->vm, v->m)); json_put(j, &a); drop(j->vm, a); return; }
+    if (v->t == T_MEM) { Value a = ARR(mem_arr(j->th, v->m)); json_put(j, &a); drop(j->th, a); return; }
     if (v->t != T_ARR) { j->error = J_TYPE; json_puts(j, "null"); return; }
     bool list = !(j->flags & J_OBJECT), first = true;
     i64 at = 0;
@@ -1355,13 +1355,13 @@ static void json_put(Json *j, Value *v) {
         first = false;
         json_line(j);
         if (!list) {
-            Value k = key_at(v->a, i), t = STR(to_str(j->vm, &k));
+            Value k = key_at(v->a, i), t = STR(to_str(j->th, &k));
             i64 flags = j->flags;
             j->flags &= ~(i64)J_NUMERIC;
             json_text(j, t.s);
             j->flags = flags;
             json_puts(j, flags & J_PRETTY ? ": " : ":");
-            drop(j->vm, t);
+            drop(j->th, t);
         }
         json_put(j, x);
         if (j->error && !(j->flags & J_PARTIAL)) break;
@@ -1370,27 +1370,27 @@ static void json_put(Json *j, Value *v) {
     if (!first) json_line(j);
     json_puts(j, list ? "]" : "}");
 }
-static Value json_failed(Vm *vm, Json *j, Value otherwise) {
+static Value json_failed(Th *th, Json *j, Value otherwise) {
     if (j->flags & J_THROW) RAISE("JsonException", "%s", json_message(j->error));
-    std_of(vm)->json = j->error;
+    std_of(th)->json = j->error;
     return otherwise;
 }
 STD(json_encode) {
-    Json j = {.vm = vm, .s = str_new(vm, "", 0), .flags = v[1].i, .depth = v[2].i};
+    Json j = {.th = th, .s = str_new(th, "", 0), .flags = v[1].i, .depth = v[2].i};
     json_put(&j, v);
-    if (!(j.flags & J_THROW)) std_of(vm)->json = j.error;
+    if (!(j.flags & J_THROW)) std_of(th)->json = j.error;
     if (!j.error || (j.flags & J_PARTIAL && !(j.flags & J_THROW))) return STR(j.s);
-    drop(vm, STR(j.s));
-    return json_failed(vm, &j, NO);
+    drop(th, STR(j.s));
+    return json_failed(th, &j, NO);
 }
 static u32 json_hex(Json *j) { u32 c = 0; for (int i = 0; i < 4; i++) { int d = j->p < j->end ? digit16(*j->p) : -1; if (d < 0) { j->error = J_SYNTAX; return 0; } c = c << 4 | (u32)d; j->p++; } return c; }
 static Str *json_string(Json *j) { // after the quote
-    Str *s = str_new(j->vm, "", 0);
+    Str *s = str_new(j->th, "", 0);
     while (!j->error) {
         const char *from = j->p;
         u32 c = 0, k = 1;
         while (j->p < j->end && *j->p != '"' && *j->p != '\\' && (u8)*j->p >= 32 && (k = utf8(j->p, j->end, &c))) j->p += k;
-        s = str_add(j->vm, s, from, (size_t)(j->p - from));
+        s = str_add(j->th, s, from, (size_t)(j->p - from));
         if (j->p >= j->end) { j->error = J_CTRL; break; }
         if (!k) { j->error = J_UTF8; break; }
         if (*j->p == '"') { j->p++; break; }
@@ -1401,22 +1401,22 @@ static Str *json_string(Json *j) { // after the quote
             c = json_hex(j);
             if (c >= 0xD800 && c < 0xDC00) { if (j->end - j->p > 5 && j->p[0] == '\\' && j->p[1] == 'u') { j->p += 2; u32 d = json_hex(j); if (d >= 0xDC00 && d < 0xE000) c = 0x10000 + ((c & 1023) << 10) + (d & 1023); else j->error = J_UTF16; } else j->error = J_UTF16; }
             else if (c >= 0xDC00 && c < 0xE000) j->error = J_UTF16;
-            if (!j->error) s = str_add(j->vm, s, b, utf8_put(b, c));
-        } else if (known) s = str_add(j->vm, s, known + 1, 1);
+            if (!j->error) s = str_add(j->th, s, b, utf8_put(b, c));
+        } else if (known) s = str_add(j->th, s, known + 1, 1);
         else j->error = J_SYNTAX;
     }
     return s;
 }
 static void json_space(Json *j) { while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++; }
 static Value json_get(Json *j) {
-    Vm *vm = j->vm;
+    Th *th = j->th;
     json_space(j);
     const char *p = j->p;
     if (p >= j->end) { j->error = J_SYNTAX; return NIL; }
     if (*p == '"') { j->p++; return STR(json_string(j)); }
     if (*p == '[' || *p == '{') {
         bool list = *p == '[';
-        Value a = ARR(arr_new(vm));
+        Value a = ARR(arr_new(th));
         if (++j->in > j->depth) { j->error = J_DEPTH; return a; }
         j->p++;
         json_space(j);
@@ -1432,8 +1432,8 @@ static Value json_get(Json *j) {
                 if (!j->error && (j->p >= j->end || *j->p++ != ':')) j->error = J_SYNTAX;
             }
             Value x = j->error ? NIL : json_get(j);
-            if (list) arr_push(vm, a.a, x);
-            else { i64 i; Str *s; key_norm(&k, &i, &s); set(vm, arr_slot(vm, a.a, i, s), x); drop(vm, k); }
+            if (list) arr_push(th, a.a, x);
+            else { i64 i; Str *s; key_norm(&k, &i, &s); set(th, arr_slot(th, a.a, i, s), x); drop(th, k); }
             json_space(j);
             char c = j->p < j->end ? *j->p++ : 0;
             if (j->error || c == (list ? ']' : '}')) break;
@@ -1453,55 +1453,55 @@ static Value json_get(Json *j) {
     if (*q == '.' && is_digit(q[1])) { whole = false; for (q++; is_digit(*q); ) q++; }
     if (low((u8)*q) == 'e') { const char *e = q + 1; e += *e == '+' || *e == '-'; if (is_digit(*e)) { whole = false; while (is_digit(*e)) e++; q = e; } }
     j->p = q;
-    Str *t = str_new(vm, p, (size_t)(q - p));
+    Str *t = str_new(th, p, (size_t)(q - p));
     Value x = NIL;
     str_num(t, &x);
     if (whole && x.t == T_FLT && j->flags & J_BIGINT) return STR(t);
     if (whole && x.t == T_INT && !x.i && *p == '-') x = FLT(-0.0);
-    drop(vm, STR(t));
+    drop(th, STR(t));
     return x;
 }
 static Value json_read(Json *j) { // the whole text
     Value x = json_get(j);
     json_space(j);
     if (!j->error && j->p < j->end) j->error = utf8(j->p, j->end, &(u32){0}) ? (u8)*j->p < 32 ? J_CTRL : J_SYNTAX : J_UTF8;
-    if (j->error) { drop(j->vm, x); x = NIL; }
+    if (j->error) { drop(j->th, x); x = NIL; }
     return x;
 }
 STD(json_decode) { // objects are arrays, as everywhere
     if (v[2].i < 1) RAISE("ValueError", "(): Argument #3 ($depth) must be greater than 0");
-    Json j = {.vm = vm, .flags = v[3].i, .depth = v[2].i, .p = v->s->s, .end = v->s->s + v->s->len};
+    Json j = {.th = th, .flags = v[3].i, .depth = v[2].i, .p = v->s->s, .end = v->s->s + v->s->len};
     Value x = json_read(&j);
-    if (!(j.flags & J_THROW)) std_of(vm)->json = j.error;
-    return j.error ? json_failed(vm, &j, NIL) : x;
+    if (!(j.flags & J_THROW)) std_of(th)->json = j.error;
+    return j.error ? json_failed(th, &j, NIL) : x;
 }
 STD(json_validate) {
     if (v[2].i && v[2].i != J_IGNORE) RAISE("ValueError", "(): Argument #3 ($flags) must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE)");
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($depth) must be greater than 0");
-    Json j = {.vm = vm, .flags = v[2].i, .depth = v[1].i, .p = v->s->s, .end = v->s->s + v->s->len};
-    drop(vm, json_read(&j));
-    std_of(vm)->json = j.error;
+    Json j = {.th = th, .flags = v[2].i, .depth = v[1].i, .p = v->s->s, .end = v->s->s + v->s->len};
+    drop(th, json_read(&j));
+    std_of(th)->json = j.error;
     return BOOL(!j.error);
 }
-STD(json_last_error) { return INT(std_of(vm)->json); }
-STD(json_last_error_msg) { return str_lit(vm, json_message(std_of(vm)->json)); }
+STD(json_last_error) { return INT(std_of(th)->json); }
+STD(json_last_error_msg) { return str_lit(th, json_message(std_of(th)->json)); }
 
 // ---- serialize
-static Str *packed(Vm *vm, Str *s, Value *v) {
+static Str *packed(Th *th, Str *s, Value *v) {
     char b[80];
-    #define PUT(...) s = str_add(vm, s, b, (size_t)snprintf(b, sizeof b, __VA_ARGS__))
-    if (v->t == T_MEM) { Value a = ARR(mem_arr(vm, v->m)); s = packed(vm, s, &a); drop(vm, a); return s; }
-    if (v->t == T_NULL || v->t == T_FN) return str_puts(vm, s, "N;");
+    #define PUT(...) s = str_add(th, s, b, (size_t)snprintf(b, sizeof b, __VA_ARGS__))
+    if (v->t == T_MEM) { Value a = ARR(mem_arr(th, v->m)); s = packed(th, s, &a); drop(th, a); return s; }
+    if (v->t == T_NULL || v->t == T_FN) return str_puts(th, s, "N;");
     if (v->t == T_BOOL || v->t == T_INT) { PUT("%c:%lld;", v->t == T_INT ? 'i' : 'b', (long long)v->i); return s; }
-    if (v->t == T_FLT) return str_puts(vm, str_text(vm, str_puts(vm, s, "d:"), v), ";");
-    if (v->t == T_STR) { PUT("s:%u:\"", v->s->len); return str_puts(vm, str_text(vm, s, v), "\";"); }
+    if (v->t == T_FLT) return str_puts(th, str_text(th, str_puts(th, s, "d:"), v), ";");
+    if (v->t == T_STR) { PUT("s:%u:\"", v->s->len); return str_puts(th, str_text(th, s, v), "\";"); }
     PUT("a:%u:{", v->a->count);
-    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = packed(vm, packed(vm, s, &k), x); }
-    return str_puts(vm, s, "}");
+    EACH(v->a, i, x) { Value k = key_at(v->a, i); s = packed(th, packed(th, s, &k), x); }
+    return str_puts(th, s, "}");
 }
 #undef PUT
-STD(serialize) { return STR(packed(vm, str_new(vm, "", 0), v)); }
-static bool unpacked(Vm *vm, const char **at, const char *end, Value *to) {
+STD(serialize) { return STR(packed(th, str_new(th, "", 0), v)); }
+static bool unpacked(Th *th, const char **at, const char *end, Value *to) {
     const char *p = *at;
     char *q, t = *p;
     if (end - p < 2) return false;
@@ -1525,19 +1525,19 @@ static bool unpacked(Vm *vm, const char **at, const char *end, Value *to) {
         return true;
     }
     if (t != 'a' || q[1] != '{') return false;
-    *to = ARR(arr_new(vm));
+    *to = ARR(arr_new(th));
     p = q + 2;
     while (k--) {
         Value key = NIL, x = NIL; i64 i; Str *s;
-        bool ok = unpacked(vm, &p, end, &key) && (key.t == T_INT || key.t == T_STR) && unpacked(vm, &p, end, &x);
-        if (ok) { key_norm(&key, &i, &s); set(vm, arr_slot(vm, to->a, i, s), x); } else drop(vm, x);
-        drop(vm, key);
+        bool ok = unpacked(th, &p, end, &key) && (key.t == T_INT || key.t == T_STR) && unpacked(th, &p, end, &x);
+        if (ok) { key_norm(&key, &i, &s); set(th, arr_slot(th, to->a, i, s), x); } else drop(th, x);
+        drop(th, key);
         if (!ok) return false;
     }
     *at = p + 1;
     return p < end && *p == '}';
 }
-STD(unserialize) { const char *p = v->s->s; Value x = NIL; if (unpacked(vm, &p, p + v->s->len, &x)) return x; drop(vm, x); return NO; }
+STD(unserialize) { const char *p = v->s->s; Value x = NIL; if (unpacked(th, &p, p + v->s->len, &x)) return x; drop(th, x); return NO; }
 
 // ------------------------------------------------------------------------------------- arrays
 
@@ -1547,60 +1547,60 @@ STD(count) {
     return INT(v[1].i ? deep(v->a) : v->a->count);
 }
 STD(array_keys) {
-    Arr *a = arr_new(vm);
+    Arr *a = arr_new(th);
     bool all = v[1].t == T_UNDEF;
-    EACH(v->a, i, x) if (all || (v[2].i ? same(x, v + 1) : equal(x, v + 1))) arr_push(vm, a, copy(key_at(v->a, i)));
+    EACH(v->a, i, x) if (all || (v[2].i ? same(x, v + 1) : equal(x, v + 1))) arr_push(th, a, copy(key_at(v->a, i)));
     return ARR(a);
 }
-STD(array_values) { if (arr_plain(v->a)) return copy(*v); Arr *a = arr_make(vm, v->a->count); EACH(v->a, i, x) arr_push(vm, a, copy(*x)); return ARR(a); }
-static void add_all(Vm *vm, Arr *to, Arr *a) { EACH(a, i, x) { Str *s; i64 k = key_of(a, i, &s); set(vm, arr_slot(vm, to, s ? k : to->next, s), copy(*x)); } } // integer keys start again
+STD(array_values) { if (arr_plain(v->a)) return copy(*v); Arr *a = arr_make(th, v->a->count); EACH(v->a, i, x) arr_push(th, a, copy(*x)); return ARR(a); }
+static void add_all(Th *th, Arr *to, Arr *a) { EACH(a, i, x) { Str *s; i64 k = key_of(a, i, &s); set(th, arr_slot(th, to, s ? k : to->next, s), copy(*x)); } } // integer keys start again
 STD(array_merge) {
-    if (!n) return ARR(arr_new(vm));
-    Arr *r = arr_plain(v->a) ? arr_dup(vm, v->a, v->a->n + 4) : arr_new(vm);
-    if (!arr_plain(v->a)) add_all(vm, r, v->a);
-    for (int i = 1; i < n; i++) add_all(vm, r, v[i].a);
+    if (!n) return ARR(arr_new(th));
+    Arr *r = arr_plain(v->a) ? arr_dup(th, v->a, v->a->n + 4) : arr_new(th);
+    if (!arr_plain(v->a)) add_all(th, r, v->a);
+    for (int i = 1; i < n; i++) add_all(th, r, v[i].a);
     return ARR(r);
 }
-static void merge_deep(Vm *vm, Arr *to, Arr *a, bool keep_keys) { // array_merge_recursive, array_replace_recursive
+static void merge_deep(Th *th, Arr *to, Arr *a, bool keep_keys) { // array_merge_recursive, array_replace_recursive
     EACH(a, i, x) {
         Str *s; i64 k = key_of(a, i, &s);
         Value *old = s || keep_keys ? arr_at(to, k, s) : NULL;
-        if (!old) { set(vm, arr_slot(vm, to, s || keep_keys ? k : to->next, s), copy(*x)); continue; }
-        if (keep_keys && (old->t != T_ARR || x->t != T_ARR)) { set(vm, old, copy(*x)); continue; }
-        if (old->t != T_ARR) { Arr *one = arr_new(vm); arr_push(vm, one, copy(*old)); set(vm, old, ARR(one)); }
-        Arr *in = writable(vm, old);
-        if (x->t == T_ARR) merge_deep(vm, in, x->a, keep_keys); else arr_push(vm, in, copy(*x));
+        if (!old) { set(th, arr_slot(th, to, s || keep_keys ? k : to->next, s), copy(*x)); continue; }
+        if (keep_keys && (old->t != T_ARR || x->t != T_ARR)) { set(th, old, copy(*x)); continue; }
+        if (old->t != T_ARR) { Arr *one = arr_new(th); arr_push(th, one, copy(*old)); set(th, old, ARR(one)); }
+        Arr *in = writable(th, old);
+        if (x->t == T_ARR) merge_deep(th, in, x->a, keep_keys); else arr_push(th, in, copy(*x));
     }
 }
-static Value merged_deep(Vm *vm, int n, Value *v, bool keep_keys) { Arr *r = arr_new(vm); for (int i = 0; i < n; i++) merge_deep(vm, r, v[i].a, keep_keys); return ARR(r); }
-STD(array_merge_recursive) { return merged_deep(vm, n, v, false); }
-STD(array_replace_recursive) { return merged_deep(vm, n, v, true); }
-STD(array_replace) { Arr *r = arr_dup(vm, v->a, v->a->cap); for (int j = 1; j < n; j++) EACH(v[j].a, i, x) arr_keep(vm, r, v[j].a, i); return ARR(r); }
+static Value merged_deep(Th *th, int n, Value *v, bool keep_keys) { Arr *r = arr_new(th); for (int i = 0; i < n; i++) merge_deep(th, r, v[i].a, keep_keys); return ARR(r); }
+STD(array_merge_recursive) { return merged_deep(th, n, v, false); }
+STD(array_replace_recursive) { return merged_deep(th, n, v, true); }
+STD(array_replace) { Arr *r = arr_dup(th, v->a, v->a->cap); for (int j = 1; j < n; j++) EACH(v[j].a, i, x) arr_keep(th, r, v[j].a, i); return ARR(r); }
 STD(array_combine) {
     if (v->a->count != v[1].a->count) RAISE("ValueError", "(): Argument #1 ($keys) and argument #2 ($values) must have the same number of elements");
-    Arr *r = arr_new(vm);
+    Arr *r = arr_new(th);
     u32 j = 0;
-    EACH(v->a, i, k) { while (val_at(v[1].a, j)->t == T_UNDEF) j++; Value key = STR(to_str(vm, k)); i64 at; Str *s; key_norm(&key, &at, &s); set(vm, arr_slot(vm, r, at, s), copy(*val_at(v[1].a, j++))); drop(vm, key); }
+    EACH(v->a, i, k) { while (val_at(v[1].a, j)->t == T_UNDEF) j++; Value key = STR(to_str(th, k)); i64 at; Str *s; key_norm(&key, &at, &s); set(th, arr_slot(th, r, at, s), copy(*val_at(v[1].a, j++))); drop(th, key); }
     return ARR(r);
 }
-STD(array_flip) { Arr *r = arr_new(vm); EACH(v->a, i, x) if (x->t == T_INT || x->t == T_STR) { i64 at; Str *s; key_norm(x, &at, &s); set(vm, arr_slot(vm, r, at, s), copy(key_at(v->a, i))); } return ARR(r); }
+STD(array_flip) { Arr *r = arr_new(th); EACH(v->a, i, x) if (x->t == T_INT || x->t == T_STR) { i64 at; Str *s; key_norm(x, &at, &s); set(th, arr_slot(th, r, at, s), copy(key_at(v->a, i))); } return ARR(r); }
 STD(array_fill) {
     if (v[1].i < 0) RAISE("ValueError", "(): Argument #2 ($count) must be greater than or equal to 0");
     if (v[1].i > 1 << 28) RAISE("ValueError", "(): Argument #2 ($count) is too large");
     if (v->i > INT64_MAX - v[1].i) RAISE("Error", "Cannot add element to the array as the next element is already occupied");
-    Arr *r = arr_new(vm);
-    for (i64 i = 0; i < v[1].i; i++) set(vm, arr_slot(vm, r, v->i + i, NULL), copy(v[2]));
+    Arr *r = arr_new(th);
+    for (i64 i = 0; i < v[1].i; i++) set(th, arr_slot(th, r, v->i + i, NULL), copy(v[2]));
     return ARR(r);
 }
-STD(array_fill_keys) { Arr *r = arr_new(vm); EACH(v->a, i, x) { Value key = x->t == T_INT ? *x : STR(to_str(vm, x)); i64 at; Str *s; key_norm(&key, &at, &s); set(vm, arr_slot(vm, r, at, s), copy(v[1])); if (x->t != T_INT) drop(vm, key); } return ARR(r); }
+STD(array_fill_keys) { Arr *r = arr_new(th); EACH(v->a, i, x) { Value key = x->t == T_INT ? *x : STR(to_str(th, x)); i64 at; Str *s; key_norm(&key, &at, &s); set(th, arr_slot(th, r, at, s), copy(v[1])); if (x->t != T_INT) drop(th, key); } return ARR(r); }
 STD(array_pad) {
     i64 more = llabs(v[1].i) - v->a->count;
     if (more > 1048576) RAISE("ValueError", "(): Argument #2 ($length) must not exceed the maximum allowed array size");
     if (more <= 0) return copy(*v);
-    Arr *r = arr_new(vm);
-    for (i64 i = 0; v[1].i < 0 && i < more; i++) arr_push(vm, r, copy(v[2]));
-    add_all(vm, r, v->a);
-    for (i64 i = 0; v[1].i > 0 && i < more; i++) arr_push(vm, r, copy(v[2]));
+    Arr *r = arr_new(th);
+    for (i64 i = 0; v[1].i < 0 && i < more; i++) arr_push(th, r, copy(v[2]));
+    add_all(th, r, v->a);
+    for (i64 i = 0; v[1].i > 0 && i < more; i++) arr_push(th, r, copy(v[2]));
     return ARR(r);
 }
 STD(range) {
@@ -1618,18 +1618,18 @@ STD(range) {
         text &= x->t == T_STR && x->s->len > 0 && (x->s->len == 1 || str_num(x->s, &num) != 2);
     }
     if (text && step.t == T_FLT) text = false;
-    Arr *a = arr_new(vm);
+    Arr *a = arr_new(th);
     if (text) { from = INT((u8)*from.s->s); to = INT((u8)*to.s->s); }
     for (int i = 0; i < 2; i++) { Value *x = i ? &to : &from; if (x->t == T_STR && str_num(x->s, x) != 2) *x = INT(0); }
     bool real = from.t == T_FLT || to.t == T_FLT || step.t == T_FLT;
     double span = dbl(to) - dbl(from), by = dbl(step);
     u64 dist = from.t == T_INT && to.t == T_INT ? (from.i < to.i ? (u64)to.i - (u64)from.i : (u64)from.i - (u64)to.i) : 0;
     const char *no = span > 0 && down ? "must be greater than 0 for increasing ranges" : span != 0 && (real ? fabs(span) < by : dist < (u64)step.i) ? "must be less than the range spanned by argument #1 ($start) and argument #2 ($end)" : NULL;
-    if (no) { drop(vm, ARR(a)); RAISE("ValueError", "(): Argument #3 ($step) %s", no); }
+    if (no) { drop(th, ARR(a)); RAISE("ValueError", "(): Argument #3 ($step) %s", no); }
     double many = real ? floor(fabs(span) / by + 1e-9) + 1 : (double)(dist / (u64)step.i) + 1;
-    if (many > 1 << 28) { drop(vm, ARR(a)); RAISE("ValueError", "The supplied range exceeds the maximum array size by %.1f elements: start=%.1f, end=%.1f, step=%.1f", many - (1 << 28), dbl(from), dbl(to), by); }
-    if (real) for (u32 i = 0; i < many; i++) { double x = span < 0 ? dbl(from) - i * by : dbl(from) + i * by; if (span < 0 ? x < dbl(to) : x > dbl(to) && i) break; arr_push(vm, a, FLT(x)); }
-    else for (u64 i = 0; i <= dist / (u64)step.i; i++) { i64 x = (i64)(span < 0 ? (u64)from.i - i * (u64)step.i : (u64)from.i + i * (u64)step.i); arr_push(vm, a, text ? TXT(&(char){(char)x}, 1) : INT(x)); }
+    if (many > 1 << 28) { drop(th, ARR(a)); RAISE("ValueError", "The supplied range exceeds the maximum array size by %.1f elements: start=%.1f, end=%.1f, step=%.1f", many - (1 << 28), dbl(from), dbl(to), by); }
+    if (real) for (u32 i = 0; i < many; i++) { double x = span < 0 ? dbl(from) - i * by : dbl(from) + i * by; if (span < 0 ? x < dbl(to) : x > dbl(to) && i) break; arr_push(th, a, FLT(x)); }
+    else for (u64 i = 0; i <= dist / (u64)step.i; i++) { i64 x = (i64)(span < 0 ? (u64)from.i - i * (u64)step.i : (u64)from.i + i * (u64)step.i); arr_push(th, a, text ? TXT(&(char){(char)x}, 1) : INT(x)); }
     return ARR(a);
 }
 static i64 look_for(Value *v) { EACH(v[1].a, i, x) if (v[2].i ? same(x, v) : equal(x, v)) return i; return -1; }
@@ -1648,15 +1648,15 @@ STD(array_first) { i64 i = edge(v->a, false); return i < 0 ? NIL : copy(*val_at(
 STD(array_last) { i64 i = edge(v->a, true); return i < 0 ? NIL : copy(*val_at(v->a, (u32)i)); }
 STD(reset) { i64 i = edge(v->a, false); return i < 0 ? NO : copy(*val_at(v->a, (u32)i)); }
 STD(end) { i64 i = edge(v->a, true); return i < 0 ? NO : copy(*val_at(v->a, (u32)i)); }
-STD(array_push) { Arr *a = writable(vm, v); for (int i = 1; i < n; i++) arr_push(vm, a, copy(v[i])); return INT(a->count); }
+STD(array_push) { Arr *a = writable(th, v); for (int i = 1; i < n; i++) arr_push(th, a, copy(v[i])); return INT(a->count); }
 STD(array_pop) {
     i64 i = edge(v->a, true);
     if (i < 0) return NIL;
-    Arr *a = writable(vm, v);
+    Arr *a = writable(th, v);
     Value x = copy(*val_at(a, (u32)i));
     Str *s; i64 k = key_of(a, (u32)i, &s);
     bool back = !s && k == a->next - 1;
-    arr_del(vm, a, k, s);
+    arr_del(th, a, k, s);
     if (back) a->next = k;
     return x;
 }
@@ -1664,25 +1664,25 @@ STD(array_shift) {
     i64 i = edge(v->a, false);
     if (i < 0) return NIL;
     if (arr_plain(v->a)) {
-        Arr *a = writable(vm, v);
+        Arr *a = writable(th, v);
         Value x = a->v[0];
         memmove(a->v, a->v + 1, (a->n - 1) * sizeof *a->v);
         a->n--; a->count--; a->next = a->n;
         return x;
     }
     Value x = copy(*val_at(v->a, (u32)i));
-    Arr *r = arr_new(vm);
-    EACH(v->a, j, e) if (j != i) { Str *s; i64 k = key_of(v->a, j, &s); set(vm, arr_slot(vm, r, s ? k : r->next, s), copy(*e)); }
-    set(vm, v, ARR(r));
+    Arr *r = arr_new(th);
+    EACH(v->a, j, e) if (j != i) { Str *s; i64 k = key_of(v->a, j, &s); set(th, arr_slot(th, r, s ? k : r->next, s), copy(*e)); }
+    set(th, v, ARR(r));
     return x;
 }
-STD(array_unshift) { Arr *r = arr_new(vm); for (int i = 1; i < n; i++) arr_push(vm, r, copy(v[i])); add_all(vm, r, v->a); set(vm, v, ARR(r)); return INT(r->count); }
+STD(array_unshift) { Arr *r = arr_new(th); for (int i = 1; i < n; i++) arr_push(th, r, copy(v[i])); add_all(th, r, v->a); set(th, v, ARR(r)); return INT(r->count); }
 STD(array_slice) {
     u32 a, k, at = 0;
     piece(v->a->count, v[1].i, v + 2, &a, &k);
-    Arr *r = arr_new(vm);
+    Arr *r = arr_new(th);
     EACH(v->a, i, x) {
-        if (at >= a && at < a + k) { Str *s; i64 key = key_of(v->a, i, &s); set(vm, arr_slot(vm, r, s || v[3].i ? key : r->next, s), copy(*x)); }
+        if (at >= a && at < a + k) { Str *s; i64 key = key_of(v->a, i, &s); set(th, arr_slot(th, r, s || v[3].i ? key : r->next, s), copy(*x)); }
         at++;
     }
     return ARR(r);
@@ -1690,99 +1690,99 @@ STD(array_slice) {
 STD(array_splice) {
     u32 a, k, at = 0;
     piece(v->a->count, v[1].i, v + 2, &a, &k);
-    Arr *left = arr_new(vm), *gone = arr_new(vm);
-    Value one = v[3].t == T_ARR ? copy(v[3]) : ARR(arr_new(vm));
-    if (v[3].t != T_ARR && v[3].t != T_NULL) arr_push(vm, one.a, copy(v[3]));
+    Arr *left = arr_new(th), *gone = arr_new(th);
+    Value one = v[3].t == T_ARR ? copy(v[3]) : ARR(arr_new(th));
+    if (v[3].t != T_ARR && v[3].t != T_NULL) arr_push(th, one.a, copy(v[3]));
     EACH(v->a, i, x) {
-        if (at == a) EACH(one.a, j, y) arr_push(vm, left, copy(*y));
+        if (at == a) EACH(one.a, j, y) arr_push(th, left, copy(*y));
         Arr *to = at >= a && at < a + k ? gone : left;
         Str *s; i64 key = key_of(v->a, i, &s);
-        set(vm, arr_slot(vm, to, s ? key : to->next, s), copy(*x));
+        set(th, arr_slot(th, to, s ? key : to->next, s), copy(*x));
         at++;
     }
-    if (at <= a) EACH(one.a, j, y) arr_push(vm, left, copy(*y));
-    drop(vm, one);
-    set(vm, v, ARR(left));
+    if (at <= a) EACH(one.a, j, y) arr_push(th, left, copy(*y));
+    drop(th, one);
+    set(th, v, ARR(left));
     return ARR(gone);
 }
 STD(array_reverse) {
-    Arr *r = arr_new(vm);
-    for (u32 i = v->a->n; i--; ) { if (val_at(v->a, i)->t == T_UNDEF) continue; Str *s; i64 k = key_of(v->a, i, &s); set(vm, arr_slot(vm, r, s || v[1].i ? k : r->next, s), copy(*val_at(v->a, i))); }
+    Arr *r = arr_new(th);
+    for (u32 i = v->a->n; i--; ) { if (val_at(v->a, i)->t == T_UNDEF) continue; Str *s; i64 k = key_of(v->a, i, &s); set(th, arr_slot(th, r, s || v[1].i ? k : r->next, s), copy(*val_at(v->a, i))); }
     return ARR(r);
 }
-static Arr *texts(Vm *vm, Arr *a) { Arr *r = arr_new(vm); EACH(a, i, x) { Value t = STR(to_str(vm, x)); Str *s; i64 k; key_norm(&t, &k, &s); set(vm, arr_slot(vm, r, k, s), YES); drop(vm, t); } return r; } // the values, as keys
-static bool has_text(Vm *vm, Arr *in, Value *x) { Value t = STR(to_str(vm, x)); Str *s; i64 k; key_norm(&t, &k, &s); bool yes = arr_at(in, k, s); drop(vm, t); return yes; }
+static Arr *texts(Th *th, Arr *a) { Arr *r = arr_new(th); EACH(a, i, x) { Value t = STR(to_str(th, x)); Str *s; i64 k; key_norm(&t, &k, &s); set(th, arr_slot(th, r, k, s), YES); drop(th, t); } return r; } // the values, as keys
+static bool has_text(Th *th, Arr *in, Value *x) { Value t = STR(to_str(th, x)); Str *s; i64 k; key_norm(&t, &k, &s); bool yes = arr_at(in, k, s); drop(th, t); return yes; }
 static bool same_text(Value *a, Value *b) { char x[40], y[40]; u32 n, m; const char *s = text(a, x, &n), *t = text(b, y, &m); return n == m && !memcmp(s, t, n); }
 static int naturally(Value *a, Value *b, bool fold);
 STD(array_unique) {
-    Arr *r = arr_new(vm), *seen = arr_new(vm);
+    Arr *r = arr_new(th), *seen = arr_new(th);
     EACH(v->a, i, x) {
         bool old = false;
-        if (v[1].i == 2) { old = has_text(vm, seen, x); if (!old) { Value t = STR(to_str(vm, x)); Str *s; i64 k; key_norm(&t, &k, &s); set(vm, arr_slot(vm, seen, k, s), YES); drop(vm, t); } }
-        else EACH(r, j, y) old |= v[1].i == 1 ? dbl(f_floatval(vm, 1, x)) == dbl(f_floatval(vm, 1, y)) : (v[1].i & ~8) == 6 ? !naturally(x, y, v[1].i & 8) : equal(x, y);
-        if (!old) arr_keep(vm, r, v->a, i);
+        if (v[1].i == 2) { old = has_text(th, seen, x); if (!old) { Value t = STR(to_str(th, x)); Str *s; i64 k; key_norm(&t, &k, &s); set(th, arr_slot(th, seen, k, s), YES); drop(th, t); } }
+        else EACH(r, j, y) old |= v[1].i == 1 ? dbl(f_floatval(th, 1, x)) == dbl(f_floatval(th, 1, y)) : (v[1].i & ~8) == 6 ? !naturally(x, y, v[1].i & 8) : equal(x, y);
+        if (!old) arr_keep(th, r, v->a, i);
     }
-    drop(vm, ARR(seen));
+    drop(th, ARR(seen));
     return ARR(r);
 }
-STD(array_count_values) { Arr *r = arr_new(vm); EACH(v->a, i, x) if (x->t == T_INT || x->t == T_STR) { Str *s; i64 k; key_norm(x, &k, &s); Value *c = arr_slot(vm, r, k, s); set(vm, c, INT(c->t == T_INT ? c->i + 1 : 1)); } return ARR(r); }
+STD(array_count_values) { Arr *r = arr_new(th); EACH(v->a, i, x) if (x->t == T_INT || x->t == T_STR) { Str *s; i64 k; key_norm(x, &k, &s); Value *c = arr_slot(th, r, k, s); set(th, c, INT(c->t == T_INT ? c->i + 1 : 1)); } return ARR(r); }
 STD(array_column) {
-    Arr *r = arr_new(vm);
+    Arr *r = arr_new(th);
     EACH(v->a, i, row) {
         if (v[1].t != T_NULL && row->t != T_ARR && row->t != T_MEM) continue;
-        Value in = row->t == T_MEM ? ARR(mem_arr(vm, row->m)) : copy(*row);
+        Value in = row->t == T_MEM ? ARR(mem_arr(th, row->m)) : copy(*row);
         Str *s; i64 k;
         Value *x = &in, *key = NULL;
-        if (in.t != T_ARR) { arr_push(vm, r, in); continue; }
+        if (in.t != T_ARR) { arr_push(th, r, in); continue; }
         if (v[1].t != T_NULL) { key_norm(v + 1, &k, &s); x = arr_at(in.a, k, s); }
         if (v[2].t != T_NULL) { key_norm(v + 2, &k, &s); key = arr_at(in.a, k, s); }
-        if (x) { k = r->next; s = NULL; if (key) key_norm(key, &k, &s); set(vm, arr_slot(vm, r, k, s), copy(*x)); }
-        drop(vm, in);
+        if (x) { k = r->next; s = NULL; if (key) key_norm(key, &k, &s); set(th, arr_slot(th, r, k, s), copy(*x)); }
+        drop(th, in);
     }
     return ARR(r);
 }
 STD(array_chunk) {
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($length) must be greater than 0");
-    Arr *r = arr_new(vm), *now = NULL;
+    Arr *r = arr_new(th), *now = NULL;
     EACH(v->a, i, x) {
-        if (!now || now->count >= v[1].i) { now = arr_new(vm); arr_push(vm, r, ARR(now)); }
-        if (v[2].i) arr_keep(vm, now, v->a, i); else arr_push(vm, now, copy(*x));
+        if (!now || now->count >= v[1].i) { now = arr_new(th); arr_push(th, r, ARR(now)); }
+        if (v[2].i) arr_keep(th, now, v->a, i); else arr_push(th, now, copy(*x));
     }
     return ARR(r);
 }
-static Value sieve(Vm *vm, int n, Value *v, bool keys, bool values, bool common) { // array_diff, array_intersect and those with _key and _assoc
-    Arr *r = arr_new(vm), **sets = mem(vm, NULL, (size_t)n * sizeof *sets);
-    for (int j = 1; j < n && !keys; j++) sets[j] = texts(vm, v[j].a);
+static Value sieve(Th *th, int n, Value *v, bool keys, bool values, bool common) { // array_diff, array_intersect and those with _key and _assoc
+    Arr *r = arr_new(th), **sets = mem(th, NULL, (size_t)n * sizeof *sets);
+    for (int j = 1; j < n && !keys; j++) sets[j] = texts(th, v[j].a);
     EACH(v->a, i, x) {
         bool all = true, any = false;
         for (int j = 1; j < n; j++) {
             Value *w = keys ? twin(v->a, i, v[j].a) : NULL;
-            bool in = keys ? w && (!values || same_text(x, w)) : has_text(vm, sets[j], x);
+            bool in = keys ? w && (!values || same_text(x, w)) : has_text(th, sets[j], x);
             all &= in; any |= in;
         }
-        if (common ? all : !any) arr_keep(vm, r, v->a, i);
+        if (common ? all : !any) arr_keep(th, r, v->a, i);
     }
-    for (int j = 1; j < n && !keys; j++) drop(vm, ARR(sets[j]));
-    unmem(vm, sets);
+    for (int j = 1; j < n && !keys; j++) drop(th, ARR(sets[j]));
+    unmem(th, sets);
     return ARR(r);
 }
-STD(array_diff) { return sieve(vm, n, v, false, true, false); }
-STD(array_diff_key) { return sieve(vm, n, v, true, false, false); }
-STD(array_diff_assoc) { return sieve(vm, n, v, true, true, false); }
-STD(array_intersect) { return sieve(vm, n, v, false, true, true); }
-STD(array_intersect_key) { return sieve(vm, n, v, true, false, true); }
-STD(array_intersect_assoc) { return sieve(vm, n, v, true, true, true); }
+STD(array_diff) { return sieve(th, n, v, false, true, false); }
+STD(array_diff_key) { return sieve(th, n, v, true, false, false); }
+STD(array_diff_assoc) { return sieve(th, n, v, true, true, false); }
+STD(array_intersect) { return sieve(th, n, v, false, true, true); }
+STD(array_intersect_key) { return sieve(th, n, v, true, false, true); }
+STD(array_intersect_assoc) { return sieve(th, n, v, true, true, true); }
 STD(array_is_list) { i64 at = 0; EACH(v->a, i, x) { Value k = key_at(v->a, i); if (k.t != T_INT || k.i != at++) return NO; } return YES; }
 STD(array_change_key_case) {
     if (v[1].i != 0 && v[1].i != 1) RAISE("ValueError", "(): Argument #2 ($case) must be either CASE_LOWER or CASE_UPPER");
-    Arr *r = arr_new(vm);
+    Arr *r = arr_new(th);
     EACH(v->a, i, x) {
         Str *s; i64 k = key_of(v->a, i, &s);
-        if (!s) { set(vm, arr_slot(vm, r, k, NULL), copy(*x)); continue; }
-        Str *t = str_new(vm, s->s, s->len);
+        if (!s) { set(th, arr_slot(th, r, k, NULL), copy(*x)); continue; }
+        Str *t = str_new(th, s->s, s->len);
         for (u32 j = 0; j < t->len; j++) t->s[j] = (char)(v[1].i ? up : low)((u8)t->s[j]);
-        set(vm, arr_slot(vm, r, str_hash(t), t), copy(*x));
-        drop(vm, STR(t));
+        set(th, arr_slot(th, r, str_hash(t), t), copy(*x));
+        drop(th, STR(t));
     }
     return ARR(r);
 }
@@ -1790,22 +1790,22 @@ STD(array_rand) {
     u32 all = v->a->count, k = 0;
     i64 want = v[1].i;
     if (!all) RAISE("ValueError", "(): Argument #1 ($array) must not be empty");
-    if (want == 1) for (;;) { u32 i = (u32)rand_in(std_of(vm), 0, v->a->n - 1, mt_bits); if (val_at(v->a, i)->t != T_UNDEF) return copy(key_at(v->a, i)); }
+    if (want == 1) for (;;) { u32 i = (u32)rand_in(std_of(th), 0, v->a->n - 1, mt_bits); if (val_at(v->a, i)->t != T_UNDEF) return copy(key_at(v->a, i)); }
     if (want < 1 || want > all) RAISE("ValueError", "(): Argument #2 ($num) must be between 1 and the number of elements in argument #1 ($array)");
     bool out = want > all >> 1; // it is shorter to choose those that stay out
-    u8 *in = mem(vm, NULL, all);
+    u8 *in = mem(th, NULL, all);
     memset(in, 0, all);
-    for (i64 left = out ? all - want : want; left; ) { i64 i = rand_in(std_of(vm), 0, all - 1, mt_bits); if (!in[i]) { in[i] = 1; left--; } }
-    Arr *r = arr_new(vm);
-    EACH(v->a, i, x) if (in[k++] != out) arr_push(vm, r, copy(key_at(v->a, i)));
-    unmem(vm, in);
+    for (i64 left = out ? all - want : want; left; ) { i64 i = rand_in(std_of(th), 0, all - 1, mt_bits); if (!in[i]) { in[i] = 1; left--; } }
+    Arr *r = arr_new(th);
+    EACH(v->a, i, x) if (in[k++] != out) arr_push(th, r, copy(key_at(v->a, i)));
+    unmem(th, in);
     return ARR(r);
 }
 STD(shuffle) {
-    Arr *r = arr_make(vm, v->a->count);
-    EACH(v->a, i, x) arr_push(vm, r, copy(*x));
-    for (i64 left = (i64)r->count - 1; left > 0; left--) { i64 k = rand_in(std_of(vm), 0, left, mt_bits); Value t = r->v[left]; r->v[left] = r->v[k]; r->v[k] = t; }
-    set(vm, v, ARR(r));
+    Arr *r = arr_make(th, v->a->count);
+    EACH(v->a, i, x) arr_push(th, r, copy(*x));
+    for (i64 left = (i64)r->count - 1; left > 0; left--) { i64 k = rand_in(std_of(th), 0, left, mt_bits); Value t = r->v[left]; r->v[left] = r->v[k]; r->v[k] = t; }
+    set(th, v, ARR(r));
     return YES;
 }
 
@@ -1837,35 +1837,35 @@ static int by_word(Value *a, Value *b) { return cmp_str(a->s, b->s); }
 #define INT_DOWN(x, y) ((x).i < (y).i)
 #define ANY_WAY(x, y) ((down ? cmp(&(y), &(x)) : cmp(&(x), &(y))) > 0)
 MERGE(merge_up, INT_UP) MERGE(merge_down, INT_DOWN) MERGE(merge_by, ANY_WAY)
-static Value sorted(Vm *vm, Value *v, bool by_key, bool keeps, bool down, i64 flags) { // flags: SORT_*
+static Value sorted(Th *th, Value *v, bool by_key, bool keeps, bool down, i64 flags) { // flags: SORT_*
     Arr *a = v->a;
     u32 k = 0, n = a->count;
     if (n < 2 && (keeps || arr_plain(a))) return YES;
-    Item *all = mem(vm, NULL, (n * 2 + 1) * sizeof *all);
+    Item *all = mem(th, NULL, (n * 2 + 1) * sizeof *all);
     bool ints = true, words = true;
     EACH(a, i, x) { Value key = key_at(a, i); all[k++] = (Item){by_key ? key : *x, by_key ? *x : key}; ints &= all[k - 1].v.t == T_INT; words &= all[k - 1].v.t == T_STR; }
     i64 how = flags & ~8;
     Cmp cmp = how == 1 ? by_number : how == 2 || how == 5 ? (flags & 8 ? by_text_fold : words ? by_word : by_text) : how == 6 ? (flags & 8 ? by_nature_fold : by_nature) : ints ? by_int : order;
     if (cmp == by_int) (down ? merge_down : merge_up)(all, all + n, n, cmp, down); else merge_by(all, all + n, n, cmp, down);
-    Arr *r = arr_make(vm, n);
+    Arr *r = arr_make(th, n);
     for (u32 i = 0; i < n; i++) {
         Value *key = by_key ? &all[i].v : &all[i].key, *x = by_key ? &all[i].key : &all[i].v;
-        if (keeps) { Str *s = key->t == T_STR ? key->s : NULL; set(vm, arr_slot(vm, r, s ? str_hash(s) : key->i, s), copy(*x)); } else arr_push(vm, r, copy(*x));
+        if (keeps) { Str *s = key->t == T_STR ? key->s : NULL; set(th, arr_slot(th, r, s ? str_hash(s) : key->i, s), copy(*x)); } else arr_push(th, r, copy(*x));
     }
     if (keeps) r->next = a->next;
-    unmem(vm, all);
-    set(vm, v, ARR(r));
+    unmem(th, all);
+    set(th, v, ARR(r));
     return YES;
 }
-STD(sort) { return sorted(vm, v, false, false, false, v[1].i); }
-STD(rsort) { return sorted(vm, v, false, false, true, v[1].i); }
-STD(asort) { return sorted(vm, v, false, true, false, v[1].i); }
-STD(arsort) { return sorted(vm, v, false, true, true, v[1].i); }
-STD(ksort) { return sorted(vm, v, true, true, false, v[1].i); }
-STD(krsort) { return sorted(vm, v, true, true, true, v[1].i); }
-STD(natsort) { return sorted(vm, v, false, true, false, 6); }
-STD(natcasesort) { return sorted(vm, v, false, true, false, 6 | 8); }
-STD(takes_ref) { Clo *f = v->t == T_FN ? v->f : v->t == T_STR ? fn_called(vm, v->s->s) : NULL; return BOOL(f && f->fn->refs & 1); }
+STD(sort) { return sorted(th, v, false, false, false, v[1].i); }
+STD(rsort) { return sorted(th, v, false, false, true, v[1].i); }
+STD(asort) { return sorted(th, v, false, true, false, v[1].i); }
+STD(arsort) { return sorted(th, v, false, true, true, v[1].i); }
+STD(ksort) { return sorted(th, v, true, true, false, v[1].i); }
+STD(krsort) { return sorted(th, v, true, true, true, v[1].i); }
+STD(natsort) { return sorted(th, v, false, true, false, 6); }
+STD(natcasesort) { return sorted(th, v, false, true, false, 6 | 8); }
+STD(takes_ref) { Clo *f = v->t == T_FN ? v->f : v->t == T_STR ? fn_called(th, v->s->s) : NULL; return BOOL(f && f->fn->refs & 1); }
 
 // ---------------------------------------------------------------------------------------- time
 
@@ -1879,13 +1879,13 @@ STD(microtime) {
 STD(hrtime) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     if (v->i) return INT((i64)t.tv_sec * 1000000000 + t.tv_nsec);
-    Arr *a = arr_new(vm);
-    arr_push(vm, a, INT(t.tv_sec)); arr_push(vm, a, INT(t.tv_nsec));
+    Arr *a = arr_new(th);
+    arr_push(th, a, INT(t.tv_sec)); arr_push(th, a, INT(t.tv_nsec));
     return ARR(a);
 }
 
 STD(exit) { // an error that only finally sees: the coroutines end, then the program
-    if (v->t == T_STR) ph_echo(vm, v); else if (!page_of(vm->out)) vm->code = (int)v->i;
+    if (v->t == T_STR) ph_echo(th, v); else if (!page_of(th->out)) th->vm->code = (int)v->i;
     RAISE("Exit", "the program ended");
 }
 

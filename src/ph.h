@@ -30,7 +30,8 @@ typedef __attribute__((may_alias)) double f8;
 // From T_STR on the value points to reference-counted memory.
 enum { T_NULL, T_BOOL, T_INT, T_FLT, T_UNDEF, T_STR, T_ARR, T_FN, T_MEM };
 
-typedef struct Vm Vm;
+typedef struct Vm Vm; // the program: one, that all its threads read
+typedef struct Th Th; // a thread that runs it, with a loop and coroutines of its own. It is what all functions get
 typedef struct Str { u32 rc, len, cap, hash; char s[16]; } Str; // or more. With [] clang does not tell one field from another: see ir_cls
 typedef struct Arr Arr;
 typedef struct Clo Clo;
@@ -79,15 +80,15 @@ struct Type {
     Value names;         // methods, or for a file everything it defines: functions, types as TYPE(), states as "$name"
     Type **list; u32 nlist;
     Ctype *ct;    // null: no layout
-    void (*end)(Vm *, void *); Value (*each)(Vm *, void *); // of a thing of C, see thing()
+    void (*end)(Th *, void *); Value (*each)(Th *, void *); // of a thing of C, see thing()
 };
 enum { SLOTS = 40 };
 
 struct Ins;
-typedef CC int (*Op)(Vm *, Value *, struct Ins *);
+typedef CC int (*Op)(Th *, Value *, struct Ins *);
 typedef struct Ins { Op fn; u16 op, a, b, c; } Ins;
 
-typedef Value (*Native)(Vm *, int n, Value *args);
+typedef Value (*Native)(Th *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
 typedef struct { u32 start, end, target, reg; } Try; // the inner ones come first
 typedef struct Csig { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // more: ... at the end. easy: see c_easy
@@ -106,7 +107,7 @@ typedef struct Fn {
     u16 nheld;   // registers that can own memory at a return: variables, and temporaries of an open foreach or try
     u64 refs;    // parameters that go back to the caller, one bit each
     u16 exact; // number of arguments that needs no special treatment, plus REFS if some are ref; or 0xFFFF
-    u32 id;    // in vm->fns
+    u32 id;    // in th->vm->fns
     Cap *cap;
     Try *tries; u32 ntries;
     struct Loop *loops; u32 nloops; // private to the JIT
@@ -161,6 +162,17 @@ INL u32 c_next(u32 *n, bool real) { // the place in Regs of the next argument. n
 
 typedef struct { Type *type; Str *name; Value *f; u32 kind; } Found; // type: of the value, or the one of all the values with its tag
 struct Vm {
+    Type **types; u32 ntypes;
+    struct Unit **units; u32 nunits;
+    Fn **fns; u32 nfns;
+    Type *root;             // names that every file sees
+    Type *base[T_MEM + 1];  // types of the values without one. The last is null
+    Fn *task, *done, *apply; // of the functions that stand for a task, for the end of a promise, and for a call with ...
+    Value words;            // the literal strings, as keys
+    Names **held; u32 nheld; // those that compiled code compares with
+    int code;               // of the process, when an error had nobody to go to
+};
+struct Th {
     Value *r; Ins *pc;      // current frame; r is always up to date, pc only when an op returns 2
     Value *ref;             // cursor of write paths
     Value *stack, *top;
@@ -173,13 +185,10 @@ struct Vm {
     // Up to here it is put back when C calls ph and returns: see inside
     u32 nstate;
     Value *state;           // the state variables of all files
+    Vm *vm;
     // from here on private to ph.c
-    Type **types; u32 ntypes;
     Found found[32]; // the last methods called
-    struct Unit **units; u32 nunits;
-    void **own; u32 nown;   // blocks that live as long as the VM
-    Type *root;             // names that every file sees
-    Type *base[T_MEM + 1];  // types of the values without one. The last is null
+    void **own; u32 nown;   // blocks that live as long as the program
     Echo *screen;
     Ins halt;
     Value err; u8 failed;   // see FAILED
@@ -187,68 +196,63 @@ struct Vm {
     Slot *tasks; u32 ntasks, hole, made;
     Timer *timers; u32 ntimers;
     u32 alive, outside, budget; // coroutines not ended; what only a library can end; how many turns before going back to C
-    int code;               // of the process, when an error had nobody to go to
     Box *home, *globals;    // $globals of the program, and those of who runs, which are in state[0]
     struct Std *std;        // see stdlib.c
-    Fn *task, *done, *apply; // of the functions that stand for a task, for the end of a promise, and for a call with ...
     Sys *sys;
     char *here;             // the thread it runs on
     Value *unused; u32 nunused; // stacks for the next coroutines, each has in its first value where the one after it is
     Str *sheet;             // a big empty buffer: a page gives it back, the next one that grows takes it
     Value kept;             // the arguments of loop.add
-    Fn **fns; u32 nfns;
-    Value words;            // the literal strings, as keys
     i64 live;               // allocated blocks: must go back to zero
     Room *spare[21];       // free small ones, by size in units of 16 bytes
     Names *names[64];       // the last ones made, by the last name: see arr_name
-    Names **held; u32 nheld; // those that compiled code compares with
     char msg[512];
 };
 
 // ---- Slow paths, in ph.c. They return the code of the operation. ----
 enum { E_INDEX, E_FOREACH };
 #define HELPERS(H) \
-    H(void, ph_free, (Vm *, Value)) \
+    H(void, ph_free, (Th *, Value)) \
     H(bool, ph_truth, (Value *)) \
-    H(int, ph_arith, (Vm *, Ins *, Value *, Value *, Value *, int)) \
+    H(int, ph_arith, (Th *, Ins *, Value *, Value *, Value *, int)) \
     H(int, ph_compare, (Value *, Value *)) \
     H(bool, ph_test, (Value *, Value *, int)) \
-    H(bool, ph_branch, (Vm *, Value *, Value *, int)) \
-    H(int, ph_concat, (Vm *, Value *, Value *, Value *)) \
-    H(int, ph_echo, (Vm *, Value *)) \
-    H(int, ph_get, (Vm *, Ins *, Value *, Value *, Value *)) \
-    H(int, ph_index, (Vm *, Ins *, Value *)) \
-    H(int, ph_append, (Vm *, Ins *)) \
-    H(int, ph_find, (Vm *, Value *, bool)) \
-    H(int, ph_newarr, (Vm *, Value *)) \
-    H(int, ph_lit, (Vm *, Value *, Value *)) \
-    H(int, ph_next, (Vm *, Value *, Value *)) \
-    H(int, ph_closure, (Vm *, Value *, Value *)) \
-    H(int, ph_grow, (Vm *, Ins *, u32)) \
-    H(int, ph_call, (Vm *, Ins *, Value *, Value *)) \
+    H(bool, ph_branch, (Th *, Value *, Value *, int)) \
+    H(int, ph_concat, (Th *, Value *, Value *, Value *)) \
+    H(int, ph_echo, (Th *, Value *)) \
+    H(int, ph_get, (Th *, Ins *, Value *, Value *, Value *)) \
+    H(int, ph_index, (Th *, Ins *, Value *)) \
+    H(int, ph_append, (Th *, Ins *)) \
+    H(int, ph_find, (Th *, Value *, bool)) \
+    H(int, ph_newarr, (Th *, Value *)) \
+    H(int, ph_lit, (Th *, Value *, Value *)) \
+    H(int, ph_next, (Th *, Value *, Value *)) \
+    H(int, ph_closure, (Th *, Value *, Value *)) \
+    H(int, ph_grow, (Th *, Ins *, u32)) \
+    H(int, ph_call, (Th *, Ins *, Value *, Value *)) \
     H(u64, ph_jump, (void *, Regs *, u32, u32)) \
-    H(Str *, ph_text, (Vm *, u64)) \
-    H(void, ph_clear, (Vm *, Value *, u32)) \
+    H(Str *, ph_text, (Th *, u64)) \
+    H(void, ph_clear, (Th *, Value *, u32)) \
     H(Value *, ph_named, (Value *, Value *)) \
-    H(int, ph_isa, (Vm *, Value *, Value *, Value *)) \
-    H(int, ph_is, (Vm *, Value *, Value *, Value *)) \
-    H(int, ph_as, (Vm *, Ins *, Value *, Value *, Value *)) \
-    H(int, ph_store, (Vm *, Ins *, Value *)) \
-    H(int, ph_method, (Vm *, Ins *, Value *, Value *)) \
-    H(int, ph_throw, (Vm *, Ins *, Value)) \
-    H(int, ph_fail, (Vm *, Ins *, int, Value *))
+    H(int, ph_isa, (Th *, Value *, Value *, Value *)) \
+    H(int, ph_is, (Th *, Value *, Value *, Value *)) \
+    H(int, ph_as, (Th *, Ins *, Value *, Value *, Value *)) \
+    H(int, ph_store, (Th *, Ins *, Value *)) \
+    H(int, ph_method, (Th *, Ins *, Value *, Value *)) \
+    H(int, ph_throw, (Th *, Ins *, Value)) \
+    H(int, ph_fail, (Th *, Ins *, int, Value *))
 #define H(ret, name, args) API ret name args;
 HELPERS(H)
 #undef H
 
-INL int arith(Vm *vm, Ins *pc, Value *a, Value *b, Value *c, int op) {
-    return ph_arith(vm, pc, a, b, c, op);
+INL int arith(Th *th, Ins *pc, Value *a, Value *b, Value *c, int op) {
+    return ph_arith(th, pc, a, b, c, op);
 }
 INL Value copy(Value v) { if (v.t >= T_STR) ++*v.rc; return v; }
 INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) ++*(u32 *)i; return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
-INL void release(Vm *vm, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(vm, (Value){.rc = rc, .t = t}); }
-INL void dispose(Vm *vm, u32 *rc, u32 t) { // the same, where records often end
+INL void release(Th *th, u32 *rc, u32 t) { if (t >= T_STR && --*rc == 0) ph_free(th, (Value){.rc = rc, .t = t}); }
+INL void dispose(Th *th, u32 *rc, u32 t) { // the same, where records often end
     if (t < T_STR || --*rc) return;
 #ifdef PH_IR // the optimizer sees the end of what it saw the beginning of, and may need neither
     Arr *a = (Arr *)rc;
@@ -256,43 +260,43 @@ INL void dispose(Vm *vm, u32 *rc, u32 t) { // the same, where records often end
     size_t size = 0;
     if (t == T_ARR && !a->h && a->v == FIRST(a) && (!a->names || a->names->rc > 1)) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
-        for (u32 i = 0; i < a->n; i++) release(vm, a->v[i].rc, a->v[i].t);
+        for (u32 i = 0; i < a->n; i++) release(th, a->v[i].rc, a->v[i].t);
         if (a->names) a->names->rc--;
         size = ARR_SIZE(a->room);
     } else if (t == T_MEM && m->extra.t == T_NULL && PLAIN(m->type->ct)) size = MEM_SIZE(m->type->ct);
     if (size) {
-        Room *b = (Room *)rc, **spare = vm->spare + size / 16;
+        Room *b = (Room *)rc, **spare = th->spare + size / 16;
         b->next = *spare;
         *spare = b;
-        vm->live--;
+        th->live--;
         return;
     }
 #endif
-    ph_free(vm, (Value){.rc = rc, .t = t});
+    ph_free(th, (Value){.rc = rc, .t = t});
 }
-INL void drop(Vm *vm, Value v) { release(vm, v.rc, v.t); }
-INL void leave(Vm *vm, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(vm, rc, t); } } // a register that is not used any more
-INL int set(Vm *vm, Value *a, Value v) {
+INL void drop(Th *th, Value v) { release(th, v.rc, v.t); }
+INL void leave(Th *th, Value *v) { if (v->t >= T_STR) { u32 *rc = v->rc, t = v->t; v->t = T_NULL; release(th, rc, t); } } // a register that is not used any more
+INL int set(Th *th, Value *a, Value v) {
     u32 *rc = a->rc, t = a->t;
     a->i = v.i; a->t = v.t;
-    release(vm, rc, t);
+    release(th, rc, t);
     return 0;
 }
-INL int move(Vm *vm, Value *a, Value v) { u32 *rc = a->rc, t = a->t; a->i = v.i; a->t = v.t; dispose(vm, rc, t); return 0; } // the same, see dispose
-INL int set_int(Vm *vm, Value *a, i64 i) { return set(vm, a, (Value){.i = i, .t = T_INT}); }
-INL int set_flt(Vm *vm, Value *a, double d) { // stores a double, or clang merges it with set_int and integers go through xmm
+INL int move(Th *th, Value *a, Value v) { u32 *rc = a->rc, t = a->t; a->i = v.i; a->t = v.t; dispose(th, rc, t); return 0; } // the same, see dispose
+INL int set_int(Th *th, Value *a, i64 i) { return set(th, a, (Value){.i = i, .t = T_INT}); }
+INL int set_flt(Th *th, Value *a, double d) { // stores a double, or clang merges it with set_int and integers go through xmm
     u32 *rc = a->rc, t = a->t;
     a->d = d; a->t = T_FLT;
-    release(vm, rc, t);
+    release(th, rc, t);
     return 0;
 }
-INL int set_bool(Vm *vm, Value *a, bool b) { return set(vm, a, (Value){.i = b, .t = T_BOOL}); }
+INL int set_bool(Th *th, Value *a, bool b) { return set(th, a, (Value){.i = b, .t = T_BOOL}); }
 INL bool truth(Value *v) { return LIKELY(v->t == T_BOOL || v->t == T_INT) ? v->i != 0 : ph_truth(v); }
 INL Type *type_of(Value *v) { return v->t == T_ARR ? v->a->type : v->t == T_MEM ? v->m->type : NULL; }
-INL Found *found(Vm *vm, Type *t, Str *name, u32 kind) { return vm->found + ((((uintptr_t)t ^ (uintptr_t)name) >> 4) + kind) % 32; }
+INL Found *found(Th *th, Type *t, Str *name, u32 kind) { return th->found + ((((uintptr_t)t ^ (uintptr_t)name) >> 4) + kind) % 32; }
 
 // ---- Operations ----
-// Result: 0 next instruction, 1 jump by pc->a, 2 restart from vm->r and vm->pc, 3 end.
+// Result: 0 next instruction, 1 jump by pc->a, 2 restart from th->r and th->pc, 3 end.
 // X: every operand is a register. XK: there is also a _K form, with c a constant.
 #define OPS(X, XK) \
     XK(MOV) X(TAKE) X(FREE) X(BOOL) X(NOT) \
@@ -311,57 +315,57 @@ INL bool jumps(int op) { return op >= O_JMP && op < O_FKEY; } // the others neve
 #undef X
 #undef XK
 
-#define OP(name) INL int op_##name(Vm *vm, Value *r, Ins *pc, Value *a, Value *b, Value *c)
+#define OP(name) INL int op_##name(Th *th, Value *r, Ins *pc, Value *a, Value *b, Value *c)
 
-OP(MOV) { return move(vm, a, share(c)); }
-OP(TAKE) { Value v = {.i = b->i, .t = b->t}; b->t = T_NULL; return move(vm, a, v); }
-OP(FREE) { u32 *rc = a->rc, t = a->t; a->t = T_NULL; dispose(vm, rc, t); return 0; }
-OP(BOOL) { return set_bool(vm, a, truth(b)); }
-OP(NOT) { return set_bool(vm, a, !truth(b)); }
+OP(MOV) { return move(th, a, share(c)); }
+OP(TAKE) { Value v = {.i = b->i, .t = b->t}; b->t = T_NULL; return move(th, a, v); }
+OP(FREE) { u32 *rc = a->rc, t = a->t; a->t = T_NULL; dispose(th, rc, t); return 0; }
+OP(BOOL) { return set_bool(th, a, truth(b)); }
+OP(NOT) { return set_bool(th, a, !truth(b)); }
 
 INL bool mixed(Value *b, Value *c) { return (b->t == T_INT && c->t == T_FLT) || (b->t == T_FLT && c->t == T_INT); }
 INL double number(Value *v) { return v->t != T_FLT ? (double)v->i : v->d; }
 #define ARITH(name, checked, sign, id) OP(name) { \
     if (b->t == T_INT && c->t == T_INT) { \
         i64 v; \
-        if (LIKELY(!checked(b->i, c->i, &v))) return set_int(vm, a, v); \
-    } else if (b->t == T_FLT && c->t == T_FLT) return set_flt(vm, a, b->d sign c->d); \
-    else if (mixed(b, c)) return set_flt(vm, a, number(b) sign number(c)); \
-    return arith(vm, pc, a, b, c, id); }
+        if (LIKELY(!checked(b->i, c->i, &v))) return set_int(th, a, v); \
+    } else if (b->t == T_FLT && c->t == T_FLT) return set_flt(th, a, b->d sign c->d); \
+    else if (mixed(b, c)) return set_flt(th, a, number(b) sign number(c)); \
+    return arith(th, pc, a, b, c, id); }
 ARITH(ADD, __builtin_add_overflow, +, O_ADD)
 ARITH(SUB, __builtin_sub_overflow, -, O_SUB)
 ARITH(MUL, __builtin_mul_overflow, *, O_MUL)
 OP(MOD) {
     if (LIKELY(b->t == T_INT && c->t == T_INT && c->i > 0)) {
-        if (LIKELY(((u64)b->i | (u64)c->i) >> 32 == 0)) return set_int(vm, a, (u32)b->i % (u32)c->i); // much cheaper division
-        return set_int(vm, a, b->i % c->i);
+        if (LIKELY(((u64)b->i | (u64)c->i) >> 32 == 0)) return set_int(th, a, (u32)b->i % (u32)c->i); // much cheaper division
+        return set_int(th, a, b->i % c->i);
     }
-    return arith(vm, pc, a, b, c, O_MOD);
+    return arith(th, pc, a, b, c, O_MOD);
 }
 OP(DIV) { // always a float
     if (LIKELY((b->t == T_INT || b->t == T_FLT) && (c->t == T_INT || c->t == T_FLT)) && number(c) != 0)
-        return set_flt(vm, a, number(b) / number(c));
-    return arith(vm, pc, a, b, c, O_DIV);
+        return set_flt(th, a, number(b) / number(c));
+    return arith(th, pc, a, b, c, O_DIV);
 }
 OP(IDIV) { // ~/ rounds toward zero: (b ~/ c) * c + b % c == b
     if (LIKELY(b->t == T_INT && c->t == T_INT && c->i > 0)) {
-        if (LIKELY(((u64)b->i | (u64)c->i) >> 32 == 0)) return set_int(vm, a, (u32)b->i / (u32)c->i);
-        return set_int(vm, a, b->i / c->i);
+        if (LIKELY(((u64)b->i | (u64)c->i) >> 32 == 0)) return set_int(th, a, (u32)b->i / (u32)c->i);
+        return set_int(th, a, b->i / c->i);
     }
-    return arith(vm, pc, a, b, c, O_IDIV);
+    return arith(th, pc, a, b, c, O_IDIV);
 }
 OP(POW) { // squares are by far the most common
     if (c->t == T_INT && c->i == 2) {
         i64 v;
-        if (b->t == T_FLT) return set_flt(vm, a, b->d * b->d);
-        if (b->t == T_INT && !__builtin_mul_overflow(b->i, b->i, &v)) return set_int(vm, a, v);
+        if (b->t == T_FLT) return set_flt(th, a, b->d * b->d);
+        if (b->t == T_INT && !__builtin_mul_overflow(b->i, b->i, &v)) return set_int(th, a, v);
     }
-    return arith(vm, pc, a, b, c, O_POW);
+    return arith(th, pc, a, b, c, O_POW);
 }
 
 #define BITS(name, ok, expr) OP(name) { \
-    if (LIKELY(b->t == T_INT && c->t == T_INT && (ok))) return set_int(vm, a, expr); \
-    return arith(vm, pc, a, b, c, O_##name); }
+    if (LIKELY(b->t == T_INT && c->t == T_INT && (ok))) return set_int(th, a, expr); \
+    return arith(th, pc, a, b, c, O_##name); }
 BITS(AND, true, b->i & c->i) BITS(OR, true, b->i | c->i) BITS(XOR, true, b->i ^ c->i)
 BITS(SHL, (u64)c->i < 64, (i64)((u64)b->i << c->i)) BITS(SHR, (u64)c->i < 64, b->i >> c->i)
 
@@ -388,29 +392,29 @@ INL bool temporary(Value *r, Value *v) {
     return (uintptr_t)v - (uintptr_t)(r + f->nlocals) < (uintptr_t)(f->nregs - f->nlocals) * sizeof(Value);
 }
 #define COMPARE(name, sign, mix, equality) \
-    INL bool test_##name(Vm *vm, Value *r, Value *b, Value *c, bool jump) { \
+    INL bool test_##name(Th *th, Value *r, Value *b, Value *c, bool jump) { \
         if (b->t == T_INT && c->t == T_INT) return b->i sign c->i; \
         if (b->t == T_FLT && c->t == T_FLT) return b->d sign c->d; \
         if (mix && mixed(b, c)) return number(b) sign number(c); \
         if (equality && b->t == T_STR && c->t == T_STR) { \
             bool d = differ(b->s, c->s); \
-            if (jump && temporary(r, b)) leave(vm, b); \
-            if (jump && temporary(r, c)) leave(vm, c); \
+            if (jump && temporary(r, b)) leave(th, b); \
+            if (jump && temporary(r, c)) leave(th, c); \
             return d sign 0; \
         } \
-        return jump ? ph_branch(vm, b, c, O_##name) : ph_test(b, c, O_##name); } \
-    OP(name) { return set_bool(vm, a, test_##name(vm, r, b, c, false)); } \
-    OP(J##name) { return test_##name(vm, r, b, c, true); }
+        return jump ? ph_branch(th, b, c, O_##name) : ph_test(b, c, O_##name); } \
+    OP(name) { return set_bool(th, a, test_##name(th, r, b, c, false)); } \
+    OP(J##name) { return test_##name(th, r, b, c, true); }
 COMPARE(EQ, ==, true, true) COMPARE(NE, !=, true, true) COMPARE(ID, ==, false, true) COMPARE(NID, !=, false, true)
 COMPARE(LT, <, true, false) COMPARE(LE, <=, true, false) COMPARE(GT, >, true, false) COMPARE(GE, >=, true, false)
-OP(JNLT) { return !test_LT(vm, r, b, c, true); }
-OP(JNLE) { return !test_LE(vm, r, b, c, true); }
-OP(JNGT) { return !test_GT(vm, r, b, c, true); }
-OP(JNGE) { return !test_GE(vm, r, b, c, true); }
-OP(CMP) { return set_int(vm, a, ph_compare(b, c)); }
+OP(JNLT) { return !test_LT(th, r, b, c, true); }
+OP(JNLE) { return !test_LE(th, r, b, c, true); }
+OP(JNGT) { return !test_GT(th, r, b, c, true); }
+OP(JNGE) { return !test_GE(th, r, b, c, true); }
+OP(CMP) { return set_int(th, a, ph_compare(b, c)); }
 
-OP(CONCAT) { return ph_concat(vm, a, b, c); }
-OP(ECHO) { return ph_echo(vm, c); }
+OP(CONCAT) { return ph_concat(th, a, b, c); }
+OP(ECHO) { return ph_echo(th, c); }
 
 // Numbers in the memory of a layout.
 enum { C_I8, C_U8, C_I16, C_U16, C_I32, C_U32, C_I64, C_U64, C_BOOL, C_F32, C_F64, C_ANY, C_STRUCT, C_ARRAY, C_VOID };
@@ -442,9 +446,9 @@ INL bool c_put(u8 *p, int kind, Value *v) { // v: a number or a bool. False if i
 
 // A call to C with numbers, addresses and layouts where they are, which is what nearly all are; c_call does the others. False: this is not
 // one, and nothing has happened. C sees its arguments and what they point to, never registers or arrays: see ir_call.
-INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
+INL bool c_easy(Th *th, Value *a, Cfn *c, u32 n, u64 refs) {
     Csig *s = c->sig;
-    Regs *q = &vm->regs;
+    Regs *q = &th->regs;
     Value *v = a + 2;
     bool field = n && v->t == T_UNDEF; // called as a field: see METHOD
     if (field) { v++; n--; refs >>= 1; }
@@ -478,13 +482,13 @@ INL bool c_easy(Vm *vm, Value *a, Cfn *c, u32 n, u64 refs) {
     u32 kind = s->ret->kind;
     u64 out = ph_jump(c->at, q, kind, used);
     u32 cut = 64 - 8 * s->ret->size; // above a small integer there may be anything
-    Value x = kind == C_VOID || (s->ret->of && !out) ? (Value){0} : s->text ? (Value){.s = ph_text(vm, out), .t = T_STR} : kind == C_F32 || kind == C_F64 ? c_get((u8 *)&out, C_F64)
+    Value x = kind == C_VOID || (s->ret->of && !out) ? (Value){0} : s->text ? (Value){.s = ph_text(th, out), .t = T_STR} : kind == C_F32 || kind == C_F64 ? c_get((u8 *)&out, C_F64)
         : kind == C_BOOL ? (Value){.i = (u8)out != 0, .t = T_BOOL} : kind == C_U64 && out >> 63 ? (Value){.d = (double)out, .t = T_FLT}
         : (Value){.i = kind & 1 ? (i64)(out << cut >> cut) : (i64)(out << cut) >> cut, .t = T_INT};
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) leave(vm, v + i);
+    for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) leave(th, v + i);
     if (field) a->t = T_NULL;
-    set(vm, a, x);
+    set(th, a, x);
     return true;
 }
 
@@ -536,30 +540,30 @@ INL Value *fresh(Value *p, i64 i) { // appends to a list with room, or NULL
 }
 OP(GET) {
     Value *v = element(b, c);
-    if (LIKELY(v || (v = named(b, c)))) return set(vm, a, share(v));
+    if (LIKELY(v || (v = named(b, c)))) return set(th, a, share(v));
     if ((b->t == T_MEM || b->t == T_UNDEF)) {
         u8 *p = b->t == T_MEM ? b->m->data : b->p;
-        Ctype *t = b->t == T_MEM ? b->m->type->ct : vm->types[b->x]->ct;
+        Ctype *t = b->t == T_MEM ? b->m->type->ct : th->vm->types[b->x]->ct;
         if (field(&p, &t, c)) {
-            if (t->kind < C_ANY) return set(vm, a, c_get(p, t->kind));
+            if (t->kind < C_ANY) return set(th, a, c_get(p, t->kind));
             // $a.b.c: b is not copied if the next instruction takes c. What it is lent belongs to a variable, or it would be freed here
             if (t->kind > C_ANY && !(t->kind == C_ARRAY && t->of->text) && (b->t == T_UNDEF || a != b) && NEXT_IS(GET) && pc[1].b == pc->a) {
                 a->x = t->type->id; // set() leaves it alone
-                return set(vm, a, (Value){.p = p, .t = T_UNDEF});
+                return set(th, a, (Value){.p = p, .t = T_UNDEF});
             }
         }
     }
-    return ph_get(vm, pc, a, b, c);
+    return ph_get(th, pc, a, b, c);
 }
-OP(NEWARR) { return ph_newarr(vm, a); }
+OP(NEWARR) { return ph_newarr(th, a); }
 OP(LIT) { // a copy of a constant, a record, a short list or a small layout, that nobody else has: FILL then puts the values that are not constant
-    op_FREE(vm, r, pc, a, b, c); // first, so what was there may be used again
+    op_FREE(th, r, pc, a, b, c); // first, so what was there may be used again
     Arr *k = c->a;
     Mem *l = c->m;
-    Room **spare = vm->spare + (c->t == T_MEM ? MEM_SIZE(l->type->ct) : ARR_SIZE(k->n)) / 16, *block = *spare;
-    if (UNLIKELY(!block)) return ph_lit(vm, a, c);
+    Room **spare = th->spare + (c->t == T_MEM ? MEM_SIZE(l->type->ct) : ARR_SIZE(k->n)) / 16, *block = *spare;
+    if (UNLIKELY(!block)) return ph_lit(th, a, c);
     *spare = block->next;
-    vm->live++;
+    th->live++;
     if (c->t == T_MEM) {
         Mem *m = (Mem *)block;
         m->rc = 1; m->shape = l->shape; m->type = l->type; m->extra.t = T_NULL;
@@ -581,105 +585,105 @@ OP(LIT) { // a copy of a constant, a record, a short list or a small layout, tha
     return 0;
 }
 OP(FILL) { Value *v = a->a->v + pc->b, x = share(c); v->i = x.i; v->t = x.t; return 0; }
-OP(PUSH) { vm->ref = a; ph_append(vm, pc); return set(vm, vm->ref, share(c)); }
-OP(PUT) { vm->ref = a; int e = ph_index(vm, pc, b); return e ? e : set(vm, vm->ref, share(c)); }
+OP(PUSH) { th->ref = a; ph_append(th, pc); return set(th, th->ref, share(c)); }
+OP(PUT) { th->ref = a; int e = ph_index(th, pc, b); return e ? e : set(th, th->ref, share(c)); }
 
 // Writing to $a[k1][k2]: LREF a, LIDX k1, LIDX k2, LPUT value. Missing levels appear on their own.
-OP(LREF) { vm->ref = a; return 0; }
+OP(LREF) { th->ref = a; return 0; }
 OP(LIDX) {
-    Value *p = vm->ref, *v = element(p, c);
-    if (LIKELY((v || (v = named(p, c))) && p->a->rc == 1)) { vm->ref = v; return 0; }
-    if (c->t == T_INT && (v = fresh(p, c->i))) { vm->ref = v; return 0; }
-    if ((p == &vm->cell || (p->t == T_MEM && p->m->rc == 1))) {
-        u8 *q = p == &vm->cell ? vm->at.p : p->m->data;
-        Ctype *t = p == &vm->cell ? vm->at.t : p->m->type->ct;
+    Value *p = th->ref, *v = element(p, c);
+    if (LIKELY((v || (v = named(p, c))) && p->a->rc == 1)) { th->ref = v; return 0; }
+    if (c->t == T_INT && (v = fresh(p, c->i))) { th->ref = v; return 0; }
+    if ((p == &th->cell || (p->t == T_MEM && p->m->rc == 1))) {
+        u8 *q = p == &th->cell ? th->at.p : p->m->data;
+        Ctype *t = p == &th->cell ? th->at.t : p->m->type->ct;
         bool load = pc[1].op == O_LGET || pc[1].op == O_LPOP;
         if (field(&q, &t, c)) {
-            if (t->kind == C_ANY) { vm->ref = (Value *)q; return 0; }
+            if (t->kind == C_ANY) { th->ref = (Value *)q; return 0; }
             if (t->kind < C_ANY || !load) {
-                vm->at.p = q; vm->at.t = t;
-                vm->ref = &vm->cell;
-                return set(vm, &vm->cell, load ? c_get(q, t->kind) : (Value){0});
+                th->at.p = q; th->at.t = t;
+                th->ref = &th->cell;
+                return set(th, &th->cell, load ? c_get(q, t->kind) : (Value){0});
             }
         }
     }
-    return ph_index(vm, pc, c);
+    return ph_index(th, pc, c);
 }
 OP(LAPP) {
-    Value *v = vm->ref->t == T_ARR ? fresh(vm->ref, vm->ref->a->n) : NULL;
-    if (LIKELY(v)) { vm->ref = v; return 0; }
-    return ph_append(vm, pc);
+    Value *v = th->ref->t == T_ARR ? fresh(th->ref, th->ref->a->n) : NULL;
+    if (LIKELY(v)) { th->ref = v; return 0; }
+    return ph_append(th, pc);
 }
-OP(LFIND) { return ph_find(vm, c, false); }  // like LIDX but does not create: ref is null if missing
-OP(LDEL) { return ph_find(vm, c, true); }
+OP(LFIND) { return ph_find(th, c, false); }  // like LIDX but does not create: ref is null if missing
+OP(LDEL) { return ph_find(th, c, true); }
 OP(LPUT) {
-    if (vm->ref == &vm->cell) {
-        u32 kind = vm->at.t->kind;
-        return kind < C_ANY && kind != C_BOOL && c->t >= T_BOOL && c->t <= T_FLT && c_put(vm->at.p, (int)kind, c) ? 0 : ph_store(vm, pc, c);
+    if (th->ref == &th->cell) {
+        u32 kind = th->at.t->kind;
+        return kind < C_ANY && kind != C_BOOL && c->t >= T_BOOL && c->t <= T_FLT && c_put(th->at.p, (int)kind, c) ? 0 : ph_store(th, pc, c);
     }
-    return set(vm, vm->ref, share(c));
+    return set(th, th->ref, share(c));
 }
-OP(LGET) { return set(vm, a, vm->ref ? share(vm->ref) : (Value){0}); }
-OP(LPOP) { Value v = *vm->ref; vm->ref->t = T_NULL; return set(vm, a, v); }
+OP(LGET) { return set(th, a, th->ref ? share(th->ref) : (Value){0}); }
+OP(LPOP) { Value v = *th->ref; th->ref->t = T_NULL; return set(th, a, v); }
 
-OP(SREF) { vm->ref = vm->state + c->i; return 0; }
+OP(SREF) { th->ref = th->state + c->i; return 0; }
 
 // Jumps keep the distance in a and what they test in b and c.
 OP(JMP) { return 1; }
-INL bool test(Vm *vm, Value *b) { return LIKELY(b->t == T_BOOL || b->t == T_INT) ? b->i != 0 : ph_branch(vm, b, b, O_BOOL); }
-OP(JF) { return !test(vm, b); }
-OP(JT) { return test(vm, b); }
+INL bool test(Th *th, Value *b) { return LIKELY(b->t == T_BOOL || b->t == T_INT) ? b->i != 0 : ph_branch(th, b, b, O_BOOL); }
+OP(JF) { return !test(th, b); }
+OP(JT) { return test(th, b); }
 OP(JNN) { return b->t != T_NULL; }
 OP(JARG) { return FRAME(r)->nargs > pc->b && (b->t != T_UNDEF || !b->i); } // see GAP
 
 // b[0] array, b[1] position, c variable. The array is retained, so the loop sees one fixed version.
 OP(FE) {
-    if (b->t != T_ARR) return b->t == T_NULL ? 1 : ph_fail(vm, pc, E_FOREACH, b);
+    if (b->t != T_ARR) return b->t == T_NULL ? 1 : ph_fail(th, pc, E_FOREACH, b);
     Arr *s = b->a;
     i64 i = b[1].i;
     if (i >= s->n) return 1;
     Value *v = s->h ? &ENTRY(s)[i].v : s->v + i;
-    if (v->t == T_UNDEF) return ph_next(vm, b, c);
+    if (v->t == T_UNDEF) return ph_next(th, b, c);
     b[1].i = i + 1;
-    return set(vm, c, share(v));
+    return set(th, c, share(v));
 }
 OP(FKEY) {
-    if (!b->a->keyed) return set_int(vm, a, b[1].i - 1);
-    if (b->a->names) return set(vm, a, copy((Value){.s = b->a->names->k[b[1].i - 1], .t = T_STR}));
+    if (!b->a->keyed) return set_int(th, a, b[1].i - 1);
+    if (b->a->names) return set(th, a, copy((Value){.s = b->a->names->k[b[1].i - 1], .t = T_STR}));
     Entry *e = ENTRY(b->a) + b[1].i - 1;
-    return set(vm, a, copy(e->k ? (Value){.s = e->k, .t = T_STR} : (Value){.i = e->i, .t = T_INT}));
+    return set(th, a, copy(e->k ? (Value){.s = e->k, .t = T_STR} : (Value){.i = e->i, .t = T_INT}));
 }
 
 // The window a[0..1] becomes the callee's frame, a[2..] its first registers.
-INL int enter(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
+INL int enter(Th *th, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
     Value *n = a + 2;
     u32 nlocals = f->nlocals;
-    if (n + f->nregs > vm->top) return ph_grow(vm, pc, f->nregs);
+    if (n + f->nregs > th->top) return ph_grow(th, pc, f->nregs);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = nargs; i < nlocals; i++) n[i].t = T_NULL; // above there is nothing that owns memory
     *(Frame *)a = (Frame){f, pc + 1, f->k, (u32)(n - r), nargs};
-    vm->r = n;
-    vm->pc = f->code;
+    th->r = n;
+    th->pc = f->code;
     return 2;
 }
 #ifdef PH_IR // elsewhere ph_call does it
-#define C_EASY(refs) if (c->t == T_FN && c->f->fn->c && c_easy(vm, a, c->f->fn->c, pc->b, refs)) return 0;
+#define C_EASY(refs) if (c->t == T_FN && c->f->fn->c && c_easy(th, a, c->f->fn->c, pc->b, refs)) return 0;
 #else
 #define C_EASY(refs)
 #endif
 OP(CALL) { // everything unusual is in ph_call, so that the common case saves no registers
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn, pc->b);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(th, r, pc, a, c->f->fn, pc->b);
     C_EASY(0)
-    return ph_call(vm, pc, a, c);
+    return ph_call(th, pc, a, c);
 }
 // The callee takes the place of the function that calls it, arguments become its first registers. What cannot do that is called
 // as usual: a RET follows.
-INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
+INL int replace(Th *th, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
     u32 nlocals = f->nlocals, old = (u32)(a - r), i = 0;
-    if (UNLIKELY(r + f->nregs > vm->top)) return ph_grow(vm, pc, f->nregs);
+    if (UNLIKELY(r + f->nregs > th->top)) return ph_grow(th, pc, f->nregs);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     while (i < old && r[i].t < T_STR) i++;
-    if (i < old) ph_clear(vm, r + i, old - i);
+    if (i < old) ph_clear(th, r + i, old - i);
     a[0].t = a[1].t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (i = 0; i < nargs; i++) { i64 v = a[2 + i].i; u32 t = a[2 + i].t; a[2 + i].t = T_NULL; r[i].i = v; r[i].t = t; }
@@ -687,12 +691,12 @@ INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
     for (; i < nlocals; i++) r[i].t = T_NULL;
     Frame *fr = FRAME(r);
     fr->fn = f; fr->k = f->k; fr->nargs = nargs;
-    vm->pc = f->code;
+    th->pc = f->code;
     return 2;
 }
 OP(TCALL) {
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return replace(vm, r, pc, a, c->f->fn, pc->b);
-    return ph_call(vm, pc, a, c);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return replace(th, r, pc, a, c->f->fn, pc->b);
+    return ph_call(th, pc, a, c);
 }
 OP(RET) {
     u32 nheld = FRAME(r)->fn->nheld, i = 0;
@@ -702,13 +706,13 @@ OP(RET) {
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     while (i < nheld && r[i].t < T_STR) i++;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (; UNLIKELY(i < nheld); i++) { u32 *rc = r[i].rc, u = r[i].t; r[i].t = T_NULL; dispose(vm, rc, u); } // the caller reuses these registers
+    for (; UNLIKELY(i < nheld); i++) { u32 *rc = r[i].rc, u = r[i].t; r[i].t = T_NULL; dispose(th, rc, u); } // the caller reuses these registers
     Ins *ret = FRAME(r)->ret;
     u32 delta = FRAME(r)->delta;
     r[-2].i = v; r[-2].t = t;
     r[-1].t = T_NULL;
-    vm->r = r - delta;
-    vm->pc = ret;
+    th->r = r - delta;
+    th->pc = ret;
     return 2;
 }
 // ref arguments move into the callee and stay in their registers when it returns: the caller takes them back.
@@ -716,9 +720,9 @@ OP(RET) {
 // and jumps if it does not write $this.
 enum { REFS = 0x8000 };
 OP(CALLR) {
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(vm, r, pc, a, c->f->fn, pc->b);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(th, r, pc, a, c->f->fn, pc->b);
     C_EASY((u64)a[1].i)
-    return ph_call(vm, pc, a, c);
+    return ph_call(th, pc, a, c);
 }
 #define IS_REF(f, i) ((i) < 64 && (f)->refs >> (i) & 1)
 #define GIVEN_REF(fr, i) ((i) < (fr)->nargs && IS_REF((fr)->fn, i)) // a ref parameter that was not given is a variable like the others
@@ -729,25 +733,25 @@ OP(RETR) { // like RET, but the ref parameters stay where the caller put them
     Value v = stays ? share(a) : *a;
     if (!stays) a->t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (u32 i = 0; i < f->nheld; i++) if (!GIVEN_REF(fr, i)) leave(vm, r + i);
+    for (u32 i = 0; i < f->nheld; i++) if (!GIVEN_REF(fr, i)) leave(th, r + i);
     Ins *ret = fr->ret;
     u32 delta = fr->delta;
     r[-2].i = v.i; r[-2].t = v.t;
     r[-1].t = T_NULL;
-    vm->r = r - delta;
-    vm->pc = ret;
+    th->r = r - delta;
+    th->pc = ret;
     return 2;
 }
 OP(METHOD) {
-    Type *own = type_of(b + 2), *t = own ? own : vm->base[b[2].t];
-    Found *k = found(vm, t, c->s, b[2].t);
-    if (UNLIKELY(k->type != t || k->name != c->s || k->kind != b[2].t)) return ph_method(vm, pc, b, c);
+    Type *own = type_of(b + 2), *t = own ? own : th->vm->base[b[2].t];
+    Found *k = found(th, t, c->s, b[2].t);
+    if (UNLIKELY(k->type != t || k->name != c->s || k->kind != b[2].t)) return ph_method(th, pc, b, c);
     if (!k->f) { // $lib.f(): no $this
         Value *f = named(b + 2, c);
-        if (!f || f->t != T_FN || !f->f->fn->c) return ph_method(vm, pc, b, c);
+        if (!f || f->t != T_FN || !f->f->fn->c) return ph_method(th, pc, b, c);
         i64 i = f->i;
         b[0].i = i; b[0].t = T_FN; // not counted either
-        set(vm, b + 2, (Value){.t = T_UNDEF});
+        set(th, b + 2, (Value){.t = T_UNDEF});
         return 1;
     }
     i64 i = k->f->i;
@@ -756,34 +760,34 @@ OP(METHOD) {
     return !(b[0].f->fn->refs & 1);
 }
 OP(LAND) {
-    if (LIKELY(!vm->raised)) return 0;
+    if (LIKELY(!th->raised)) return 0;
     Value v = *a; a->t = T_NULL;
-    return ph_throw(vm, pc, v);
+    return ph_throw(th, pc, v);
 }
 OP(AS) { // b as a type. It moves to a, or it is already there
-    if (UNLIKELY(b->t + 1 != c->x && (b->t != T_MEM || b->m->type != vm->types[c->i]))) return ph_as(vm, pc, a, b, c);
+    if (UNLIKELY(b->t + 1 != c->x && (b->t != T_MEM || b->m->type != th->vm->types[c->i]))) return ph_as(th, pc, a, b, c);
     if (a == b) return 0;
     i64 i = b->i; // in two parts, as it has just been written: read whole it would wait for both to reach memory
     u32 t = b->t;
     b->t = T_NULL;
-    return set(vm, a, (Value){.i = i, .t = t});
+    return set(th, a, (Value){.i = i, .t = t});
 }
-OP(IS) { return ph_is(vm, a, b, c); }
-OP(CLOSURE) { return ph_closure(vm, a, c); }
-OP(THROW) { Value v = *a; a->t = T_NULL; return ph_throw(vm, pc, v); }
-OP(ISA) { return ph_isa(vm, a, b, c); }
+OP(IS) { return ph_is(th, a, b, c); }
+OP(CLOSURE) { return ph_closure(th, a, c); }
+OP(THROW) { Value v = *a; a->t = T_NULL; return ph_throw(th, pc, v); }
+OP(ISA) { return ph_isa(th, a, b, c); }
 OP(HALT) { return 3; }
 
 // ---- AOT form ----
 #define AOT(call, next, target) switch (call) { \
     case 0: goto next; case 1: goto target; \
-    case 2: r = vm->r; pc = vm->pc; TAIL pc->fn(vm, r, pc); default: return 0; }
+    case 2: r = th->r; pc = th->pc; TAIL pc->fn(th, r, pc); default: return 0; }
 
 #if defined PH_STENCIL // ---- What the JIT fills in: the operands, as distances in bytes, and where to go on ----
 #define AT(base, hole) ((Value *)((char *)(base) + (uintptr_t)(hole)))
 extern char HA[], HB[], HC[], HJ[];
-CC int NEXT(Vm *, Value *, Ins *);
-CC int JUMP(Vm *, Value *, Ins *);
+CC int NEXT(Th *, Value *, Ins *);
+CC int JUMP(Th *, Value *, Ins *);
 #elif defined PH_C // ---- What the optimizer writes for an executable: every value is a u64 or a double ----
 #pragma clang diagnostic ignored "-Wint-conversion"
 #pragma clang diagnostic ignored "-Wparentheses-equality"
@@ -796,14 +800,14 @@ C_DIRECT(c_int, u64, 0) C_DIRECT(c_f64, double, 0) C_DIRECT(c_f32, float, 0) C_D
 #define ANY(type, reg) ({ type x_; __asm__("" : "=" reg(x_)); x_; }) // whatever is there
 #define over(op, x, y) ({ i64 t_; (u64)__builtin_##op##_overflow((i64)(x), (i64)(y), &t_); })
 #define TWO(a, b) (Value){.i = (i64)(a), .t = (u32)(b), .x = (u32)((b) >> 32)} // a value goes in two registers
-#define c_int(...) c_int(&vm->regs, __VA_ARGS__)
-#define c_f64(...) c_f64(&vm->regs, __VA_ARGS__)
-#define c_f32(...) c_f32(&vm->regs, __VA_ARGS__)
-#define c_int_more(...) c_int_more(&vm->regs, __VA_ARGS__)
-#define c_f64_more(...) c_f64_more(&vm->regs, __VA_ARGS__)
-#define c_f32_more(...) c_f32_more(&vm->regs, __VA_ARGS__)
-#define ph_free(vm, a, b) ph_free(vm, TWO(a, b))
-#define ph_throw(vm, pc, a, b) ph_throw(vm, pc, TWO(a, b))
-CC int loop_head(Vm *, Value *, Ins *);
-void ph_made(Vm *, u32 fn, u32 start, Op made, const u64 *kinds);
+#define c_int(...) c_int(&th->regs, __VA_ARGS__)
+#define c_f64(...) c_f64(&th->regs, __VA_ARGS__)
+#define c_f32(...) c_f32(&th->regs, __VA_ARGS__)
+#define c_int_more(...) c_int_more(&th->regs, __VA_ARGS__)
+#define c_f64_more(...) c_f64_more(&th->regs, __VA_ARGS__)
+#define c_f32_more(...) c_f32_more(&th->regs, __VA_ARGS__)
+#define ph_free(th, a, b) ph_free(th, TWO(a, b))
+#define ph_throw(th, pc, a, b) ph_throw(th, pc, TWO(a, b))
+CC int loop_head(Th *, Value *, Ins *);
+void ph_made(Th *, u32 fn, u32 start, Op made, const u64 *kinds);
 #endif

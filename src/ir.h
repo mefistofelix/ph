@@ -424,14 +424,14 @@ static void ir_guess(int op, Ways *w) {
         }
     }
 }
-static bool ir_step(Vm *vm, Value **r, Ins **pc, Ways *seen) { // runs an instruction and notes what it sees, there or in ir_past. False: the program ends, or it cannot
+static bool ir_step(Th *th, Value **r, Ins **pc, Ways *seen) { // runs an instruction and notes what it sees, there or in ir_past. False: the program ends, or it cannot
     if ((*pc)->op == O_HALT) { *pc = NULL; return false; } // there is no function around it
     Code *c = ir_code((*pc)->op);
     Ins *in = *pc;
     if (!c) return false;
     if (!seen) seen = ir_seen(FRAME(*r)->fn, in);
     u64 v[c->nv], x[8], phi[16];
-    v[0] = (u64)vm; v[1] = (u64)*r; v[2] = (u64)in;
+    v[0] = (u64)th; v[1] = (u64)*r; v[2] = (u64)in;
 #define GET_(arg) ((arg).id >= 0 ? v[(arg).id] : (u64)((arg).k + ir_hole(in, (arg).hole)))
     for (u32 b = 0, from = 0;;) {
         Block *bl = c->b + b;
@@ -517,15 +517,15 @@ static Version *dry_version(Fn *f, Loop *l, Value *r, Version *in) { // in: wher
     l->ver[l->nver] = (Version){.dry = true, .kinds = memcpy(malloc(sizeof kinds), kinds, sizeof kinds)};
     return l->ver + l->nver++;
 }
-static void dry_room(Vm *vm) { // running may load files, that have functions
-    tries.f = realloc(tries.f, vm->nfns * sizeof *tries.f);
-    memset(tries.f + tries.n, 0, (vm->nfns - tries.n) * sizeof *tries.f);
-    while (tries.n < vm->nfns) tries.f[tries.n++].gives.t = T_UNDEF;
+static void dry_room(Th *th) { // running may load files, that have functions
+    tries.f = realloc(tries.f, th->vm->nfns * sizeof *tries.f);
+    memset(tries.f + tries.n, 0, (th->vm->nfns - tries.n) * sizeof *tries.f);
+    while (tries.n < th->vm->nfns) tries.f[tries.n++].gives.t = T_UNDEF;
 }
-static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then returns
-    Fn *f = FRAME(vm->r)->fn;
+static void dry_run(Th *th) { // the function whose frame is at th->r, that then returns
+    Fn *f = FRAME(th->r)->fn;
     u32 nregs = f->nregs, id = f->id;
-    if (id >= tries.n) dry_room(vm);
+    if (id >= tries.n) dry_room(th);
     if (!f->loops) loops_find(f);
     if (!tries.f[id].met) tries.f[id].met = calloc(f->ncode, 1);
     tries.f[id].times++;
@@ -533,13 +533,13 @@ static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then
     u32 news[f->nloops], quiet[f->nloops];
     bool again[f->nloops];
     memset(in, 0, sizeof in); memset(again, 0, sizeof again); memset(news, 0, sizeof news); memset(quiet, 0, sizeof quiet);
-    for (u32 j = f->nlocals; j < nregs; j++) vm->r[j] = (Value){.t = T_UNDEF}; // there may be anything
+    for (u32 j = f->nlocals; j < nregs; j++) th->r[j] = (Value){.t = T_UNDEF}; // there may be anything
     Try_ t = {tries.top, f, in, again};
     tries.top = &t;
     for (u32 i = 0, next; i < f->ncode; i = next) {
         Ins *p = f->code + i, *pc = p;
-        Value *r = vm->r, *a = r + p->a, *b = r + p->b, *c = r + p->c;
-        u32 op = base_op[p->op], to = jumps(p->op) ? i + (u32)(int)(int16_t)p->a : i + 1, base = (u32)(r - vm->stack);
+        Value *r = th->r, *a = r + p->a, *b = r + p->b, *c = r + p->c;
+        u32 op = base_op[p->op], to = jumps(p->op) ? i + (u32)(int)(int16_t)p->a : i + 1, base = (u32)(r - th->stack);
         bool k = op != p->op, call = op == O_CALL || op == O_CALLR || op == O_TCALL, leaves = op == O_RET || op == O_RETR || op == O_TCALL, out = false;
         for (u32 j = 0; j < f->nloops; j++) {
             Loop *l = f->loops + j;
@@ -564,82 +564,82 @@ static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then
         else if (op == O_METHOD) lost = unknown(b + 2);
         else if (op == O_MOV || op == O_TAKE || op == O_FREE || op == O_LIT || op == O_FILL || op == O_PUSH || op == O_CLOSURE || leaves) lost = false;
         else if (op == O_AS) { if (unknown(b)) { b->t = T_NULL; note = false; } lost = false; }
-        else lost = (ir_reads(p, p->a, f) && !jumps(p->op) && op < O_LREF && unknown(a)) || (ir_reads(p, p->b, f) && unknown(b)) || (!k && op != O_LPUT && ir_reads(p, p->c, f) && unknown(c)) || ((op == O_FE || op == O_FKEY) && unknown(b + 1)) || (op > O_LREF && op <= O_LPOP && vm->ref && unknown(vm->ref));
+        else lost = (ir_reads(p, p->a, f) && !jumps(p->op) && op < O_LREF && unknown(a)) || (ir_reads(p, p->b, f) && unknown(b)) || (!k && op != O_LPUT && ir_reads(p, p->c, f) && unknown(c)) || ((op == O_FE || op == O_FKEY) && unknown(b + 1)) || (op > O_LREF && op <= O_LPOP && th->ref && unknown(th->ref));
         if (op == O_LREF && unknown(a)) lost = true;
         Fn *f2 = call ? (k ? f->k + p->c : c)->t == T_FN ? (k ? f->k + p->c : c)->f->fn : NULL : NULL;
-        if (f2 && f2->id >= tries.n) dry_room(vm);
+        if (f2 && f2->id >= tries.n) dry_room(th);
         if (f2 && f2->code && (tries.f[f2->id].times >= TRY_TIMES || tries.steps >= TRY_STEPS)) { // enough
-            for (u32 j = 0; j < p->b; j++) if (op != O_CALLR || !IS_REF(f2, j)) leave(vm, a + 2 + j);
+            for (u32 j = 0; j < p->b; j++) if (op != O_CALLR || !IS_REF(f2, j)) leave(th, a + 2 + j);
             a[1].t = T_NULL;
-            if (op != O_TCALL) set(vm, a, copy(tries.f[f2->id].gives));
+            if (op != O_TCALL) set(th, a, copy(tries.f[f2->id].gives));
             continue;
         }
         Value *q = r;
         if (leaves && !lost) { // on a copy of the frame, there may be more to see in this one
             q = r + nregs + 2;
-            if (q + nregs > vm->top) lost = true;
-            else { for (u32 j = 0; j < nregs; j++) q[j] = share(r + j); *FRAME(q) = (Frame){f, &vm->halt, f->k, nregs + 2, FRAME(r)->nargs}; vm->r = q; }
+            if (q + nregs > th->top) lost = true;
+            else { for (u32 j = 0; j < nregs; j++) q[j] = share(r + j); *FRAME(q) = (Frame){f, &th->halt, f->k, nregs + 2, FRAME(r)->nargs}; th->r = q; }
         }
         if (op == O_GET && !k && !lost && b->t == T_ARR && c->t == T_INT && b->a->count && !b->a->names) { Str *s; Value *v = arr_at(b->a, c->i, NULL); if (!v) { i64 first = key_of(b->a, 0, &s); if (!s) c->i = first; } } // one that is there
         dry.failed = false;
 #ifdef PH_IRDEBUG
         if (getenv("PH_IRTRY")) fprintf(stderr, "%s:%u %s ...\n", f->name, i, op_names[p->op]);
 #endif
-        if (op == O_METHOD && !lost) { Value self = copy(b[2]); ir_step(vm, &q, &pc, &(Ways){0}); lost = dry.failed; q = vm->r; pc = p; set(vm, b + 2, self); } // the second time it is found at once
-        Value *of = lost || !k ? NULL : op == O_GET ? b : op == O_METHOD ? b + 2 : op == O_LIDX ? vm->ref : NULL;
+        if (op == O_METHOD && !lost) { Value self = copy(b[2]); ir_step(th, &q, &pc, &(Ways){0}); lost = dry.failed; q = th->r; pc = p; set(th, b + 2, self); } // the second time it is found at once
+        Value *of = lost || !k ? NULL : op == O_GET ? b : op == O_METHOD ? b + 2 : op == O_LIDX ? th->ref : NULL;
         if (of) named(of, f->k + p->c); // so is a key
         if (!lost) {
             Ways seen = {0};
             tries.steps++;
-            for (Value *top = NULL; !lost && top != vm->top; ) { top = vm->top; lost = !ir_step(vm, &q, &pc, &seen) || dry.failed; } // again if the stack grew
+            for (Value *top = NULL; !lost && top != th->top; ) { top = th->top; lost = !ir_step(th, &q, &pc, &seen) || dry.failed; } // again if the stack grew
             if (jumps(p->op) && op != O_METHOD && op != O_JARG) ir_guess(p->op, &seen); // it may go either way
             if (!lost && note) dry_note(f, p, &seen);
         }
 #ifdef PH_IRDEBUG
         if (getenv("PH_IRTRY")) fprintf(stderr, "%*s%s:%u %s%s a %u b %u c %u\n", (int)tries.steps % 1, "", f->name, i, op_names[p->op], lost ? dry.failed ? " FAILED" : " lost" : "", r[p->a < nregs ? p->a : 0].t, b->t, k ? f->k[p->c].t : c->t);
 #endif
-        if (!lost && call && f2->code) dry_run(vm);
-        r = vm->r = vm->stack + base; a = r + p->a; b = r + p->b; c = r + p->c;
+        if (!lost && call && f2->code) dry_run(th);
+        r = th->r = th->stack + base; a = r + p->a; b = r + p->b; c = r + p->c;
         if (leaves) {
             Value v = r[nregs];
-            if (!lost && !unknown(&v) && (unknown(&tries.f[id].gives) || dry_chance())) { drop(vm, tries.f[id].gives); tries.f[id].gives = v; }
+            if (!lost && !unknown(&v) && (unknown(&tries.f[id].gives) || dry_chance())) { drop(th, tries.f[id].gives); tries.f[id].gives = v; }
             r[nregs].t = r[nregs + 1].t = T_NULL;
-            for (u32 j = 0; r + 2 * nregs + 2 <= vm->top && j < nregs; j++) leave(vm, r + nregs + 2 + j); // what RETR leaves
+            for (u32 j = 0; r + 2 * nregs + 2 <= th->top && j < nregs; j++) leave(th, r + nregs + 2 + j); // what RETR leaves
             continue;
         }
         if (lost) {
             Value none = {.t = T_UNDEF};
             if (op == O_METHOD) b->i = 0, b->t = T_UNDEF;
-            else if (op == O_FE) { set(vm, c, none); set(vm, b + 1, none); }
-            else if (gives) set(vm, a, none);
-            else if (op >= O_LREF && op <= O_LPOP) { tries.lost = none; vm->ref = &tries.lost; }
+            else if (op == O_FE) { set(th, c, none); set(th, b + 1, none); }
+            else if (gives) set(th, a, none);
+            else if (op >= O_LREF && op <= O_LPOP) { tries.lost = none; th->ref = &tries.lost; }
         } else if (op == O_METHOD || op == O_JARG || op == O_JNN) next = (u32)(pc - f->code);
-        else if (op == O_FE && !b[1].i) { set(vm, c, (Value){.t = T_UNDEF}); set(vm, b + 1, (Value){.t = T_UNDEF}); } // it is empty
-        else if (op == O_CLOSURE) set(vm, &tries.f[a->f->fn->id].made, copy(*a));
+        else if (op == O_FE && !b[1].i) { set(th, c, (Value){.t = T_UNDEF}); set(th, b + 1, (Value){.t = T_UNDEF}); } // it is empty
+        else if (op == O_CLOSURE) set(th, &tries.f[a->f->fn->id].made, copy(*a));
     }
     tries.top = t.up;
-    Value *r = vm->r;
-    for (u32 i = 0; i < nregs; i++) if (!GIVEN_REF(FRAME(r), i)) leave(vm, r + i);
+    Value *r = th->r;
+    for (u32 i = 0; i < nregs; i++) if (!GIVEN_REF(FRAME(r), i)) leave(th, r + i);
     r[-2] = copy(tries.f[id].gives); r[-1].t = T_NULL;
-    vm->r = r - FRAME(r)->delta;
+    th->r = r - FRAME(r)->delta;
 }
-static void dry_program(Vm *vm, Fn *main, u32 nfns) {
+static void dry_program(Th *th, Fn *main, u32 nfns) {
     dry.on = ir_guessing = true;
-    dry_room(vm);
-    vm->out = out_new(vm, vm->out); // nobody sees what it writes
-    vm->stack = calloc(STACK + MARGIN, sizeof(Value));
-    vm->top = vm->stack + STACK;
+    dry_room(th);
+    th->out = out_new(th, th->out); // nobody sees what it writes
+    th->stack = calloc(STACK + MARGIN, sizeof(Value));
+    th->top = th->stack + STACK;
     for (u32 i = 0; i <= 2 * nfns; i++) { // the program, then the closures it made and did not call, then what nobody called
-        Fn *f = i ? vm->fns[(i - 1) % nfns] : main;
-        Value *r = vm->stack + 2, *made = &tries.f[f->id].made;
+        Fn *f = i ? th->vm->fns[(i - 1) % nfns] : main;
+        Value *r = th->stack + 2, *made = &tries.f[f->id].made;
         if (!f->code || tries.f[f->id].times || !strcmp(f->file, "prelude") || (i && i <= nfns && made->t != T_FN)) continue;
         for (u32 j = 0; j < f->nregs; j++) r[j] = (Value){.t = i && j < f->nparams ? T_UNDEF : T_NULL};
         for (u32 j = 0; made->t == T_FN && j < f->ncap; j++) r[f->cap[j].to] = copy(made->f->cap[j]);
-        *FRAME(r) = (Frame){f, &vm->halt, f->k, 0, f->nparams};
-        vm->r = r;
-        dry_run(vm);
+        *FRAME(r) = (Frame){f, &th->halt, f->k, 0, f->nparams};
+        th->r = r;
+        dry_run(th);
     }
-    Echo *quiet = vm->out; quiet->s->len = 0; vm->out = quiet->up; vm->out->rc++; out_drop(vm, quiet);
+    Echo *quiet = th->out; quiet->s->len = 0; th->out = quiet->up; th->out->rc++; out_drop(th, quiet);
     dry.on = false;
 }
 // ---- Optimizer
@@ -661,7 +661,7 @@ enum { E_LOAD, E_STORE, E_GUARD, E_CALL, E_BR, E_JMP, E_LEAVE, E_EXIT, E_DYN, E_
 typedef struct { u8 op, size, cls, real, want; int out, a, b, off; At *at; Ins *pc; const Inst *in; int *args; } Eff;
 typedef struct Spot { At *at; Block *b; u32 bi, id, n, moved; bool todo, head, live; Edge out[2], **in; u32 nin, cin; State *st, *met; Phi *phi; u32 nphi, cphi; Eff *eff; u32 neff; struct Blk *blk; } Spot; // a block in one copy of its operation
 static struct {
-    Vm *vm; Fn *f; Loop *l; void **mem, **big; u8 *room; size_t left;
+    Th *th; Fn *f; Loop *l; void **mem, **big; u8 *room; size_t left;
     Nod *n; int nn, cn; int hash[8192];
     At *ats[1024]; int nat; Spot **s; u32 ns, cs, nid;
     bool ok, peel, again; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
@@ -731,11 +731,11 @@ static int ir_guessed(u64 k) { // a function, a type, how a function of C is cal
     if (!(k >> 16)) return ir_num((i64)k);
     if (!ir_names.on) return ir_named((Name){0}, k);
     for (u32 i = 0; i < ir_names.fns; i++) {
-        const Fn *f = g.vm->fns[i];
+        const Fn *f = g.th->vm->fns[i];
         if ((u64)(uintptr_t)f == k) return ir_of_fn(AT_FN, f, 0);
         if (f->c && (u64)(uintptr_t)f->c->sig == k) return ir_named((Name){.what = AT_SIG, .id = i, .at = k}, k);
     }
-    for (u32 i = 0; i < ir_names.types; i++) if ((u64)(uintptr_t)g.vm->types[i] == k) return ir_named((Name){.what = AT_TYPE, .id = i, .at = k}, k);
+    for (u32 i = 0; i < ir_names.types; i++) if ((u64)(uintptr_t)g.th->vm->types[i] == k) return ir_named((Name){.what = AT_TYPE, .id = i, .at = k}, k);
     return 0;
 }
 static int ir_constant(int base, int off, int size, int cls) { // what is read from there
@@ -744,17 +744,17 @@ static int ir_constant(int base, int off, int size, int cls) { // what is read f
     if (size < 8 || !(z >> 16) || cls == C_STR || cls == C_TAG) return ir_num((i64)z);
     Name *n = ir_names.on ? ir_names.n + N(base).a : &(Name){.values = N(base).a == 2};
     if (n->values && cls == C_ELEM && *(u32 *)(uintptr_t)(from + 8) <= T_FLT) return ir_num((i64)z);
-    for (u32 i = 0; ir_names.on && cls >= C_FIELD && i < ir_names.fns; i++) if ((u64)(uintptr_t)g.vm->fns[i]->code == z) return ir_of_fn(AT_CODE, g.vm->fns[i], 0); // execution may come in there
+    for (u32 i = 0; ir_names.on && cls >= C_FIELD && i < ir_names.fns; i++) if ((u64)(uintptr_t)g.th->vm->fns[i]->code == z) return ir_of_fn(AT_CODE, g.th->vm->fns[i], 0); // execution may come in there
     return ir_named((Name){.what = AT_LOADED, .values = cls == C_ARRV, .id = (u32)N(base).a, .off = (i64)(from - n->at), .at = z}, z);
 }
 static int ir_guessed_names(u64 k) { // of a record
     Names *names = (Names *)(uintptr_t)k;
-    Vm *vm = g.vm;
+    Th *th = g.th;
     if (!k) return ir_num(0);
-    if (!ir_names.on) { names->rc++; GROW(vm, vm->held, vm->nheld); vm->held[vm->nheld++] = names; return ir_named((Name){0}, k); }
-    for (u32 i = 0; i < ir_names.fns; i++) for (u32 j = 0; j < vm->fns[i]->nk; j++) { // those of a literal
-        const Value *v = vm->fns[i]->k + j;
-        if (v->t == T_ARR && v->a->names == names) return ir_constant(ir_constant(ir_of_fn(AT_K, vm->fns[i], 0), (int)(j * sizeof *v), 8, C_ELEM), offsetof(Arr, names), 8, C_NAMES);
+    if (!ir_names.on) { names->rc++; GROW(th, th->vm->held, th->vm->nheld); th->vm->held[th->vm->nheld++] = names; return ir_named((Name){0}, k); }
+    for (u32 i = 0; i < ir_names.fns; i++) for (u32 j = 0; j < th->vm->fns[i]->nk; j++) { // those of a literal
+        const Value *v = th->vm->fns[i]->k + j;
+        if (v->t == T_ARR && v->a->names == names) return ir_constant(ir_constant(ir_of_fn(AT_K, th->vm->fns[i], 0), (int)(j * sizeof *v), 8, C_ELEM), offsetof(Arr, names), 8, C_NAMES);
     }
     return 0;
 }
@@ -1100,9 +1100,9 @@ static void ir_meet(Spot *s) {
         for (u32 j = 1; j < n && all; j++) { int q = ir_known(s->in[j]->st->k, s->in[j]->st->nk, a->k[i].node); all = q >= 0 && s->in[j]->st->k[q].val == a->k[i].val; }
         if (all) g.now.k[g.now.nk++] = a->k[i];
     }
-    for (u32 j = 0; j < n; j++) { // somebody comes with vm->ref on a register, and here nobody knows it any more: then neither what is in that register
+    for (u32 j = 0; j < n; j++) { // somebody comes with th->ref on a register, and here nobody knows it any more: then neither what is in that register
         const State *in = s->in[j]->st;
-        int q = ir_fact(in, ir_vm(), offsetof(Vm, ref), 8), h = ir_fact(&g.now, ir_vm(), offsetof(Vm, ref), 8), base, off;
+        int q = ir_fact(in, ir_vm(), offsetof(Th, ref), 8), h = ir_fact(&g.now, ir_vm(), offsetof(Th, ref), 8), base, off;
         if (q < 0 || (h >= 0 && g.now.m[h].val == in->m[q].val)) continue;
         ir_split(in->m[q].val, &base, &off);
         for (int i = 0; ir_fixed(base) && i < g.now.nm; i++) if (g.now.m[i].base == base && g.now.m[i].off >= off && g.now.m[i].off < off + 16) ir_unfact(&g.now, i--);
@@ -1291,7 +1291,7 @@ static void ir_begin(At *a) { // an operation begins: what does not depend on ho
     if (w->call && ir_fact(s, r, w->base - 8, 4) < 0) ir_learn(s, r, w->base - 8, 4, C_FIELD, ir_num((w->base - w->up->base) / 16), false);
     if (w->call && ir_fact(s, r, w->base - 4, 4) < 0) ir_learn(s, r, w->base - 4, 4, C_FIELD, ir_num(w->up->fn->code[w->call->ins].b), false);
     bool *alive = ir_alive(w->fn, a->ins);
-    int ref = ir_fact(s, ir_vm(), offsetof(Vm, ref), 8);
+    int ref = ir_fact(s, ir_vm(), offsetof(Th, ref), 8);
     if (ref >= 0 && !alive[regs]) ir_unfact(s, ref);
     for (int i = 0; i < s->nm; i++) {
         Fact *f = s->m + i;
@@ -1379,13 +1379,13 @@ static bool ir_spared(At *a) { // can this instruction do without calling C, kno
     return false;
 }
 // A call to C whose arguments are known goes there directly: they are given as ph_jump has them, integers, function, doubles, which are the
-// registers from the third on. What was to be written for it in vm->regs is of no use any more. NULL: ph_jump does it.
+// registers from the third on. What was to be written for it in th->regs is of no use any more. NULL: ph_jump does it.
 enum { DIRECT = 15 };
 static const Inst ir_direct[] = {{.fn = "c_int", .n = DIRECT, .bits = 64}, {.fn = "c_f64", .n = DIRECT, .bits = 64, .flag = REAL}, {.fn = "c_f32", .n = DIRECT, .bits = 64, .flag = REAL},
     {.fn = "c_int_more", .n = DIRECT, .bits = 64}, {.fn = "c_f64_more", .n = DIRECT, .bits = 64, .flag = REAL}, {.fn = "c_f32_more", .n = DIRECT, .bits = 64, .flag = REAL}};
 static const Inst *ir_straight(const int *x, int *to) {
     State *s = &g.now;
-    const int regs = offsetof(Vm, regs);
+    const int regs = offsetof(Th, regs);
     if (!ir_isk(x[2]) || !ir_isk(x[3])) return NULL;
     u32 used = (u32)N(x[3]).k;
     if (used >> (C_STACK + C_FEW)) return NULL;
@@ -1407,11 +1407,11 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     for (u32 j = 0; j < sizeof milds / sizeof *milds; j++) mild |= !strcmp(i->fn, milds[j]);
     ir_late(false);
     if (!frees || ir_ours(x[1])) ir_public();
-    if (frees) for (int j = 0; j < s->nm; j++) if (s->m[j].cls == C_ROOM || (N(s->m[j].base).op == IR_VM && s->m[j].off >= (int)offsetof(Vm, live))) { if (s->m[j].dirty) ir_put(s->m + j); ir_unfact(s, j--); } // the free blocks are its business too
+    if (frees) for (int j = 0; j < s->nm; j++) if (s->m[j].cls == C_ROOM || (N(s->m[j].base).op == IR_VM && s->m[j].off >= (int)offsetof(Th, live))) { if (s->m[j].dirty) ir_put(s->m + j); ir_unfact(s, j--); } // the free blocks are its business too
     int args[DIRECT];
     const Inst *by = c ? ir_straight(x, args) : NULL;
     if (c) { // it may call ph: what others look at is written now, and what they can change is forgotten. The frame is only ours, and what comes before nstate is put back
-        for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op != IR_R && (N(f->base).op != IR_VM || f->off >= (int)offsetof(Vm, regs))) ir_put(f); }
+        for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op != IR_R && (N(f->base).op != IR_VM || f->off >= (int)offsetof(Th, regs))) ir_put(f); }
     } else ir_flush(frees); // what is freed releases what it holds
     if (!by) by = i; else x = args;
     int out = i->out >= 0 ? ir_node(IR_OUT, by->flag & REAL, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
@@ -1430,7 +1430,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
                 if (!strcmp(i->fn, "ph_clear")) len = ir_isk(x[2]) ? (int)N(x[2]).k * 16 : 1 << 20;
                 if (b == f->base && f->off + f->size > o && f->off < o + len) keep = false;
             }
-        } else if (ir_own(f->base)) keep = !c || N(f->base).op == IR_R || f->off < (int)offsetof(Vm, nstate);
+        } else if (ir_own(f->base)) keep = !c || N(f->base).op == IR_R || f->off < (int)offsetof(Th, nstate);
         if (!keep) ir_unfact(s, j--);
     }
     if (!strcmp(i->fn, "ph_clear") && ir_isk(x[2]) && N(x[2]).k <= 32) for (int k = 0, b, o; k < (int)N(x[2]).k; k++) { ir_split(x[1], &b, &o); if (N(b).op == IR_R) ir_learn(s, b, o + k * 16 + 8, 4, C_TAG, ir_num(T_NULL), false); }
@@ -1571,9 +1571,9 @@ static void ir_free(void) {
     for (void **p = g.big, **q; p; p = q) { q = *p; free(p); }
     free(g.n); free(g.s);
 }
-static bool ir_analyze(Vm *vm, Fn *f, Loop *l, bool peel) {
+static bool ir_analyze(Th *th, Fn *f, Loop *l, bool peel) {
     memset(&g, 0, sizeof g); ir_nback = 0;
-    g.vm = vm; g.f = f; g.l = l; g.ok = true; g.peel = peel;
+    g.th = th; g.f = f; g.l = l; g.ok = true; g.peel = peel;
     ir_node(0, false, 0, 0, 0, 0, 0); // 0 is no node
     g.hash[0] = 0; memset(g.hash, 0, sizeof g.hash);
     Win *w = ir_room(sizeof *w);
@@ -1610,7 +1610,7 @@ static void ir_say(int v);
 // of registers, so all there is to do is to pick it. Where ways meet, those that arrive later put their values where the first one did.
 #include "micro.h"
 enum { M_PURE, M_LOAD, M_STORE, M_TEST, M_TAG, M_OV, M_CALL, M_GO, M_EXIT, M_END };
-enum { INTS = 9, REGS = 17, PLACES = REGS + SLOTS, AFAR = 60000, NEVER = 65535 }; // places: integers, doubles, vm->slot
+enum { INTS = 9, REGS = 17, PLACES = REGS + SLOTS, AFAR = 60000, NEVER = 65535 }; // places: integers, doubles, th->slot
 typedef struct { int v; u16 next; bool cold; } Use; // cold: only if it leaves here
 typedef struct { u8 op, size; bool want, dead; int def, a, b, off; u16 next; u8 nu; Use *u; At *at; const Inst *in; int *args; } Mop;
 typedef struct { int at[PLACES]; } Places;
@@ -1813,12 +1813,12 @@ static const char *const ir_text_of[] = { // A and B are the operands
 static struct { FILE *o; bool **enter; const u32 *num; } w; // enter: for each function, the instructions where execution comes in. num: its number among those written
 static void ir_say_c(int v, const Mop *from, bool whole) { // from: on a way out only what is listed there is in a variable. whole: how it is computed
     const Nod *x = g.n + v;
-    if (x->op == IR_VM || x->op == IR_R) { fputs(x->op == IR_R ? "(u64)r" : "(u64)vm", w.o); return; }
+    if (x->op == IR_VM || x->op == IR_R) { fputs(x->op == IR_R ? "(u64)r" : "(u64)th", w.o); return; }
     if (x->op == IR_K) {
         const Name *n = ir_names.n + x->a;
         if (!x->a) { fprintf(w.o, x->real ? "real(0x%llxull)" : "0x%llxull", (unsigned long long)x->k); return; }
         fprintf(w.o, "(at[%d] + %lld)", x->a, (long long)((u64)x->k - n->at));
-        if (n->what == AT_CODE && (u64)x->k - n->at < g.vm->fns[n->id]->ncode * sizeof(Ins)) w.enter[n->id][((u64)x->k - n->at) / sizeof(Ins)] = true;
+        if (n->what == AT_CODE && (u64)x->k - n->at < g.th->vm->fns[n->id]->ncode * sizeof(Ins)) w.enter[n->id][((u64)x->k - n->at) / sizeof(Ins)] = true;
         return;
     }
     bool there = !from && !whole;
@@ -1838,7 +1838,7 @@ static void ir_exit_c(const At *a, const Mop *from) { // the same as ir_exit
     if (g.l->nver > 1 && (g.l->once ? !a->w->up && a->ins == g.l->start : g.peel && a->path[1] == 1)) { fputs(" ((Ins *)", w.o); ir_say_c(ir_of_fn(AT_CODE, g.f, g.l->start), NULL, false); fputs(")->fn = loop_head;", w.o); } // other data: another version
     fputs(" TAIL ", w.o);
     if (loop_find(f, f->code + a->ins)) fprintf(w.o, "fn%u", w.num[f->id]); else { fputs("((Ins *)", w.o); ir_say_c(pc, NULL, false); fputs(")->fn", w.o); }
-    fprintf(w.o, "(vm, (Value *)((u64)r + %d), (Ins *)", a->w->base); ir_say_c(pc, NULL, false); fputs(");\n", w.o);
+    fprintf(w.o, "(th, (Value *)((u64)r + %d), (Ins *)", a->w->base); ir_say_c(pc, NULL, false); fputs(");\n", w.o);
 }
 static void ir_cross_c(const Edge *e) { // what is owed, what the meeting is given, and there
     for (u32 i = 0; i < e->st->nm; i++) if (ir_owed(e, i)) { const Fact *f = e->st->m + i; ir_store_c(f->base, f->off, f->size, ir_part(f->val, f->size), NULL); }
@@ -1848,7 +1848,7 @@ static void ir_cross_c(const Edge *e) { // what is owed, what the meeting is giv
 }
 static bool ir_write_c(Version *v, const char *name) { // a function that begins where the region does. False: it cannot, and what it wrote is no use
     if (!ir_blocks(v)) return false;
-    fprintf(w.o, "static CC int %s(Vm *vm, Value *r, Ins *pc) {\n    bool o;\n", name);
+    fprintf(w.o, "static CC int %s(Th *th, Value *r, Ins *pc) {\n    bool o;\n", name);
     for (int i = 1; i < g.nn; i++) if (N(i).id && !ir_isk(i) && !ir_fixed(i)) fprintf(w.o, "    %s%d;\n", N(i).real ? "double d" : "u64 v", i);
     for (u32 i = 0; i < m.nb && g.ok; i++) {
         Blk *b = m.b[i];
@@ -1865,7 +1865,7 @@ static bool ir_write_c(Version *v, const char *name) { // a function that begins
                 fprintf(w.o, "(%s)%s(", !q->def ? "void" : N(q->def).real ? "double" : q->in->bits == 64 ? "u64" : q->in->bits == 32 ? "u32" : "u8", q->in->fn);
                 for (u32 k = 0; k < q->in->n; k++) { if (k) fputs(", ", w.o); if (q->args[k]) ir_say_c(q->args[k], NULL, false); else fputs(k <= 6 ? "ANY(u64, \"r\")" : "ANY(double, \"x\")", w.o); }
                 fputs(");\n", w.o);
-            } else if (q->op == M_GO) { fputs(" TAIL ((Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(")->fn(vm, (Value *)", w.o); ir_say_c(q->a, NULL, false); fputs(", (Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(");\n", w.o); }
+            } else if (q->op == M_GO) { fputs(" TAIL ((Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(")->fn(th, (Value *)", w.o); ir_say_c(q->a, NULL, false); fputs(", (Ins *)", w.o); ir_say_c(q->b, NULL, false); fputs(");\n", w.o); }
             else if (q->op == M_EXIT) ir_exit_c(q->at, q);
             else if (q->op == M_END) fputs(" return 0;\n", w.o);
             else {
@@ -1902,7 +1902,7 @@ static int ir_reg(int v) { // where it is, if it is in a register
     return -1;
 }
 static int ir_slot(int v) { for (int p = REGS; p < PLACES; p++) if (m.s.at[p] == v) return p; return -1; }
-static i64 ir_slot_at(int p) { return (i64)offsetof(Vm, slot) + (p - REGS) * 8; }
+static i64 ir_slot_at(int p) { return (i64)offsetof(Th, slot) + (p - REGS) * 8; }
 static void ir_move(int to, int from) { // between two places, one of which is a register
     if (to >= REGS) { if (from < INTS) ir_out(U_S8, from, 10, ir_slot_at(to)); else ir_out(U_SD, from - INTS, 10, ir_slot_at(to)); }
     else if (from >= REGS) { if (to < INTS) ir_out(U_L8, to, 10, ir_slot_at(from)); else ir_out(U_LD, to - INTS, 10, ir_slot_at(from)); }
@@ -2406,7 +2406,7 @@ static Op ir_code_of(Version *v) {
 }
 #ifdef PH_IRDEBUG
 static void ir_say(int v) {
-    static const char *const n[] = {"k", "vm", "r", "phi", "out",
+    static const char *const n[] = {"k", "th", "r", "phi", "out",
 #define X(n) #n,
         IR_PURE(X)
 #undef X
@@ -2448,7 +2448,7 @@ static void ir_show(void) {
 
 #ifdef PH_IRDEBUG
 static void ir_print(u32 op) {
-    static const char *const n[] = {"k", "vm", "r", "phi", "out",
+    static const char *const n[] = {"k", "th", "r", "phi", "out",
 #define X(n) #n,
         IR_PURE(X)
 #undef X

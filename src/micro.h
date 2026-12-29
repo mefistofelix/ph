@@ -35,17 +35,17 @@ typedef __UINT32_TYPE__ __attribute__((unused)) unused_;
 #undef K
 #define REGS i64 i0, i64 i1, i64 i2, i64 i3, i64 i4, i64 i5, i64 i6_, i64 i7, i64 i8, double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7
 #undef i6
-CC int NEXT_(Vm *, Value *, REGS) __asm__("NEXT");
-CC int AWAY_(Vm *, Value *, REGS) __asm__("LEAVE");
-CC int ir_left_(Vm *, Value *, REGS) __asm__("ir_left");
+CC int NEXT_(Th *, Value *, REGS) __asm__("NEXT");
+CC int AWAY_(Th *, Value *, REGS) __asm__("LEAVE");
+CC int ir_left_(Th *, Value *, REGS) __asm__("ir_left");
 API i64 FN(i64, i64, i64, i64, i64, i64);
 #define i6 i6_
 #define i9 ((i64)r)
-#define i10 ((i64)vm)
-#define TO(way) TAIL way(vm, r, i0, i1, i2, i3, i4, i5, i6, i7, i8, f0, f1, f2, f3, f4, f5, f6, f7)
+#define i10 ((i64)th)
+#define TO(way) TAIL way(th, r, i0, i1, i2, i3, i4, i5, i6, i7, i8, f0, f1, f2, f3, f4, f5, f6, f7)
 #define AWAY TO(AWAY_)
-typedef CC int (*Wide)(Vm *, Value *, REGS);
-#define ONWARD(fn, r, pc) TAIL ((Wide)(fn))(vm, (Value *)(r), (i64)(pc), i1, i2, i3, i4, i5, i6, i7, i8, f0, f1, f2, f3, f4, f5, f6, f7) // to an operation, whose third argument is i0
+typedef CC int (*Wide)(Th *, Value *, REGS);
+#define ONWARD(fn, r, pc) TAIL ((Wide)(fn))(th, (Value *)(r), (i64)(pc), i1, i2, i3, i4, i5, i6, i7, i8, f0, f1, f2, f3, f4, f5, f6, f7) // to an operation, whose third argument is i0
 #define UNLESS(x) if (UNLIKELY(!(x))) AWAY
 #define SAME(x, y) ({ i64 x_ = x; __asm__("" : "+r"(x_)); x_ == y; }) // or clang would copy one to the other where they are equal
 #define K ((i64)HC)
@@ -58,13 +58,13 @@ typedef CC int (*Wide)(Vm *, Value *, REGS);
 #define WIDE A = K
 #define SHIFT(name, ...) A = __VA_ARGS__
 #endif
-#define CALLED(type) i64 v = (i64)(type)FN(i2, i3, i4, i5, i6, i7), u; double w; TAIL NEXT_(vm, r, i0, i1, v, u, u, u, u, u, u, w, w, w, w, w, w, w, w) // the first two are kept
-#define TO_C(R, more) Regs *q = &vm->regs; void *at = (void *)i8; R v = C_CALL(R, more, i2, i3, i4, i5, i6, i7, f0, f1, f2, f3, f4, f5, f6, f7)
-#define DIRECT_INT(more) TO_C(i64, more); i64 u; double w; TAIL NEXT_(vm, r, i0, i1, v, u, u, u, u, u, u, w, w, w, w, w, w, w, w)
-#define DIRECT_REAL(R, more) TO_C(R, more); i64 u; double w; TAIL NEXT_(vm, r, i0, i1, u, u, u, u, u, u, u, (double)v, w, w, w, w, w, w, w)
+#define CALLED(type) i64 v = (i64)(type)FN(i2, i3, i4, i5, i6, i7), u; double w; TAIL NEXT_(th, r, i0, i1, v, u, u, u, u, u, u, w, w, w, w, w, w, w, w) // the first two are kept
+#define TO_C(R, more) Regs *q = &th->regs; void *at = (void *)i8; R v = C_CALL(R, more, i2, i3, i4, i5, i6, i7, f0, f1, f2, f3, f4, f5, f6, f7)
+#define DIRECT_INT(more) TO_C(i64, more); i64 u; double w; TAIL NEXT_(th, r, i0, i1, v, u, u, u, u, u, u, w, w, w, w, w, w, w, w)
+#define DIRECT_REAL(R, more) TO_C(R, more); i64 u; double w; TAIL NEXT_(th, r, i0, i1, u, u, u, u, u, u, u, (double)v, w, w, w, w, w, w, w)
 #define A (*a_)
 #define U_(n, ...) U__(n, __VA_ARGS__)
-#define U__(n, ...) CC int u_##n(Vm *vm, Value *r, REGS) { __VA_ARGS__; TO(NEXT_); }
+#define U__(n, ...) CC int u_##n(Th *th, Value *r, REGS) { __VA_ARGS__; TO(NEXT_); }
 #define T9(F, a, ...) F(a, 0, __VA_ARGS__) F(a, 1, __VA_ARGS__) F(a, 2, __VA_ARGS__) F(a, 3, __VA_ARGS__) F(a, 4, __VA_ARGS__) F(a, 5, __VA_ARGS__) F(a, 6, __VA_ARGS__) F(a, 7, __VA_ARGS__) F(a, 8, __VA_ARGS__)
 #define T11(F, a, ...) T9(F, a, __VA_ARGS__) F(a, 9, __VA_ARGS__) F(a, 10, __VA_ARGS__)
 #define T8(F, a, ...) F(a, 0, __VA_ARGS__) F(a, 1, __VA_ARGS__) F(a, 2, __VA_ARGS__) F(a, 3, __VA_ARGS__) F(a, 4, __VA_ARGS__) F(a, 5, __VA_ARGS__) F(a, 6, __VA_ARGS__) F(a, 7, __VA_ARGS__)
