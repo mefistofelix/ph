@@ -1329,24 +1329,28 @@ static Value stream_read(Vm *vm, Value *v, u64 want, int how) {
     s->reader = ph_waits(vm, s->timeout);
     return NIL;
 }
-typedef struct { uv_write_t r; Vm *vm; PhTicket who; Value text; } Write;
+typedef struct { uv_write_t r; Vm *vm; PhTicket who; Value text, more; u32 len; } Write;
 static void uv_wrote(uv_write_t *r, int e) {
     Write *w = (Write *)r;
     if (e) ((Stream *)r->handle->data)->broken = true;
-    ends(w->vm, w->who, e ? io_wrong(w->vm, e, "fwrite(): Send of %u bytes failed", w->text.s->len) : INT(w->text.s->len));
-    drop(w->vm, w->text);
+    ends(w->vm, w->who, e ? io_wrong(w->vm, e, "fwrite(): Send of %u bytes failed", w->len) : INT(w->len));
+    drop(w->vm, w->text); drop(w->vm, w->more);
     give(w->vm, w, sizeof *w);
 }
-static Value uv_put(Vm *vm, Stream *s, Str *t, size_t queue) { // queue: how much may be on its way before who writes has to wait
-    int n = s->broken ? UV_EPIPE : uv_try_write(&s->s, &(uv_buf_t){.base = t->s, .len = t->len}, 1);
-    if (n == (int)t->len) return INT(n);
-    if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) { s->broken = true; return io_wrong(vm, n, "fwrite(): Send of %u bytes failed", t->len); }
+static Value uv_put(Vm *vm, Stream *s, Str *t, Str *more, size_t queue) { // more: goes right after t, or NULL. queue: how much may be on its way before who writes has to wait
+    uv_buf_t b[2] = {{.base = t->s, .len = t->len}};
+    if (more) b[1] = (uv_buf_t){.base = more->s, .len = more->len};
+    u32 len = (u32)(b[0].len + b[1].len);
+    int n = s->broken ? UV_EPIPE : uv_try_write(&s->s, b, more ? 2 : 1);
+    if (n >= 0 && (u32)n == len) return INT(len);
+    if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) { s->broken = true; return io_wrong(vm, n, "fwrite(): Send of %u bytes failed", len); }
     if (n < 0) n = 0;
+    for (int i = 0; i < 2; i++) { u32 gone = (u32)n < b[i].len ? (u32)n : (u32)b[i].len; b[i].base += gone; b[i].len -= gone; n -= (int)gone; }
     Write *w = take(vm, sizeof *w);
-    *w = (Write){.vm = vm, .text = copy(STR(t)), .who = {UINT32_MAX, 0}};
-    int e = uv_write(&w->r, &s->s, &(uv_buf_t){.base = t->s + n, .len = t->len - (u32)n}, 1, uv_wrote);
-    if (e) { drop(vm, w->text); give(vm, w, sizeof *w); return io_wrong(vm, e, "fwrite(): Send of %u bytes failed", t->len); }
-    if (uv_stream_get_write_queue_size(&s->s) < queue) return INT(t->len);
+    *w = (Write){.vm = vm, .text = copy(STR(t)), .more = more ? copy(STR(more)) : NIL, .len = len, .who = {UINT32_MAX, 0}};
+    int e = uv_write(&w->r, &s->s, b, more ? 2 : 1, uv_wrote);
+    if (e) { drop(vm, w->text); drop(vm, w->more); give(vm, w, sizeof *w); return io_wrong(vm, e, "fwrite(): Send of %u bytes failed", len); }
+    if (uv_stream_get_write_queue_size(&s->s) < queue) return INT(len);
     w->who = ph_waits(vm, s->timeout);
     return NIL;
 }
@@ -1368,7 +1372,7 @@ static Value stream_write(Vm *vm, Value *v, Str *t) {
         if (s->fd == 1) finish(vm);
         return stream_job(vm, s, *v, stream_pour, copy(STR(t)));
     }
-    return uv_put(vm, s, t, 0);
+    return uv_put(vm, s, t, NULL, 0);
 }
 STD(fopen) {
     const char *path = v->s->s, *m = v[1].s->s;
@@ -1735,10 +1739,11 @@ STD(_http_run) { // $stream, $function, $request. In a coroutine with its own $g
     t->up = up->slot; t->up_id = up->id; up->kids++;
     *vm->last = t;
     vm->last = &t->next;
+    t->first = true; // the answer goes as soon as it is ready: pages do not pile up, and one buffer is enough. Not if it had to wait: measured, requests that wait for the same time end up in step, and all wait together
     return waits(vm, t, -1);
 }
 static bool is_header(Str *s, const char *name) { size_t n = strlen(name); return s->len > n && s->s[n] == ':' && !cmp_text(s->s, n, name, n, true); }
-static Str *http_answer(Vm *vm, Http *h, bool end) { // what can go: the head, if it has not yet, and what is in the buffer
+static Value http_answer(Vm *vm, Http *h, bool end) { // sends what can go: the head, if it has not yet, and what is in the buffer
     Str *b = h->out->s, *r = str_new(vm, "", 0);
     bool none = h->status < 200 || h->status == 204 || h->status == 304, silent = none || h->p.method == HTTP_HEAD;
     char t[256], name[48];
@@ -1764,33 +1769,31 @@ static Str *http_answer(Vm *vm, Http *h, bool end) { // what can go: the head, i
         r = str_puts(vm, r, !h->keep ? "Connection: close\r\n\r\n" : h->p.http_minor ? "\r\n" : "Connection: keep-alive\r\n\r\n");
         h->sent = true;
     }
-    if (!silent) {
-        if (h->chunks && b->len) r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "%x\r\n", b->len));
-        r = str_add(vm, r, b->s, b->len);
-        if (h->chunks) r = str_puts(vm, r, b->len ? end ? "\r\n0\r\n\r\n" : "\r\n" : end ? "0\r\n\r\n" : "");
+    if (silent) b->len = 0;
+    else {
         h->wrote += b->len;
+        if (h->chunks && b->len) r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "%x\r\n", b->len));
+        if (h->chunks) b = str_puts(vm, b, b->len ? end ? "\r\n0\r\n\r\n" : "\r\n" : end ? "0\r\n\r\n" : "");
         if (end && h->length >= 0 && h->wrote != h->length) h->keep = false; // it had promised something else
     }
-    drop(vm, STR(b));
     h->out->s = str_new(vm, "", 0);
-    return r;
+    Value x = r->len || b->len ? uv_put(vm, h->s, r, b, 0) : NIL;
+    drop(vm, STR(r));
+    if (b->rc > 1 || vm->sheet || b->cap < SMALL || b->cap > 1 << 20) drop(vm, STR(b));
+    else { b->len = 0; vm->sheet = b; } // the system gives a new one with pages to clear, and takes it back at once: that was half the time of a page of 100 KB
+    return x;
 }
 static Value page_flush(Vm *vm, Http *h) { // flush(): the answer goes in pieces
     if (h->s->broken) { vm->now->cancelled = true; RAISE("Cancelled", "who asked is gone"); }
     if (h->up) return NIL;
-    Str *r = http_answer(vm, h, false);
-    Value x = r->len ? uv_put(vm, h->s, r, 0) : NIL;
-    drop(vm, STR(r));
-    return x;
+    return http_answer(vm, h, false);
 }
 STD(_http_end) { // the request is over: what is left goes
     STREAM(s, 0);
     Http *h = s->http;
-    Str *r = h->up ? str_new(vm, "", 0) : http_answer(vm, h, true);
-    if (h->up) h->keep = false;
+    Value x = NIL;
+    if (h->up) h->keep = false; else x = http_answer(vm, h, true);
     http_over(vm, h);
-    Value x = r->len ? uv_put(vm, s, r, 0) : NIL;
-    drop(vm, STR(r));
     return x;
 }
 STD(_http_wrong) { // the function threw an error
@@ -1854,7 +1857,7 @@ static Value ws_put(Vm *vm, Ws *w, int op, const char *p, size_t n) {
     memcpy(s->s, b, k);
     if (n) memcpy(s->s + k, p, n);
     if (w->client) for (size_t i = 0; i < n; i++) s->s[k + i] ^= (char)b[k - 4 + i % 4];
-    Value r = uv_put(vm, w->s, s, op == 1 || op == 2 ? WS_QUEUE : SIZE_MAX);
+    Value r = uv_put(vm, w->s, s, NULL, op == 1 || op == 2 ? WS_QUEUE : SIZE_MAX);
     drop(vm, STR(s));
     return r;
 }
@@ -1942,7 +1945,7 @@ STD(_ws_accept) { // $request: the one of this coroutine becomes a WebSocket. If
     EACH(h->list.a, i, x) r = str_puts(vm, str_add(vm, r, x->s->s, x->s->len), "\r\n");
     r = str_puts(vm, r, "\r\n");
     drop(vm, k);
-    drop(vm, uv_put(vm, h->s, r, SIZE_MAX));
+    drop(vm, uv_put(vm, h->s, r, NULL, SIZE_MAX));
     drop(vm, STR(r));
     h->up = true;
     return ws_new(vm, MEM(h->of), false);

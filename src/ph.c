@@ -973,6 +973,8 @@ API int ph_echo(Vm *vm, Value *c) {
     char buf[40]; u32 n;
     const char *s = text(c, buf, &n);
     Echo *o = vm->out;
+    Str *big = vm->sheet;
+    if (big && o->s->cap < SMALL && o->s->len + n > SMALL) { vm->sheet = NULL; big = str_add(vm, big, o->s->s, o->s->len); drop(vm, STR(o->s)); o->s = big; }
     o->s = str_add(vm, o->s, s, n);
     if (o == vm->screen && o->s->len > 1 << 16) flush(vm);
     return 0;
@@ -1079,7 +1081,7 @@ API int ph_isa(Vm *vm, Value *a, Value *err, Value *type) {
     return set_bool(vm, a, (!strcmp(type->s->s, "Error") && !error_is(err, "Cancelled") && !error_is(err, "Exit")) || (t && t->t == T_STR && str_eq(t->s, type->s))); // who catches all the errors still ends when it is cancelled, or at exit()
 }
 static Value n_type(Vm *vm, int n, Value *v);
-enum { MARGIN = 300 }; // after the top of a stack: call arguments always fit
+enum { MARGIN = 32 }; // after the top of a stack. Arguments are in the registers of who calls: here go the defaults of a native function, see std_args
 API int ph_grow(Vm *vm, Ins *pc, u32 need) {
     size_t size = vm->top - vm->stack, at = vm->r - vm->stack, old = size + MARGIN;
     if (size > 1 << 25) return THROW("Error", "recursion too deep");
@@ -1580,7 +1582,7 @@ static void *lib_symbol(void *lib, const char *name) {
 struct Task {
     Value *stack, *top, *r; Ins *pc;  // while another runs
     u32 slot, id, to, nargs;          // to, nargs: of the call that waits. What it waited for goes in r[to]
-    bool co, waits, threw;            // threw: what it got is an error
+    bool co, waits, threw, first;     // threw: what it got is an error. first: until it waits. If it ends before, who waits for it goes on before the others
     bool over, ended, failed, seen, cancelled, outside; // over: its code has ended, not yet its children. outside: only a library can end it
     Value got, value, late;           // what it waited for; how it ended; an error for the next time it waits
     u32 kids, up, up_id;              // children that have not ended; who made it
@@ -1630,9 +1632,16 @@ static void box_use(Vm *vm, Box *b) { // $globals is the first of the state vari
     vm->globals = b;
 }
 
+static void go_next(Vm *vm, Task *t) { // it is the next one that runs
+    if (!vm->ready) vm->last = &t->next;
+    t->next = vm->ready;
+    vm->ready = t;
+}
 static void wake(Vm *vm, Task *t, Value v, bool threw) { // it waited, and can go on
+    bool next = t->on && t->on->first;
     vm->tasks[t->slot].turn++;
     t->waits = false; t->on = NULL; t->got = v; t->threw = threw; t->next = NULL;
+    if (next) { go_next(vm, t); return; }
     *vm->last = t;
     vm->last = &t->next;
 }
@@ -1699,6 +1708,7 @@ static void hurt(Vm *vm, Task *t, Value err) { // an error from outside is throw
         Task *on = t->on, **w = &on->waiters;
         while (*w != t) w = &(*w)->next;
         *w = t->next;
+        t->on = NULL;
         if (!on->co && !on->handle && !on->waiters) task_free(vm, on);
     }
     wake(vm, t, err, true);
@@ -1737,7 +1747,7 @@ static void timers_ring(Vm *vm) { // wakes who has waited enough
 }
 static Value waits(Vm *vm, Task *on, double seconds) { // for on to end, or for some time; negative: no limit. A native function ends with this
     Task *t = vm->now;
-    t->waits = true; t->on = on; t->next = NULL;
+    t->waits = true; t->first = false; t->on = on; t->next = NULL;
     if (on) { Task **w = &on->waiters; while (*w) w = &(*w)->next; *w = t; }
     t->until = seconds >= 0 ? ph_now() + seconds : -1;
     if (seconds >= 0 && (!t->timer || t->until < t->timer)) timer_add(vm, t->until, t);
@@ -1781,7 +1791,7 @@ static Task *co_new(Vm *vm, Clo *c, u32 size, Box *globals, Echo *out) { // it w
     Task *t = task_new(vm);
     Fn *f = c->fn;
     if (size < f->nregs + 3u) size = f->nregs + 3;
-    if (vm->unused && size == 64) { t->stack = vm->unused; vm->unused = NULL; } // the one of the last that ended: it is as a call leaves it
+    if (vm->unused && size == 64) { t->stack = vm->unused; vm->unused = (Value *)(intptr_t)t->stack->i; vm->nunused--; } // of one that ended: it is as a call leaves it
     else { vm->live++; if (!(t->stack = calloc(size + MARGIN, sizeof(Value)))) { fputs("ph: out of memory\n", stderr); exit(70); } }
     t->top = t->stack + size;
     t->r = t->stack + 3; // the first one takes what a call would give, the others the frame
@@ -1805,7 +1815,7 @@ static void co_over(Vm *vm) { // the code of the one that runs has ended
     if (t->late.t && !failed) { drop(vm, v); v = t->late; failed = true; } else drop(vm, t->late);
     t->late = NIL;
     put_away(vm);
-    if (!vm->unused && t->top - t->stack == 64) vm->unused = t->stack; else unmem(vm, t->stack);
+    if (vm->nunused < 1024 && t->top - t->stack == 64) { t->stack->i = (intptr_t)vm->unused; vm->unused = t->stack; vm->nunused++; } else unmem(vm, t->stack);
     t->stack = NULL; vm->stack = vm->top = NULL;
     struct Http *page = failed && error_is(&v, "Exit") ? page_of(t->out) : NULL;
     if (page) { // in a request exit ends only that, also from a coroutine of it
@@ -1855,8 +1865,8 @@ NATIVE(runco) { // f, detached, globals. The child runs first, until it waits: w
     if (!truth(v + 1)) { t->up = up->slot; t->up_id = up->id; up->kids++; }
     up->got = task_value(vm, t);
     up->threw = false;
-    if (!vm->ready) vm->last = &up->next;
-    up->next = vm->ready; t->next = up; vm->ready = t;
+    go_next(vm, up);
+    go_next(vm, t);
     vm->failed = WAITS;
     return NIL;
 }
@@ -1896,7 +1906,10 @@ static bool seconds(Value *v, double *s) { Value x; if (!to_num(v, &x)) return f
 NATIVE(sleep) {
     double s;
     if (!seconds(v, &s)) RAISE("TypeError", "sleep(): expected seconds, got %s", type_names[v[0].t]);
-    return waits(vm, NULL, s);
+    if (s > 0 || vm->now->late.t) return waits(vm, NULL, s);
+    wake(vm, vm->now, NIL, false); // after the others that can go on: no timer is needed
+    vm->failed = WAITS;
+    return NIL;
 }
 static Value task_wait(Vm *vm, Value *v, double limit) {
     Task *t = (Task *)(intptr_t)v->i;
@@ -5827,7 +5840,8 @@ static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference co
     for (u32 i = 0; i < s->nthreads; i++) pthread_join(s->thread[i], NULL);
     pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->more);
     box_drop(vm, vm->home);
-    if (vm->unused) unmem(vm, vm->unused);
+    for (Value *p; (p = vm->unused); unmem(vm, p)) vm->unused = (Value *)(intptr_t)p->i;
+    if (vm->sheet) drop(vm, STR(vm->sheet));
     for (u32 i = 0; i < vm->nstate; i++) drop(vm, vm->state[i]);
     unmem(vm, vm->state);
     done_take(vm); // the jobs that nobody waited for

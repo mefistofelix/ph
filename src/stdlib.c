@@ -819,13 +819,16 @@ static Str *url_add(Vm *vm, Str *s, const char *t, size_t len, bool raw) {
     return s;
 }
 static Str *url_plain(Vm *vm, const char *t, size_t len, bool raw) {
-    Str *s = str_new(vm, "", 0);
+    Str *s = str_new(vm, NULL, len);
+    char *to = s->s;
     for (size_t i = 0; i < len; i++) {
         char c = t[i];
         if (c == '%' && i + 2 < len && digit16(t[i + 1]) >= 0 && digit16(t[i + 2]) >= 0) { c = (char)(digit16(t[i + 1]) << 4 | digit16(t[i + 2])); i += 2; }
         else if (c == '+' && !raw) c = ' ';
-        s = str_add(vm, s, &c, 1);
+        *to++ = c;
     }
+    *to = 0;
+    s->len = (u32)(to - s->s);
     return s;
 }
 STD(urlencode) { return STR(url_add(vm, str_new(vm, "", 0), v->s->s, v->s->len, false)); }

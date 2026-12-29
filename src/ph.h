@@ -193,7 +193,8 @@ struct Vm {
     Fn *task, *done, *apply; // of the functions that stand for a task, for the end of a promise, and for a call with ...
     Sys *sys;
     char *here;             // the thread it runs on
-    Value *unused;          // a stack for the next coroutine
+    Value *unused; u32 nunused; // stacks for the next coroutines, each has in its first value where the one after it is
+    Str *sheet;             // a big empty buffer: a page gives it back, the next one that grows takes it
     Value kept;             // the arguments of loop.add
     Fn **fns; u32 nfns;
     Value words;            // the literal strings, as keys

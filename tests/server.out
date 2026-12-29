@@ -196,6 +196,14 @@ it went away
 ## a file in pieces
 the same
 
+## long pages
+the same
+the same
+the same
+the same
+the same
+4 the same child parent
+
 ## WebSocket
 4 text
 0 text
@@ -225,14 +233,14 @@ Content-Length: 0
 
 
 ## the errors, that also go to stderr
-tests/server.ph:24: Error: a page that fails
+tests/server.ph:26: Error: a page that fails
 HTTP/1.1 500 Internal Server Error
 Content-Type: text/plain;charset=UTF-8
 Content-Length: 22
 
 Internal Server Error
 
-tests/server.ph:23: Error: half way
+tests/server.ph:25: Error: half way
 HTTP/1.1 200 OK
 Content-Type: text/html; charset=UTF-8
 Transfer-Encoding: chunked

@@ -231,8 +231,8 @@ $x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls
 
 **How it is made.** A task is something that will end with a value. A coroutine is a task with a stack; a promise, what `suspend` waits for, is a task without one. No C function of ph calls ph code
 (section 2), so to change coroutine it is enough to change the stack, the registers and the instruction: `call` already allows it, for errors and for a stack that grows. It is the same
-in the three forms, and compiled code did not change. No Boost, no assembly, nothing for each system. A coroutine takes 6 KB, and its stack grows. Making one and waiting for its value takes
-about 220 ns, a turn of `sleep(0)` through the loop 280 ns.
+in the three forms, and compiled code did not change. No Boost, no assembly, nothing for each system. A coroutine takes 2 KB, and its stack grows. Making one and waiting for its value takes
+about 120 ns, 900 when ten thousand are made together; `sleep(0)` 20 ns: it goes after the others that can go on, without a timer and without asking the system. Up to 1024 stacks (1.5 MB) wait for the next coroutines.
 
 **A callback is a coroutine.** When C calls ph (section 10, or `ph_callback` from C), the function runs at once on a stack of its own. If it waits, C gets null and it goes on later.
 
@@ -583,7 +583,8 @@ buffer knows its request. `header()` finds it there, wherever it is called from,
 
 - **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`. The names are built by the same code as `parse_str`.
 - **A coroutine for each connection** reads a request, runs the function in a coroutine of its own with a copy of the `$globals` of the server, sends, and reads the next one.
-- The answer goes when the function ends, with its length and in one write. `flush()` sends what there is, in pieces, and waits if who asked is slow; `readfile` does so for every megabyte.
+- The answer goes when the function ends, with its length and in one write, and at once if the function never waited: so one big buffer, that the next page takes, is enough for all. With 64 requests at once a page of 100 KB went from
+  10,000 to 23,000 a second: the time was in new memory, that the system has to clear, and not in the copies. `flush()` sends what there is, in pieces, and waits if who asked is slow; `readfile` does so for every megabyte.
 - An error is a 500, with nothing of what it had written, and its text goes to `stderr`, never to who asked. After a `flush()` the connection is cut, or half a page would look like a whole one.
 - **Who asked goes away: the coroutine is cancelled** at its next `flush()`. `finally` runs.
 - Limits: 64 KB for the head, `max_body` (8 MB) for the body, `timeout` (60 seconds) for a read. HTTP that two programs could understand in two ways is refused with 400: the strict mode of llhttp, a missing or double `Host`.
@@ -596,7 +597,19 @@ a header that cannot be set any more gives nothing, and the reason is in `error_
 
 Not there yet: TLS (`https`, `wss`), HTTP/2, compressed answers, ranges of a file. A proxy in front does all of them today.
 
-Measured on one thread, client included on the same computer, both written in ph: 24,000 requests a second on one connection, 53,000 on fifty.
+Measured with one thread, 64 connections and the client on the same computer (2026-12-29), in requests a second; next to it TrueAsync 1.2.6, a PHP with coroutines and a server in C, with its JIT and one worker:
+
+| Page | Windows | TrueAsync | Linux (WSL) | TrueAsync |
+|---|---|---|---|---|
+| `hello` | 51,400 | 33,800 | 63,200 | 62,600 |
+| JSON | 49,500 | 31,800 | 59,800 | 61,500 |
+| a form of 3 KB | 41,800 | 25,400 | 52,700 | 25,300 |
+| 100 KB, one string | 23,900 | 17,600 | 32,200 | 16,100 |
+| 100 KB, 6000 `echo` | 12,200 | 4,100 | 11,500 | 7,200 |
+| making a coroutine and waiting for it | 120 ns | 620 ns | 80 ns | 500 ns |
+| going from one to another | 20 ns | 110 ns | 20 ns | 90 ns |
+
+Of a small page 70% is the system call that sends it: with one thread there is not much left to gain. TrueAsync goes on with more workers (4: 109,000 on Windows, 356,000 on Linux), ph does not have them yet.
 
 ### The libraries of others
 

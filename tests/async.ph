@@ -50,6 +50,7 @@ $o = ["n": 4]; $t = runco $o.later(3); $u = runco $o.later(4) with $globals; ech
 fn same($i) { return $i; }
 $s = 0; for ($i = 0; $i < 3000; $i++) { $h = runco same($i); $s += $h.wait(); $s += suspend(fn($done) => $done($i)); } echo $s, "\n";
 $t = runco fn() { for ($i = 0; $i < 3000; $i++) sleep(0); return $i; }; for ($i = 0; $i < 2000; $i++) sleep(0); echo $i, " ", $t.wait(), "\n";
+$t = runco fn() { while (true) sleep(0); }; for ($i = 0; $i < 3; $i++) sleep(0); $t.cancel(); try { $t.wait(); } catch (Error $e) { echo $e.message, "\n"; }
 // Called twice, or too late: ignored
 $keep = null; echo suspend(fn($done) { $done("first"); $done("second"); $keep = $done; }), "\n";
 $late = []; $x = suspend(fn($done) { runco fn() { sleep(0.001); $done(1); sleep(0.001); $done(2); }; }); sleep(0.01); echo $x, "\n";

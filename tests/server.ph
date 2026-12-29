@@ -3,12 +3,14 @@ state $log = []; state $at = "";
 $s = stream_socket_server("tcp://127.0.0.1:0"); $at = stream_socket_get_name($s, false);
 $globals.name = "server";
 fn who() { sleep(0.02); return $globals.name; }
+fn long($n) { $s = ""; for ($i = 0; $i < $n; $i++) $s ~= $i ~ ","; return $s; }
 $server = runco http_serve($s, fn($req) {
     switch ($req.path) {
         case "/show": unset($req.headers, $req.ip); echo json_encode($req); break;
         case "/heads": echo json_encode($req.headers); break;
         case "/who": $was = $globals.name; $globals.name = $req.query.n; echo $was, " ", who(); break;
         case "/pieces": foreach ([1, 2, 3] as $i) { echo "piece $i;"; flush(); } break;
+        case "/long": if ($req.query.p) foreach ([1, 2, 3] as $i) { echo long($i * 20000); flush(); } else echo "a", long(400000), "z"; break;
         case "/length": header("Content-Length: 6"); echo "abc"; flush(); echo "def"; break;
         case "/short": header("Content-Length: 60"); echo "abc"; flush(); break;
         case "/child": $t = runco fn() { echo "child "; }; $t.wait(); echo "parent"; break;
@@ -53,6 +55,10 @@ title("a form with files"); $b = "--B\nContent-Disposition: form-data; name=\"a[
 $b = str_replace("\n", "\r\n", $b); $r = file_get_contents("http://$at/show", false, ["http": ["method": "POST", "header": "Content-Type: multipart/form-data; boundary=\"B\"", "content": $b]]); $r = json_decode($r, true); print_r($r.post); print_r($r.files);
 title("who asks can go away"); $c = stream_socket_client("tcp://$at"); fwrite($c, "GET /forever HTTP/1.1\r\nHost: h\r\n\r\n"); fread($c, 100); fclose($c); while (!$log) sleep(0.01); echo $log[0], "\n"; $log = [];
 title("a file in pieces"); $f = tempnam(sys_get_temp_dir(), "phs"); file_put_contents($f, random_bytes(3000000)); echo md5(file_get_contents("http://$at/readfile?f=" ~ urlencode($f))) === md5_file($f) ? "the same" : "different", "\n"; unlink($f);
+title("long pages"); $p = "a" ~ long(400000) ~ "z"; $all = []; for ($i = 0; $i < 4; $i++) $all[] = runco file_get_contents("http://$at/long"); foreach ($all as $t) echo $t.wait() === $p ? "the same" : "different", "\n";
+echo file_get_contents("http://$at/long?p=1") === long(20000) ~ long(40000) ~ long(60000) ? "the same" : "different", "\n";
+$c = stream_socket_client("tcp://$at"); fwrite($c, "GET /long HTTP/1.1\r\nHost: h\r\n\r\nHEAD /long HTTP/1.1\r\nHost: h\r\n\r\nGET /child HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"); sleep(0.05); // who reads late gets it all, and what comes after
+$r = explode("\r\n\r\n", stream_get_contents($c)); echo count($r), " ", str_starts_with($r[1], $p ~ "HTTP/1.1 200 OK\r\n") ? "the same" : "different", " ", str_contains($r[2], "Content-Length: 12\r\n") ? "" : "?", $r[3], "\n";
 
 title("WebSocket"); $w = websocket("ws://$at/upper"); foreach (["ciao", "", str_repeat("a", 126), str_repeat("b", 65536), "\u{e8}"] as $m) { $w.send($m); echo strlen($w.recv()), $w.binary() ? " binary" : " text", "\n"; }
 $w.send("\xff\x00a", true); echo bin2hex($w.recv()), $w.binary() ? " binary" : " text", "\n"; try { $w.recv(0.01); } catch (TimeoutError $e) { echo $e.message, "\n"; }
