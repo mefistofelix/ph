@@ -13,5 +13,5 @@ fn drop($n) { $s = ["array"]; for ($i = 0; $i < $n; $i++) if ($i == 180) { $s = 
 fn twice($n) { $a = [1, 2, 3, 4]; for ($i = 0; $i < $n; $i++) { $j = $i & 3; $x = $a[$j]; if ($i % 7 == 0) $j = 0; $a[$j] = $x + 1 } return $a }
 foreach ([0, 1, 60, 200, 400] as $n) {
     $l = ["a", "b" ~ "", "c"]
-    foreach ([swap($n), last(["p" ~ $n, "q", "r"], $n), leave($l, $n), until(["a", "a", "b"], $n), replace($l, $n), change($l, $n), keys($l, $n), hash($n), list($l, $n), mixed($n), drop($n), twice($n)] as $i: $v) echo $i, " ", json($v), "\n"
+    foreach ([swap($n), last(["p" ~ $n, "q", "r"], $n), leave($l, $n), until(["a", "a", "b"], $n), replace($l, $n), change($l, $n), keys($l, $n), hash($n), list($l, $n), mixed($n), drop($n), twice($n)] as $i: $v) echo $i, " ", json_encode($v), "\n"
 }

@@ -1,5 +1,5 @@
 // What is known when compiling is computed there: the result, and the errors, are those of the running program.
-fn show($f) { try { return json([$f()]) } catch (Error $e) { return $e.type ~ ": " ~ $e.message } }
+fn show($f) { try { return json_encode([$f()]) } catch (Error $e) { return $e.type ~ ": " ~ $e.message } }
 foreach ([
     fn() => 60 * 60 * 24, fn() => 7 / 2, fn() => 7 ~/ 2, fn() => -7 % 3, fn() => -2 ** 2, fn() => 2 ** 0.5 > 1.4, fn() => "12" + "0.5", fn() => 1 ~ 2 ~ "x" ~ 0.5,
     fn() => 9223372036854775807 + 1, fn() => 1 << 4 | 3, fn() => !"0", fn() => 1 && "", fn() => null ?? 4, fn() => 1 ? "yes" : "no", fn() => 1 <=> 2, fn() => 0.1 + 0.2 == 0.3,

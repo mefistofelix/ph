@@ -13,11 +13,11 @@ fn alias($l, $n) { $j = 2; for ($r = 0; $r < 100; $r++) for ($i = 0; $i < $n; $i
 fn inner($m, $n) { $s = 0; for ($r = 0; $r < 50; $r++) for ($i = 0; $i < $n; $i++) for ($j = 0; $j < $n; $j++) { $m[$i][$j] += $m[$j][$i] * 0.5; $s += $m[$i][0] - $m[$j][1] } return [$s, $m] }
 fn layouts($q, $n) { for ($r = 0; $r < 100; $r++) for ($i = 0; $i < $n; $i++) { $q[$i].in.x += $q[$i].a; $q[$i].w[$r % 3] = $i; $q[$n - 1 - $i].in.y = $q[$i].a; $q[$i].a = $q[0].in.y } return $q }
 $a = records(4)
-echo json(deep($a, 4)), "\n", json(deep(records(4, true), 4)), "\n", json(moved($a, 4)), "\n", json(branches($a, 4)), "\n", json(alias(records(4, true), 4)), "\n"
-echo json(inner([[1, 2.5, 3], [0, 1, 0], [2, 2, 0.5]], 3)), "\n"
+echo json_encode(deep($a, 4)), "\n", json_encode(deep(records(4, true), 4)), "\n", json_encode(moved($a, 4)), "\n", json_encode(branches($a, 4)), "\n", json_encode(alias(records(4, true), 4)), "\n"
+echo json_encode(inner([[1, 2.5, 3], [0, 1, 0], [2, 2, 0.5]], 3)), "\n"
 $q: Rec[4]; for ($i = 0; $i < 4; $i++) $q[$i].a = $i
-echo json(layouts($q, 4)), "\n"
+echo json_encode(layouts($q, 4)), "\n"
 $a[1] = $a[2]; $a[3].pos = $a[0].pos; $keep = $a[0]   // shared records: a write must not reach the others
-echo json(deep($a, 4)), "\n", json($a), json($keep), "\n"
+echo json_encode(deep($a, 4)), "\n", json_encode($a), json_encode($keep), "\n"
 $a[2] = 5
 try { deep($a, 4) } catch (Error $e) { echo $e.message, "\n" }

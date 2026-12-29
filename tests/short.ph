@@ -27,5 +27,5 @@ fn grown($n) { // the names are shared until one is added or taken away
 }
 foreach ([fn() => dropped(300), fn() => typed(300), fn() => kept(300), fn() => inside(300), fn() => swapped(100), fn() => turns(300), fn() => missing(300), fn() => fails(300), fn() => grown(300)] as $f) {
     for ($k = 0; $k < 3; $k++) $r = $f()
-    echo json($r), "\n"
+    echo json_encode($r), "\n"
 }

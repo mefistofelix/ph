@@ -88,14 +88,16 @@ typedef struct Ins { Op fn; u16 op, a, b, c; } Ins;
 
 typedef Value (*Native)(Vm *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
-typedef struct { u32 start, end, target, reg; } Try;
+typedef struct { u32 start, end, target, reg; } Try; // the inner ones come first
 typedef struct Csig { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // more: ... at the end. easy: see c_easy
 typedef struct Cfn { void *at; Csig *sig; bool apart; struct Clo *twin; } Cfn; // apart: it runs on another thread. twin: the same function, that does
+typedef struct Param { const char *name, *type; u32 kinds; bool has; Value def; } Param; // kinds: those a native function takes, a bit each. has: def is its default
 typedef struct Fn {
     const char *name, *file;
     Native native; u32 gives; bool pure; // gives: a type, T_UNDEF if it depends. pure: it touches nothing else, see native_dry
     Cfn *c;       // a function of a C library
     Type *ret;     // fn f(): T
+    Param *params; bool more; // more: the last one takes all the arguments that are left
     Ins *code; u32 ncode, *line;
     Value *k; u32 nk;
     u16 nparams, nmin, nregs, ncap;
@@ -186,7 +188,8 @@ struct Vm {
     u32 alive, outside, budget; // coroutines not ended; what only a library can end; how many turns before going back to C
     int code;               // of the process, when an error had nobody to go to
     Box *home, *globals;    // $globals of the program, and those of who runs, which are in state[0]
-    Fn *task, *done;        // of the functions that stand for a task, and for the end of a promise
+    struct Std *std;        // see stdlib.c
+    Fn *task, *done, *apply; // of the functions that stand for a task, for the end of a promise, and for a call with ...
     Sys *sys;
     char *here;             // the thread it runs on
     Value *unused;          // a stack for the next coroutine
@@ -625,7 +628,7 @@ INL bool test(Vm *vm, Value *b) { return LIKELY(b->t == T_BOOL || b->t == T_INT)
 OP(JF) { return !test(vm, b); }
 OP(JT) { return test(vm, b); }
 OP(JNN) { return b->t != T_NULL; }
-OP(JARG) { return FRAME(r)->nargs > pc->b; }
+OP(JARG) { return FRAME(r)->nargs > pc->b && (b->t != T_UNDEF || !b->i); } // see GAP
 
 // b[0] array, b[1] position, c variable. The array is retained, so the loop sees one fixed version.
 OP(FE) {
@@ -646,9 +649,9 @@ OP(FKEY) {
 }
 
 // The window a[0..1] becomes the callee's frame, a[2..] its first registers.
-INL int enter(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
+INL int enter(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
     Value *n = a + 2;
-    u32 nargs = pc->b, nlocals = f->nlocals;
+    u32 nlocals = f->nlocals;
     if (n + f->nregs > vm->top) return ph_grow(vm, pc, f->nregs);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     for (u32 i = nargs; i < nlocals; i++) n[i].t = T_NULL; // above there is nothing that owns memory
@@ -663,14 +666,14 @@ INL int enter(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
 #define C_EASY(refs)
 #endif
 OP(CALL) { // everything unusual is in ph_call, so that the common case saves no registers
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return enter(vm, r, pc, a, c->f->fn, pc->b);
     C_EASY(0)
     return ph_call(vm, pc, a, c);
 }
 // The callee takes the place of the function that calls it, arguments become its first registers. What cannot do that is called
 // as usual: a RET follows.
-INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
-    u32 nargs = pc->b, nlocals = f->nlocals, old = (u32)(a - r), i = 0;
+INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f, u32 nargs) {
+    u32 nlocals = f->nlocals, old = (u32)(a - r), i = 0;
     if (UNLIKELY(r + f->nregs > vm->top)) return ph_grow(vm, pc, f->nregs);
     _Pragma("clang loop unroll(disable) vectorize(disable)")
     while (i < old && r[i].t < T_STR) i++;
@@ -686,7 +689,7 @@ INL int replace(Vm *vm, Value *r, Ins *pc, Value *a, Fn *f) {
     return 2;
 }
 OP(TCALL) {
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return replace(vm, r, pc, a, c->f->fn);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == pc->b)) return replace(vm, r, pc, a, c->f->fn, pc->b);
     return ph_call(vm, pc, a, c);
 }
 OP(RET) {
@@ -711,20 +714,22 @@ OP(RET) {
 // and jumps if it does not write $this.
 enum { REFS = 0x8000 };
 OP(CALLR) {
-    if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(vm, r, pc, a, c->f->fn);
+    if (LIKELY(c->t == T_FN && c->f->fn->exact == (REFS | pc->b) && c->f->fn->refs == (u64)a[1].i)) return enter(vm, r, pc, a, c->f->fn, pc->b);
     C_EASY((u64)a[1].i)
     return ph_call(vm, pc, a, c);
 }
 #define IS_REF(f, i) ((i) < 64 && (f)->refs >> (i) & 1)
+#define GIVEN_REF(fr, i) ((i) < (fr)->nargs && IS_REF((fr)->fn, i)) // a ref parameter that was not given is a variable like the others
 OP(RETR) { // like RET, but the ref parameters stay where the caller put them
     Fn *f = FRAME(r)->fn;
-    bool stays = IS_REF(f, a - r);
+    Frame *fr = FRAME(r);
+    bool stays = GIVEN_REF(fr, (size_t)(a - r));
     Value v = stays ? share(a) : *a;
     if (!stays) a->t = T_NULL;
     _Pragma("clang loop unroll(disable) vectorize(disable)")
-    for (u32 i = 0; i < f->nheld; i++) if (!IS_REF(f, i)) leave(vm, r + i);
-    Ins *ret = FRAME(r)->ret;
-    u32 delta = FRAME(r)->delta;
+    for (u32 i = 0; i < f->nheld; i++) if (!GIVEN_REF(fr, i)) leave(vm, r + i);
+    Ins *ret = fr->ret;
+    u32 delta = fr->delta;
     r[-2].i = v.i; r[-2].t = v.t;
     r[-1].t = T_NULL;
     vm->r = r - delta;

@@ -18,8 +18,8 @@ fn A.both(ref $other) { $this.n++; $other.n++; return $this.n + $other.n }
 $copy = $a
 $list = ["k": [$a, $a]]; $shared = $list
 $list.k[1].inc(5); $a.inc(); $a.inc(10)
-echo $a.n, $copy.n, " ", json($list), json($shared), "\n"
-try { $list.k[0].fail_after() } catch (Oops $e) { echo $e.message, " ", json($list), "\n" }
+echo $a.n, $copy.n, " ", json_encode($list), json_encode($shared), "\n"
+try { $list.k[0].fail_after() } catch (Oops $e) { echo $e.message, " ", json_encode($list), "\n" }
 $b = $a
 echo $a.both(ref $list.k[0]), " ", $a.n, " ", $list.k[0].n, " ", $b.n, "\n"
 echo A(["n": 7]).inc(), " ", type($list.k[1]), "\n"
@@ -28,9 +28,9 @@ echo A(["n": 7]).inc(), " ", type($list.k[1]), "\n"
 fn push(ref $l, $x) { $l[] = $x; return count($l) }
 fn twice(ref $l, $x) { push(ref $l, $x); push(ref $l, $x); if ($x == 3) throw error("Three", "no 3"); return $l }
 $l = [0]; $old = $l
-echo push(ref $l, 1), json(twice(ref $l, 2)), json($l), json($old), "\n"
-try { twice(ref $l, 3) } catch (Three $e) { echo json($l), "\n" }
-push(ref $new.a.b, "deep"); echo json($new), "\n"
+echo push(ref $l, 1), json_encode(twice(ref $l, 2)), json_encode($l), json_encode($old), "\n"
+try { twice(ref $l, 3) } catch (Three $e) { echo json_encode($l), "\n" }
+push(ref $new.a.b, "deep"); echo json_encode($new), "\n"
 $f = fn(ref $x) => $x++
 $n = 1; $f(ref $n); echo $n, "\n"
 foreach ([fn() => $f($n), fn() => strlen(ref $n), fn() => $n.nothing(), fn() => push(ref $n, 1)] as $g)
@@ -44,8 +44,8 @@ state $log = []
 fn hit($who) { $log[$who][] = ++$count; return $count }
 hit("x"); hit("y"); hit("x")
 $snapshot = $log; $log.x[0] = 0
-echo $count, " ", json($log), json($snapshot), " ", (fn() => $count + 1)(), "\n"
-push(ref $log.y, 9); echo json($log), "\n"
+echo $count, " ", json_encode($log), json_encode($snapshot), " ", (fn() => $count + 1)(), "\n"
+push(ref $log.y, 9); echo json_encode($log), "\n"
 
 // layouts
 memdef In { short a, b; }
@@ -53,18 +53,18 @@ memdef Out { char c; In in[2]; any v; double d; union { uint32_t u; uint8_t byte
 $o: Out = ["in": [[1, 2], ["b": 4]], "v": ["list": [1]], "d": "2.5"]
 $p = $o
 $o.v.list[] = 2; $o.in[1].a = -7; $o.u = 0x01020304; $o.in[0].b += 40; $o.v.list[0] ~= "!"
-echo json($o), "\n", json($p), "\n"
+echo json_encode($o), "\n", json_encode($p), "\n"
 echo $o == $p ? "eq" : "ne", " ", $o === $o ? "eq" : "ne", " ", $o.bytes[0], " ", count($o), " ", isset($o.nope) ? 1 : 0, "\n"
-unset($o.v, $o.in[0].a); echo json($o.v), json($o.in), "\n"
+unset($o.v, $o.in[0].a); echo json_encode($o.v), json_encode($o.in), "\n"
 $in = $o.in[1]; $in.b = 9; echo $o.in[1].b, $in.b, " ", type($in), "\n"
-$in.extra.deep = 1; $keep = $in; $in.extra.deep = 2; echo json($keep), json($in), "\n"
+$in.extra.deep = 1; $keep = $in; $in.extra.deep = 2; echo json_encode($keep), json_encode($in), "\n"
 try { $o.in[0] = $in } catch (Error $e) { echo $e.message, "\n" }
-$x: In = [5, 6]; $x = ["b": 1]; echo json($x)
+$x: In = [5, 6]; $x = ["b": 1]; echo json_encode($x)
 foreach (["text", ["a": 40000], [1, 2, "q": 1]] as $bad) try { $x = $bad } catch (Error $e) { echo " ", $e.message }
-echo " ", json($x), "\n"
+echo " ", json_encode($x), "\n"
 foreach ($x as $k: $v) echo $k, "=", $v, " "
 fn area($s: In) => $s.a * $s.b
 fn grow(ref $s: In) { $s.a++; $s.b++ }
-$plain = ["b": 3, "a": 2]; echo area($plain), area([4, 5]); grow(ref $x); echo json($x), "\n"
+$plain = ["b": 3, "a": 2]; echo area($plain), area([4, 5]); grow(ref $x); echo json_encode($x), "\n"
 memdef Plain { double x; }
 $lay: Plain = [1]; ob_start(); try { $lay.nope() } catch (Error $e) { $m = $e.message } ob_get_clean(); echo $m, "\n"

@@ -34,12 +34,12 @@ $before = $ps                                       // a copy, made at the first
 for ($step = 0; $step < 4; $step++)
     for ($i = 0; $i < count($ps); $i++) $ps[$i].pos.add($ps[$i].vel)
 foreach ($ps as $i: $p) echo $p.tag, " ", $before[$i].pos.text(), " -> ", $p.pos.text(), "\n"
-echo json($ps[2]), "\n"
+echo json_encode($ps[2]), "\n"
 
 $ps[0].bits.f = 1.0                                 // a union: the same bytes, read as an integer
 echo $ps[0].bits.i, "\n"
 
 $v.label = "home"                                   // an extra field, outside the layout
-echo json($v), "\n"
+echo json_encode($v), "\n"
 foreach ([fn() => $ps[0].color[0] = 300, fn() => $ps[0].pos.z = 1, fn() => $ps[9].mass = 1, fn() => $ps[0].tag = "too long a tag"] as $wrong)
     try { $wrong() } catch (Error $e) { echo $e.message, "\n" }

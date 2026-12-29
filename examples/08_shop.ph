@@ -46,4 +46,4 @@ echo "order ", checkout(ref $cart), ", now ", $cart.size(), " items\n"
 try { checkout(ref $cart) } catch (CartError $e) { echo $e.message, "; still a ", type($cart), "\n" }
 try { $saved.add($pen, 0) } catch (CartError $e) { echo $e.message, "; still ", $saved.size(), " items\n" }
 echo $cart is Printable ? "printable" : "-", " ", $book is Cart ? "cart" : "not a cart", "\n"
-echo json($orders[0].lines["p1"]), "\n"
+echo json_encode($orders[0].lines["p1"]), "\n"

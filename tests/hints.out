@@ -3,7 +3,7 @@
 ["12!","1.5!","1!",false,true,true,7,0,[1],{"x":1,"y":2},42,7,"8",false]
 TypeError: Int cannot be made from string
 TypeError: Int cannot be made from array
-Error: 1e+30 does not fit in Int
+Error: 1.0E+30 does not fit in Int
 TypeError: Str cannot be made from array
 TypeError: Array cannot be made from int
 TypeError: Int cannot be made from string
@@ -11,7 +11,7 @@ Int cannot be made from string 7
 66
 ["1",2]["3",4]
 -7495-3745
-26906977["1.1269067768566518e+19 does not fit in Int",105,7512711845711011840]
+26906977["1.1269067768566518E+19 does not fit in Int",105,7512711845711011840]
 244700
 [35880,23880,23880,35820,51840] 334 1237328
 [83417,0]

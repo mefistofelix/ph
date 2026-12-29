@@ -12,7 +12,7 @@ foreach ($all as $i: $a) foreach ($all as $j: $b) {
         if ($all[$i] === $all[$j]) $y[] = true; else $y[] = false
         if ($a ~ "" !== $c ~ "") $y[] = true; else $y[] = false
         $n++; if ($v[0]) $eq++; if ($v[2]) $id++
-        if ($v !== $x || $v !== $y || $v[0] === $v[1] || $v[2] === $v[3] || $v[2] !== ($i == $j)) { $bad++; echo json($a), " ", json($c), json([$v, $x, $y]), "\n" }
+        if ($v !== $x || $v !== $y || $v[0] === $v[1] || $v[2] === $v[3] || $v[2] !== ($i == $j)) { $bad++; echo json_encode($a), " ", json_encode($c), json_encode([$v, $x, $y]), "\n" }
     }
 }
 echo $n, " ", $eq, " ", $id, " ", $bad, "\n"

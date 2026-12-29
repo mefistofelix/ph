@@ -12,10 +12,10 @@ foreach ($visits as [$country, $n]) {
     $stats[$country]["list"][] = $n;
 }
 foreach ($stats as $country: $s) {
-    echo "{$country}: {$s["total"]} (" ~ join(",", $s["list"]) ~ ")\n";
+    echo "{$country}: {$s["total"]} (" ~ implode(",", $s["list"]) ~ ")\n";
 }
 // it: 7 (3,4)
 // fr: 1 (1)
 
 $mixed = [10, 20, "k": "v", 30];
-echo json($mixed), "\n";                                         // {"0":10,"1":20,"k":"v","2":30}
+echo json_encode($mixed), "\n";                                         // {"0":10,"1":20,"k":"v","2":30}

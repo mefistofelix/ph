@@ -216,6 +216,23 @@ static const char *int_text(i64 i, char buf[40], u32 *len) {
     *len = (u32)(buf + 40 - p);
     return p;
 }
+static const char *flt_text(double d, char buf[40], u32 *len) { // the shortest form that reads back as the same number: 0.0001, 1.0E-5, 1.0E+17
+    if (fabs(d) < 1e15 && d == (double)(i64)d && (d != 0 || !signbit(d))) return int_text((i64)d, buf, len);
+    char t[40], *p = buf;
+    for (int k = fabs(d) < 1e-300 ? 0 : 14; k < 17; k++) { snprintf(t, 40, "%.*e", k, d); if (strtod(t, NULL) == d) break; } // sign, a digit, a point, the others, e, the exponent
+    char *digit = t + (*t == '-'), *e = strchr(t, 'e'), *end = e;
+    int ex = atoi(e + 1);
+    if (digit[1] == '.') { digit[1] = *digit; digit++; }
+    while (end > digit + 1 && end[-1] == '0') end--;
+    int n = (int)(end - digit);
+    if (d < 0 || signbit(d)) *p++ = '-';
+    if (ex < -4 || ex >= 17) p += sprintf(p, "%c.%.*sE%+d", *digit, n > 1 ? n - 1 : 1, n > 1 ? digit + 1 : "0", ex);
+    else if (ex < 0) p += sprintf(p, "0.%.*s%.*s", -ex - 1, "0000", n, digit);
+    else if (n > ex + 1) p += sprintf(p, "%.*s.%.*s", ex + 1, digit, n - ex - 1, digit + ex + 1);
+    else p += sprintf(p, "%.*s%.*s", n, digit, ex + 1 - n, "0000000000000000");
+    *len = (u32)(p - buf);
+    return buf;
+}
 // Text of a value: scalars are written to buf, strings stay where they are.
 static const char *text(Value *v, char buf[40], u32 *len) {
     switch (v->t) {
@@ -225,11 +242,7 @@ static const char *text(Value *v, char buf[40], u32 *len) {
     case T_FLT:
         if (isnan(v->d)) { *len = 3; return "NAN"; }
         if (isinf(v->d)) { *len = v->d < 0 ? 4 : 3; return v->d < 0 ? "-INF" : "INF"; }
-        for (int p = 15; p <= 17; p++) { // the shortest form that reads back as the same number
-            *len = (u32)snprintf(buf, 40, "%.*g", p, v->d);
-            if (strtod(buf, NULL) == v->d) break;
-        }
-        return buf;
+        return flt_text(v->d, buf, len);
     case T_ARR: *len = 5; return "Array";
     case T_FN: *len = 8; return "Function";
     case T_MEM: *len = 6; return "Struct";
@@ -477,11 +490,11 @@ API int ph_throw(Vm *vm, Ins *pc, Value err) { // without pc it only leaves the 
             return 2;
         }
         Frame fr = *FRAME(r);
-        for (u32 i = 0; i < f->nregs; i++) if (!IS_REF(f, i)) { drop(vm, r[i]); r[i].t = T_NULL; }
+        for (u32 i = 0; i < f->nregs; i++) if (!GIVEN_REF(&fr, i)) { drop(vm, r[i]); r[i].t = T_NULL; }
         r[-1].t = r[-2].t = T_NULL;
         vm->r = r - fr.delta;
         if (fr.ret == &vm->halt) { vm->err = err; vm->failed = true; vm->pc = fr.ret; return 2; }
-        if (f->refs) { r[-2] = err; vm->raised = true; vm->pc = fr.ret; return 2; } // the caller takes them back, then LAND
+        if (f->refs & (fr.nargs < 64 ? (1ull << fr.nargs) - 1 : ~0ull)) { r[-2] = err; vm->raised = true; vm->pc = fr.ret; return 2; } // the caller takes them back, then LAND
         pc = fr.ret - 1;
         f = FRAME(vm->r)->fn;
     }
@@ -1026,7 +1039,7 @@ API int ph_closure(Vm *vm, Value *a, Value *proto) {
 }
 API int ph_isa(Vm *vm, Value *a, Value *err, Value *type) {
     Value *t = err->t == T_ARR ? arr_get(err->a, "type") : NULL;
-    return set_bool(vm, a, (!strcmp(type->s->s, "Error") && !error_is(err, "Cancelled")) || (t && t->t == T_STR && str_eq(t->s, type->s))); // who catches all the errors still ends when it is cancelled
+    return set_bool(vm, a, (!strcmp(type->s->s, "Error") && !error_is(err, "Cancelled") && !error_is(err, "Exit")) || (t && t->t == T_STR && str_eq(t->s, type->s))); // who catches all the errors still ends when it is cancelled, or at exit()
 }
 static Value n_type(Vm *vm, int n, Value *v);
 enum { MARGIN = 300 }; // after the top of a stack: call arguments always fit
@@ -1041,7 +1054,7 @@ API int ph_grow(Vm *vm, Ins *pc, u32 need) {
     vm->pc = pc;
     return 2;
 }
-static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs);
+static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs, u32 n);
 static int call_error(Vm *vm, Ins *pc, Value *a, Value err) { // the variables passed with ref go back first, see LAND
     if (pc->op != O_CALLR && pc->op != O_CALLR_K) return ph_throw(vm, pc, err);
     vm->raised = true;
@@ -1049,52 +1062,134 @@ static int call_error(Vm *vm, Ins *pc, Value *a, Value err) { // the variables p
 }
 static Value native_dry(Vm *vm, const Fn *f, int n, Value *v);
 static int co_leave(Vm *vm, Ins *pc, Value *a, u32 nargs);
+#define GAP ((Value){.t = T_UNDEF, .i = 1}) // an argument that is not there, before others that are: its default is needed
+static Clo *fn_called(Vm *vm, const char *name);
+static bool std_args(Vm *vm, Fn *f, u32 *n, Value *v);
+static void gather(Vm *vm, Fn *f, Value *v, u32 *n) { // fn f(...$x): what is left goes in an array
+    u32 last = f->nparams - 1u;
+    if (*n <= last) return; // it is the default, see function()
+    Arr *all = arr_make(vm, *n - last);
+    for (u32 i = last; i < *n; i++) { arr_push(vm, all, v[i]); v[i].t = T_NULL; }
+    v[last] = ARR(all);
+    *n = f->nparams;
+}
+static Value spread(Vm *vm, Fn *f, Value *v, Arr *args, u32 *n) { // f(...$args): the values where a call wants them, those with a name at their place. An error, or null
+    u32 used = 0, most = f->params ? f->nparams - f->more : 0;
+    Arr *rest = NULL;
+    Value err = NIL;
+    for (u32 i = 0; i < most; i++) v[i] = (Value){.t = T_UNDEF};
+    EACH(args, i, x) {
+        Value k = key_at(args, i);
+        u32 at = used;
+        if (k.t == T_STR) for (at = 0; at < most && strcmp(f->params[at].name, k.s->s);) at++;
+        if (k.t == T_INT) v[used++] = copy(*x);
+        else if (at < most && v[at].t == T_UNDEF) { v[at] = copy(*x); }
+        else if (at == most && f->more) { if (!rest) rest = arr_new(vm); arr_put(vm, rest, k.s->s, copy(*x)); }
+        else if (!err.t) err = at < most ? error_new(vm, "Error", "Named parameter $%s overwrites previous argument", k.s->s) : error_new(vm, "Error", "Unknown named parameter $%s", k.s->s);
+    }
+    for (u32 i = most; i > used && used <= most; i--) if (v[i - 1].t != T_UNDEF) used = i; // up to the last one that is there
+    for (u32 i = 0; i < most; i++) if (v[i].t == T_UNDEF) {
+        bool has = i < used && f->params[i].has;
+        if (i < used && !has && !err.t) err = error_new(vm, "ArgumentCountError", "%s(): Argument #%u ($%s) not passed", f->name, i + 1, f->params[i].name);
+        v[i] = has ? copy(f->params[i].def) : NIL;
+    }
+    if (rest) { // after those without a name
+        for (u32 i = used; i < most; i++) { if (!f->params[i].has && !err.t) err = error_new(vm, "ArgumentCountError", "%s(): Argument #%u ($%s) not passed", f->name, i + 1, f->params[i].name); v[i] = copy(f->params[i].def); }
+        Arr *all = arr_new(vm);
+        for (u32 i = most; i < used; i++) arr_push(vm, all, v[i]);
+        EACH(rest, i, x) arr_put(vm, all, key_at(rest, i).s->s, copy(*x));
+        drop(vm, ARR(rest));
+        v[most] = ARR(all);
+        used = most + 1;
+    }
+    *n = used;
+    return err;
+}
 API int ph_call(Vm *vm, Ins *pc, Value *a, Value *c) {
-    if (c->t != T_FN) return call_error(vm, pc, a, error_new(vm, "Error", "%s is not callable", type_names[c->t]));
-    Clo *clo = c->f;
-    Fn *f = clo->fn;
     u32 n = pc->b;
+    Value called = *c, args = NIL;
+    if (called.t == T_FN && called.f->fn == vm->apply) {
+        if (dry.on) { ph_clear(vm, a + 2, n); return set(vm, a, (Value){.t = T_UNDEF}); }
+        called = a[2]; args = a[3];
+        if (args.t != T_ARR) return call_error(vm, pc, a, error_new(vm, "Error", "Only arrays can be unpacked, %s given", type_names[args.t]));
+    }
+    if (called.t == T_STR) { // 'strtoupper'
+        Clo *f = fn_called(vm, called.s->s);
+        if (!f) return call_error(vm, pc, a, error_new(vm, "Error", "Call to undefined function %s()", called.s->s));
+        called = copy(FN(f));
+        if (args.t) set(vm, a + 2, called); else called.f->rc--;
+    }
+    if (called.t != T_FN) return call_error(vm, pc, a, error_new(vm, "Error", "%s is not callable", type_names[called.t]));
+    Clo *clo = called.f;
+    Fn *f = clo->fn;
     u64 refs = pc->op == O_CALLR || pc->op == O_CALLR_K ? (u64)a[1].i : 0;
-    if (f->c) return c_call(vm, pc, f, a, refs);
-    if (n < f->nmin || (f->native && n > f->nparams))
-        return call_error(vm, pc, a, error_new(vm, "ArgumentCountError", "%s(): %u arguments, expected %u", f->name, n, n < f->nmin ? f->nmin : f->nparams));
-    if (refs != f->refs) {
-        int i = __builtin_ctzll(refs ^ f->refs);
-        return call_error(vm, pc, a, error_new(vm, "ArgumentError", refs >> i & 1 ? "%s(): argument %d is not ref" : "%s(): argument %d must be passed with ref", f->name, i + 1));
+    bool loose = args.t == T_ARR; // the arguments are in registers that nobody else knows about: they are released here
+    if (loose) {
+        u32 need = args.a->count + f->nparams + 1;
+        if (a + 2 + need > vm->top) return ph_grow(vm, pc, need); // the call runs again
+        a[2].t = a[3].t = T_NULL;
+        Value err = spread(vm, f, a + 2, args.a, &n);
+        drop(vm, args);
+        if (err.t) { ph_clear(vm, a + 2, n > f->nparams ? n : f->nparams); drop(vm, called); return ph_throw(vm, pc, err); }
+    }
+    #define LOSE(...) do { Value err = error_new(vm, __VA_ARGS__); if (loose) { ph_clear(vm, a + 2, n); drop(vm, called); } return call_error(vm, pc, a, err); } while (0)
+    if (f->c) { int e = c_call(vm, pc, f, a, refs, n); if (loose) drop(vm, called); return e; }
+    u64 want = n < 64 ? f->refs & ((1ull << n) - 1) : f->refs;
+    if (f->params && f->native) for (u32 i = 0; i < n && i < 64; i++) if (a[2 + i].t == T_UNDEF && a[2 + i].i == 1) want &= ~(1ull << i);
+    if (refs != want) {
+        int i = __builtin_ctzll(refs ^ want);
+        LOSE("ArgumentError", refs >> i & 1 ? "%s(): argument %d is not ref" : "%s(): argument %d must be passed with ref", f->name, i + 1);
+    }
+    if (!f->params || !f->native) {
+        if (n < f->nmin || (f->native && n > f->nparams)) LOSE("ArgumentCountError", "%s(): %u arguments, expected %u", f->name, n, n < f->nmin ? f->nmin : f->nparams);
     }
     if (!f->native) {
-        if (n > f->nparams) ph_clear(vm, a + 2 + f->nparams, n - f->nparams);
-        if (a + 2 + f->nregs > vm->top) return ph_grow(vm, pc, f->nregs); // the call runs again
-        Value hold = copy(*c); // the variable it was in may go
-        int e = base_op[pc->op] == O_TCALL ? replace(vm, vm->r, pc, a, f) : enter(vm, vm->r, pc, a, f);
+        if (a + 2 + f->nregs > vm->top && !loose) return ph_grow(vm, pc, f->nregs);
+        if (f->more) gather(vm, f, a + 2, &n);
+        if (n > f->nparams) { ph_clear(vm, a + 2 + f->nparams, n - f->nparams); n = f->nparams; }
+        if (a + 2 + f->nregs > vm->top) { // the instruction cannot run again
+            u32 at = (u32)(a - vm->r);
+            ph_grow(vm, pc, f->nregs);
+            a = vm->r + at;
+        }
+        if (!loose) copy(called); // the variable it was in may go
+        int e = base_op[pc->op] == O_TCALL ? replace(vm, vm->r, pc, a, f, n) : enter(vm, vm->r, pc, a, f, n);
         for (u32 i = 0; i < f->ncap; i++) set(vm, vm->r + f->cap[i].to, copy(clo->cap[i]));
-        drop(vm, hold);
+        drop(vm, called);
         return e;
     }
     if (f->native != n_type) for (u32 i = 0; i < n; i++) if (a[2 + i].t == T_MEM) set(vm, a + 2 + i, ARR(mem_arr(vm, a[2 + i].m)));
+    if (f->params && !std_args(vm, f, &n, a + 2)) {
+        for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) ph_clear(vm, a + 2 + i, 1);
+        if (loose) drop(vm, called);
+        Value err = vm->err;
+        vm->err = NIL;
+        return call_error(vm, pc, a, err);
+    }
     if (clo->n) a[2 + n] = clo->cap[0]; // a number
     Value v = dry.on ? native_dry(vm, f, (int)n, a + 2) : f->native(vm, (int)n, a + 2);
+    if (loose) drop(vm, called);
     if (UNLIKELY(vm->failed)) {
         bool waits = vm->failed != true;
         vm->failed = 0;
         if (waits) return co_leave(vm, pc, a, n);
-        ph_clear(vm, a + 2, n);
-        return ph_throw(vm, pc, v);
+        Value *m = f->params && v.t == T_ARR ? arr_get(v.a, "message") : NULL;
+        if (m && m->t == T_STR && !strncmp(m->s->s, "()", 2)) { Str *s = str_lit(vm, f->name).s; set(vm, m, STR(str_add(vm, s, m->s->s, m->s->len))); } // see stdlib.c
+        for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) ph_clear(vm, a + 2 + i, 1);
+        return call_error(vm, pc, a, v);
     }
-    ph_clear(vm, a + 2, n);
+    if (LIKELY(!refs)) ph_clear(vm, a + 2, n);
+    else for (u32 i = 0; i < n; i++) if (!(refs >> i & 1)) ph_clear(vm, a + 2 + i, 1);
     return set(vm, a, v);
+    #undef LOSE
 }
 
-// ---------------------------------------------------------------------------- native functions
-
-// Returns an error from a native function.
+// A native function fails with RAISE: the value it returns is the error to throw.
 #define RAISE(type, ...) return vm->failed = true, error_new(vm, type, __VA_ARGS__)
 #define NEED(i, T) if (v[i].t != T) RAISE("TypeError", "%s(): argument %d: expected %s, got %s", \
     __func__ + 2, i + 1, type_names[T], type_names[v[i].t])
 #define NATIVE(name) static Value n_##name(Vm *vm, int n, Value *v)
 
-NATIVE(count) { NEED(0, T_ARR); return INT(v[0].a->count); }
-NATIVE(strlen) { char b[40]; u32 len; text(v, b, &len); return INT(len); }
 NATIVE(type) { return str_lit(vm, type_of(v) ? type_of(v)->name : type_names[v[0].t]); }
 #if defined PH_IRDEBUG && defined _WIN32
 static void ir_mark(void);
@@ -1102,101 +1197,20 @@ static void ir_mark(void);
 #define ir_mark()
 #endif
 NATIVE(clock) { ir_mark(); struct timespec t; timespec_get(&t, TIME_UTC); return FLT((double)t.tv_sec + t.tv_nsec / 1e9); }
-NATIVE(keys) { NEED(0, T_ARR); Arr *a = arr_new(vm); EACH(v[0].a, i, x) arr_push(vm, a, copy(key_at(v[0].a, i))); return ARR(a); }
-NATIVE(values) { NEED(0, T_ARR); Arr *a = arr_new(vm); EACH(v[0].a, i, x) arr_push(vm, a, copy(*x)); return ARR(a); }
-NATIVE(range) {
-    NEED(0, T_INT); NEED(1, T_INT);
+NATIVE(apply) { return NIL; } // see ph_call
+NATIVE(array) { // (array)$x
+    if (v->t == T_ARR) return copy(*v);
     Arr *a = arr_new(vm);
-    int step = v[0].i <= v[1].i ? 1 : -1;
-    for (i64 i = v[0].i;; i += step) { arr_push(vm, a, INT(i)); if (i == v[1].i) break; }
+    if (v->t != T_NULL) arr_push(vm, a, copy(*v));
     return ARR(a);
 }
-NATIVE(join) {
-    NEED(0, T_STR); NEED(1, T_ARR);
-    Str *s = str_new(vm, "", 0);
-    char b[40]; u32 len; bool first = true;
-    EACH(v[1].a, i, x) {
-        if (!first) s = str_add(vm, s, v[0].s->s, v[0].s->len);
-        const char *t = text(x, b, &len);
-        s = str_add(vm, s, t, len);
-        first = false;
-    }
-    return STR(s);
-}
-NATIVE(html) {
-    char b[40]; u32 len;
-    const char *t = text(v, b, &len);
-    Str *s = str_new(vm, "", 0);
-    for (u32 i = 0; i < len; i++) {
-        const char *e = t[i] == '&' ? "&amp;" : t[i] == '<' ? "&lt;" : t[i] == '>' ? "&gt;"
-                      : t[i] == '"' ? "&quot;" : t[i] == '\'' ? "&#39;" : NULL;
-        s = str_add(vm, s, e ? e : t + i, e ? strlen(e) : 1);
-    }
-    return STR(s);
-}
-static Str *json(Vm *vm, Str *s, Value *v) {
-    char b[40]; u32 len;
-    if (v->t == T_MEM) {
-        Value a = ARR(mem_arr(vm, v->m));
-        s = json(vm, s, &a);
-        drop(vm, a);
-        return s;
-    }
-    if (v->t == T_NULL || v->t == T_BOOL) {
-        const char *t = v->t == T_NULL ? "null" : v->i ? "true" : "false";
-        return str_add(vm, s, t, strlen(t));
-    }
-    if (v->t == T_ARR) {
-        bool list = true, first = true;
-        u32 at = 0;
-        EACH(v->a, i, x) { Value k = key_at(v->a, i); list &= k.t == T_INT && k.i == at++; }
-        s = str_add(vm, s, list ? "[" : "{", 1);
-        EACH(v->a, i, x) {
-            if (!first) s = str_add(vm, s, ",", 1);
-            first = false;
-            if (!list) {
-                Value k = key_at(v->a, i), t = STR(to_str(vm, &k));
-                s = str_add(vm, json(vm, s, &t), ":", 1);
-                drop(vm, t);
-            }
-            s = json(vm, s, x);
-        }
-        return str_add(vm, s, list ? "]" : "}", 1);
-    }
-    const char *t = text(v, b, &len);
-    if (v->t == T_INT || (v->t == T_FLT && isfinite(v->d))) return str_add(vm, s, t, len);
-    if (v->t == T_FLT) return str_add(vm, s, "null", 4);
-    s = str_add(vm, s, "\"", 1);
-    for (u32 i = 0; i < len; i++) {
-        u8 c = (u8)t[i];
-        const char *at = c < 32 || c == '"' || c == '\\' ? strchr("\"\"\\\\\nn\rr\tt", c) : NULL;
-        char e[8];
-        if (c && at) { e[0] = '\\'; e[1] = at[1]; s = str_add(vm, s, e, 2); }
-        else if (c < 32) { snprintf(e, 8, "\\u%04x", c); s = str_add(vm, s, e, 6); }
-        else s = str_add(vm, s, t + i, 1);
-    }
-    return str_add(vm, s, "\"", 1);
-}
-NATIVE(json) { return STR(json(vm, str_new(vm, "", 0), v)); }
+NATIVE(throw) { vm->failed = true; return copy(v[0]); } // throw in an expression
+NATIVE(unmatched) { char b[40]; u32 len; const char *s = v->t == T_STR ? "" : text(v, b, &len); if (v->t == T_STR) s = v->s->s, len = v->s->len; RAISE("UnhandledMatchError", v->t == T_STR ? "Unhandled match case '%.*s'" : v->t >= T_ARR ? "Unhandled match case of type %.*s" : "Unhandled match case %.*s", (int)len, s); }
 NATIVE(error) {
     Value t = STR(to_str(vm, v)), m = STR(to_str(vm, v + 1));
     Value e = error_new(vm, t.s->s, "%s", m.s->s);
     drop(vm, t); drop(vm, m);
     return e;
-}
-NATIVE(ob_start) {
-    vm->out = out_new(vm, vm->out);
-    return NIL;
-}
-NATIVE(ob_get_clean) {
-    Echo *o = vm->out;
-    if (!o->up) return NIL;
-    Str *s = o->s;
-    o->s = str_new(vm, "", 0);
-    vm->out = o->up;
-    vm->out->rc++;
-    out_drop(vm, o);
-    return STR(s);
 }
 // ------------------------------------------------------------------------------ calls to C
 
@@ -1371,9 +1385,8 @@ static int c_over(Vm *vm, Ccall *k, bool ok) { // the second half: C has returne
     r = vm->err; vm->err = NIL;
     return call_error(vm, pc, a, r);
 }
-static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs) {
+static int c_call(Vm *vm, Ins *pc, Fn *f, Value *a, u64 refs, u32 n) {
     Value *v = a + 2;
-    u32 n = pc->b;
     if (c_easy(vm, a, f->c, n, refs)) return 0;
     Csig *c = f->c->sig;
     if (n && v->t == T_UNDEF) { v++; n--; refs >>= 1; a->t = T_NULL; } // called as a field: see METHOD
@@ -1611,10 +1624,12 @@ static void task_drop(Vm *vm, Task *t) { // the last copy of its value is gone
     t->handle = NULL;
     if (t->ended) task_left(vm, t); else if (!t->co) task_free(vm, t);
 }
+static void task_cancel(Vm *vm, Task *t);
 static void task_end(Vm *vm, Task *t, Value v, bool failed) {
     t->ended = true;
     if (t->outside) vm->outside--;
     if (failed && t->cancelled && error_is(&v, "Cancelled")) { drop(vm, v); v = error_new(vm, "Error", "the task was cancelled"); t->seen = true; }
+    if (failed && error_is(&v, "Exit")) { t->seen = true; for (u32 i = 0; i < vm->ntasks; i++) if (vm->tasks[i].t && vm->tasks[i].t != t) task_cancel(vm, vm->tasks[i].t); } // all the others too
     t->value = v; t->failed = failed;
     for (Task *w = t->waiters, *next; w; w = next) { next = w->next; t->seen = true; wake(vm, w, copy(v), failed); }
     t->waiters = NULL;
@@ -1789,6 +1804,11 @@ static Task *co_call(Vm *vm, Clo *f, u32 n, Value *v, Box *globals, Echo *out) {
     Task *t = co_new(vm, f, 64, globals, out);
     u32 most = n < f->fn->nparams ? n : f->fn->nparams;
     for (u32 i = 0; i < most; i++) t->r[i] = copy(v[i]);
+    if (f->fn->more && most == f->fn->nparams) { // the last one takes all that is left
+        Arr *all = arr_new(vm);
+        for (u32 i = most - 1; i < n; i++) arr_push(vm, all, copy(v[i]));
+        set(vm, t->r + most - 1, ARR(all));
+    }
     FRAME(t->r)->nargs = most;
     return t;
 }
@@ -2171,11 +2191,11 @@ static void ph_loop(Vm *vm) { // until no coroutine is left
 static Value n_lib(Vm *vm, int n, Value *v), n_cstr(Vm *vm, int n, Value *v), n_cget(Vm *vm, int n, Value *v), n_cput(Vm *vm, int n, Value *v), n_runth(Vm *vm, int n, Value *v);
 static const PhDef natives[] = {
 #define N(name, min, max, gives, pure) {#name, n_##name, min, max, gives, pure}
-    N(count, 1, 1, T_INT, true), N(strlen, 1, 1, T_INT, true), N(type, 1, 1, T_STR, true), N(clock, 0, 0, T_FLT, false), N(keys, 1, 1, T_UNDEF, true),
-    N(values, 1, 1, T_UNDEF, true), N(range, 2, 2, T_UNDEF, true), N(lib, 2, 2, T_UNDEF, true), N(cstr, 1, 2, T_STR, false), N(cget, 2, 2, T_UNDEF, false), N(cput, 2, 3, T_NULL, false), N(join, 2, 2, T_STR, true), N(html, 1, 1, T_STR, true),
-    N(json, 1, 1, T_STR, true), N(error, 2, 2, T_UNDEF, true), N(ob_start, 0, 0, T_NULL, false), N(ob_get_clean, 0, 0, T_STR, false),
+    N(type, 1, 1, T_STR, true), N(clock, 0, 0, T_FLT, false), N(lib, 2, 2, T_UNDEF, true),
+    N(cstr, 1, 2, T_STR, false), N(cget, 2, 2, T_UNDEF, false), N(cput, 2, 3, T_NULL, false), N(error, 2, 2, T_UNDEF, true),
     {"{runco}", n_runco, 2, 3, T_UNDEF, false}, {"{runth}", n_runth, 1, 1, T_FN, true}, N(sleep, 1, 1, T_NULL, false), N(promise, 0, 0, T_UNDEF, false), {"Function.wait", n_task_wait, 1, 2, T_UNDEF, false},
     {"Function.cancel", n_task_cancel, 1, 1, T_NULL, false}, {"{task}", n_task, 0, 0, T_UNDEF, false}, {"{done}", n_done, 0, 1, T_NULL, false}, {"loop.add", n_loop_add, 1, 1, T_NULL, false},
+    {"{apply}", n_apply, 2, 2, T_UNDEF, false}, {"{array}", n_array, 1, 1, T_UNDEF, true}, {"{throw}", n_throw, 1, 1, T_NULL, true}, {"{unmatched}", n_unmatched, 1, 1, T_NULL, true},
 };
 static Value native_dry(Vm *vm, const Fn *f, int n, Value *v) { // what a native function would give
     bool run = f->pure;
@@ -2190,12 +2210,13 @@ static Value native_dry(Vm *vm, const Fn *f, int n, Value *v) { // what a native
 static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none; } // in a dry run, all the functions of C
 // Functions that call ph code are written in ph: no C frame in between.
 static const char prelude[] =
-    "fn array_map($f, $a) { $r = []; foreach ($a as $k: $v) $r[$k] = $f($v); return $r }\n"
-    "fn array_filter($a, $f) { $r = []; foreach ($a as $k: $v) if ($f($v)) $r[$k] = $v; return $r }\n"
-    "fn array_reduce($a, $f, $r = null) { foreach ($a as $v) $r = $f($r, $v); return $r }\n"
     "fn suspend($f) { $p = promise(); $f($p[1]); return $p[0].wait() }\n"; // until $f, or who it gives its argument to, calls it
 
 static Value *names_get(Type *t, const char *name) { return arr_get(t->names.a, name); }
+typedef struct { const char *name; Value v; const char *text; } StdConst;
+static const StdConst *std_const(const char *name, size_t n);
+static Value std_value(Vm *vm, const StdConst *c);
+static Value *std_get(Vm *vm, const char *name); // of the library, or NULL
 static Clo *function_value(Vm *vm, Fn *f) { // freed with the VM: its counter never gets to zero
     Clo *clo = keep(vm, sizeof(Clo));
     *clo = (Clo){.rc = 1u << 30, .fn = f};
@@ -2213,14 +2234,14 @@ static Fn *fn_new(Vm *vm, const char *name, const char *file) {
 
 typedef struct Node Node;
 enum { N_LIT, N_VAR, N_REG, N_ARR, N_IDX, N_BIN, N_NOT, N_ASSIGN, N_INC, N_AND, N_OR, N_COAL, N_TERN, N_CALL, N_FN, N_ISSET,
-       N_STATE, N_IS, N_UNIT, S_AS, S_EXPR, S_ECHO, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_RETURN, S_BREAK, S_CONTINUE, S_BLOCK, S_TRY, S_THROW, S_UNSET };
+       N_STATE, N_IS, N_UNIT, S_AS, S_EXPR, S_ECHO, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_RETURN, S_BREAK, S_CONTINUE, S_BLOCK, S_TRY, S_THROW, S_UNSET, S_SWITCH, N_MATCH, N_NAMED };
 // Children in a, b, c, d; lists linked by next. op: operation, variable slot or another integer.
 struct Node { u8 kind; bool post; int op; u32 line; Node *a, *b, *c, *d, *next; Value v; Fn *fn; const char *name; };
 
 typedef struct Scope { // function being parsed
     struct Scope *up;
     Fn *fn;
-    struct { const char *name; u32 line; bool assigned; Type *type; } *vars; u32 nvars; // type: declared with $x: T
+    struct { const char *name; u32 line; bool assigned, optional; Type *type; } *vars; u32 nvars; // type: declared with $x: T
     bool method, writes;     // $this is the first parameter; it is modified
 } Scope;
 // A file, loaded once. Its variables come from whoever includes it, as an array in register 0.
@@ -2245,7 +2266,7 @@ typedef struct {
     int nest;                             // blocks around the current statement
     bool fixed, ctype;                    // the C type just read is const; a field is being read, which can be a number
     int header, pack, pushed;             // reading a C header (2: an #if); #pragma pack
-    Todo *todo; u32 ntodo;
+    Todo *todo; u32 ntodo, nhidden;
     Str **texts; u32 ntexts;              // those of the nodes, released at the end even after an error
     Chunk *mem;
     jmp_buf fail;
@@ -2317,7 +2338,15 @@ static void next(Parser *p) {
     }
     if (is_digit(c) || (c == '.' && s + 1 < end && is_digit(s[1]))) {
         char buf[64]; u32 n = 0;
-        bool hex = c == '0' && s + 1 < end && (s[1] | 32) == 'x', flt = false;
+        char kind = c == '0' && s + 1 < end ? s[1] | 32 : 0;
+        if (kind == 'b' || kind == 'o') {
+            u64 v = 0; u32 bits = kind == 'b' ? 1 : 3;
+            for (s += 2; s < end && (*s == '_' || (*s >= '0' && *s < '0' + (1 << bits))); s++) if (*s != '_') { if (v >> (64 - bits)) break; v = v << bits | (u32)(*s - '0'); n++; }
+            if (!n || (s < end && (is_name(*s) || is_digit(*s)))) fail(p, p->line, "invalid number");
+            p->lit = INT((i64)v); p->tok = T_LIT; p->len = (u32)(s - p->at); p->pos = s;
+            return;
+        }
+        bool hex = kind == 'x', flt = false;
         for (; s < end && n < 63; s++) {
             bool exp = !hex && n && (buf[n - 1] | 32) == 'e' && (*s == '+' || *s == '-');
             if (*s == '_') continue;
@@ -2329,6 +2358,7 @@ static void next(Parser *p) {
         }
         buf[n] = 0;
         if (n == 63 || (s < end && is_name(*s))) fail(p, p->line, "invalid number");
+        if (n > 1 && !hex && !flt && *buf == '0') fail(p, p->line, "in base 8 numbers begin with 0o: 0o%s", buf + 1);
         Str *t = str_new(p->vm, buf, n);
         bool ok = hex ? n > 2 : str_num(t, &p->lit) == 2;
         drop(p->vm, STR(t));
@@ -2338,6 +2368,7 @@ static void next(Parser *p) {
         return;
     }
     if (c == '"' || c == '\'') { p->tok = T_QUOTE; p->len = 1; p->pos = s + 1; return; }
+    if (end - s > 3 && !memcmp(s, "<<<", 3)) { p->tok = T_QUOTE; p->len = 3; p->pos = s + 3; return; }
     static const char *const ops[] = {"===", "!==", "<=>", "**=", ("?" "?="), "...", "<<=", ">>=", "~/=", "~/", "==", "!=", "<=", ">=", "&&", "||",
         "??", "=>", "++", "--", "+=", "-=", "*=", "/=", "~=", "%=", "**", "<<", ">>", "&=", "|=", "^="};
     p->tok = c; p->len = 1;
@@ -2459,6 +2490,7 @@ static Value *find(Parser *p, const char *name) { // A.B.c, from the names of th
         memcpy(part, name, n);
         Value *v = in ? names_get(in, part) : names_get(p->unit->names, part);
         if (!v && !in) v = names_get(p->vm->root, part);
+        if (!v && !in && !name[n]) v = std_get(p->vm, part);
         if (!v || !name[n]) return v;
         if (!(in = as_type(v))) return NULL;
         name += n + 1;
@@ -3293,8 +3325,9 @@ static Node *function(Parser *p, const char *name, bool closure, bool method) {
     expect(p, '(');
     if (method) { local(p, "this", 4); s.vars[0].assigned = true; s.fn->nparams = s.fn->nmin = 1; }
     while (p->tok != ')') {
-        bool ref = eat_word(p, "ref");
+        bool ref = eat_word(p, "ref"), more = eat(p, C3('.', '.', '.'));
         if (p->tok != T_VAR) unexpected(p, "a variable");
+        if (s.fn->more) fail(p, p->tline, "nothing goes after the parameter with ...");
         Node *v = node(p, N_VAR, NULL, NULL);
         if (local_find(&s, p->at, p->len) >= 0) fail(p, v->line, "duplicate parameter");
         v->op = local(p, p->at, p->len);
@@ -3304,9 +3337,11 @@ static Node *function(Parser *p, const char *name, bool closure, bool method) {
         if (ref && v->op >= 64) fail(p, v->line, "too many parameters before a ref one");
         if (ref) s.fn->refs |= 1ull << v->op;
         if (eat(p, ':')) s.vars[v->op].type = type_name(p);
-        if (!ref && eat(p, '=')) {
-            optional = true;
-            Node *d = node(p, N_ASSIGN, v, expr(p, 0));
+        if (more && (ref || s.vars[v->op].type)) fail(p, v->line, "a parameter with ... is an array: it has no type, and is not ref");
+        s.fn->more = more;
+        if (more || eat(p, '=')) {
+            optional = s.vars[v->op].optional = true;
+            Node *d = node(p, N_ASSIGN, v, more ? node(p, N_ARR, NULL, NULL) : expr(p, 0));
             d->post = true; // default value
             Node *st = node(p, S_EXPR, d, NULL);
             *tail = st; tail = &st->next;
@@ -3317,6 +3352,8 @@ static Node *function(Parser *p, const char *name, bool closure, bool method) {
         if (!eat(p, ',')) break;
     }
     expect(p, ')');
+    s.fn->params = keep(p->vm, (s.fn->nparams + 1) * sizeof(Param));
+    for (u32 i = 0; i < s.fn->nparams; i++) s.fn->params[i] = (Param){.name = strcpy(keep(p->vm, strlen(s.vars[i].name) + 1), s.vars[i].name), .has = s.vars[i].optional, .def = GAP};
     if (eat(p, ':')) s.fn->ret = type_name(p);
     p->depth = depth;
     s.writes = false;
@@ -3363,14 +3400,41 @@ static Node *binary(Parser *p, int op, Node *a, Node *b) { Node *n = node(p, N_B
 
 static Node *quoted(Parser *p) { // the current token is the quote; reads up to the closing one and advances
     char q = *p->at;
-    const char *s = p->pos;
-    u32 line = p->tline;
+    const char *s = p->pos, *stop = NULL, *after_stop = NULL;
+    u32 line = p->tline, indent = 0;
+    if (q == '<') { // <<<END, or <<<'END' for text as it is. It goes on until a line that starts with END: the spaces before it are taken away from every line
+        while (*s == ' ') s++;
+        char k = *s == '"' || *s == '\'' ? *s++ : 0;
+        const char *name = s;
+        while (s < p->end && (is_name(*s) || is_digit(*s))) s++;
+        size_t n = (size_t)(s - name);
+        if (!n || (k && *s++ != k)) fail(p, line, "<<< needs a name");
+        if (*s == '\r') s++;
+        if (s >= p->end || *s != '\n') fail(p, line, "after <<<%.*s goes a new line", (int)n, name);
+        for (const char *l = s; !stop; l = strchr(l + 1, '\n')) {
+            if (!l || l >= p->end) fail(p, line, "%.*s is missing at the end of the text", (int)n, name);
+            const char *e = l + 1 + strspn(l + 1, " \t");
+            if ((size_t)(p->end - e) < n || memcmp(e, name, n) || is_name(e[n]) || is_digit(e[n])) continue;
+            indent = (u32)(e - l - 1); after_stop = e + n;
+            stop = l == s ? s + 1 : l[-1] == '\r' ? l - 1 : l;
+        }
+        p->line++; s++;
+        q = k == '\'' ? 0 : '"';
+        if (s < stop) for (u32 i = 0; i < indent && (*s == ' ' || *s == '\t'); i++) s++;
+    }
     Str *part = str_new(p->vm, "", 0);
     Node *n = NULL;
     for (;; s++) {
         if (s >= p->end) { drop(p->vm, STR(part)); fail(p, line, "unterminated string"); }
-        if (*s == q) break;
-        if (*s == '\n') p->line++;
+        if (stop ? s >= stop : *s == q) break;
+        if (*s == '\n') {
+            p->line++;
+            if (stop) {
+                part = str_add(p->vm, part, s, 1);
+                for (u32 i = 0; i < indent && (s[1] == ' ' || s[1] == '\t'); i++) s++;
+                continue;
+            }
+        }
         bool var = q == '"' && *s == '$' && s + 1 < p->end && is_name(s[1]);
         if (var || (q == '"' && *s == '{' && s + 1 < p->end && s[1] == '$')) {
             Node *text = literal(p, STR(part));
@@ -3397,7 +3461,8 @@ static Node *quoted(Parser *p) { // the current token is the quote; reads up to 
         char c = *s;
         if (c == '\\' && s + 1 < p->end) {
             char e = s[1];
-            if (e == q || e == '\\') { c = e; s++; }
+            if (stop && (!q || e == q)) {} // here quotes are like the others
+            else if (e == q || e == '\\') { c = e; s++; }
             else if (q == '"') switch (e) {
                 case 'n': c = '\n'; s++; break;
                 case 'r': c = '\r'; s++; break;
@@ -3409,24 +3474,45 @@ static Node *quoted(Parser *p) { // the current token is the quote; reads up to 
         }
         part = str_add(p->vm, part, &c, 1);
     }
-    p->pos = s + 1;
+    if (stop && stop < after_stop) p->line += *stop == '\n' || *stop == '\r';
+    p->pos = stop ? after_stop : s + 1;
     next(p);
     Node *text = literal(p, STR(part));
     return n ? binary(p, O_CONCAT, n, text) : text;
+}
+static Node *joined(Parser *p, Node *n) { // [...$a, 1, 2]: array_merge($a, [1, 2])
+    bool any = false;
+    for (Node *it = n->a; it; it = it->next) any |= it->post;
+    if (!any) return n;
+    Node *c = node(p, N_CALL, NULL, NULL), **tail = &c->b, *into = NULL, *next;
+    c->name = "array_merge"; c->post = true;
+    for (Node *it = n->a; it; it = next) {
+        next = it->next;
+        it->next = NULL;
+        if (!it->post && into) { into->next = it; into = it; continue; }
+        Node *arg = *tail = node(p, S_EXPR, it->post ? it->b : node(p, N_ARR, it, NULL), NULL);
+        into = it->post ? NULL : it;
+        tail = &arg->next;
+        c->op++;
+    }
+    return c;
 }
 static Node *array(Parser *p) {
     Node *n = node(p, N_ARR, NULL, NULL), **tail = &n->a;
     p->depth++;
     next(p);
     while (p->tok != ']') {
+        bool all = eat(p, C3('.', '.', '.'));
         Node *item = node(p, N_ARR, NULL, expr(p, 0)); // a key, b value
+        item->post = all;
         if (eat(p, ':')) { item->a = item->b; item->b = expr(p, 0); }
+        if (all && item->a) unexpected(p, ", or ]");
         *tail = item; tail = &item->next;
         if (!eat(p, ',')) break;
     }
     p->depth--;
     expect(p, ']');
-    return n;
+    return joined(p, n);
 }
 static Node *include(Parser *p, bool loose);
 static Node *paren(Parser *p) { // ( expression )
@@ -3465,6 +3551,57 @@ static Node *runth(Parser *p) { // the call that follows, on another thread: $c.
     n->a = f; n->c = NULL; n->name = NULL;
     return n;
 }
+static Node *call_of(Parser *p, const char *name, Node *arg) {
+    Node *n = node(p, N_CALL, literal(p, copy(*names_get(p->vm->root, name))), arg ? node(p, S_EXPR, arg, NULL) : NULL);
+    n->post = true; n->op = !!arg;
+    return n;
+}
+static Node *hidden(Parser *p) { // a variable that has no name
+    char *name = alloc(p, 16);
+    Node *n = node(p, N_VAR, NULL, NULL);
+    n->op = local(p, name, (u32)snprintf(name, 16, "=%u", p->nhidden++));
+    p->scope->vars[n->op].assigned = true;
+    return n;
+}
+static bool calm(Node *n);
+static bool yes_or_no(Node *n) { return n->kind == N_NOT || n->kind == N_AND || n->kind == N_OR || n->kind == N_ISSET || n->kind == N_IS || (n->kind == N_BIN && n->op >= O_EQ && n->op <= O_GE); }
+static Node *match(Parser *p) { // match ($x) { 1, 2 => "a", default => "b" } is $x === 1 || $x === 2 ? "a" : "b"
+    Node *on = paren(p), *first = NULL, **tail = &first, *other = NULL, *n = node(p, N_MATCH, NULL, NULL);
+    bool plain = true, direct = on->kind == N_LIT && on->v.t == T_BOOL && on->v.i; // direct: match (true)
+    p->depth++;
+    expect(p, '{');
+    while (p->tok != '}') { // an arm: b, or'ed, are the values, c the result
+        Node *arm = node(p, N_TERN, NULL, NULL), **values = &arm->d;
+        if (is(p, "default") && !other) { next(p); eat(p, ','); other = arm; }
+        else do {
+            if (p->tok == C2('=', '>')) break;
+            *values = node(p, S_EXPR, expr(p, 0), NULL);
+            plain &= calm((*values)->a);
+            values = &(*values)->next;
+        } while (eat(p, ','));
+        expect(p, C2('=', '>'));
+        arm->b = expr(p, 0);
+        if (other != arm) { *tail = arm; tail = &arm->next; }
+        if (!eat(p, ',')) break;
+    }
+    p->depth--;
+    expect(p, '}');
+    Node *x = on;
+    if (on->kind != N_LIT && !(on->kind == N_VAR && plain)) { x = hidden(p); n->a = node(p, N_ASSIGN, x, on); }
+    Node *turned = NULL, *chain = other ? other->b : call_of(p, "{unmatched}", x), *next;
+    for (Node *arm = first; arm; arm = next) { next = arm->next; arm->next = turned; turned = arm; }
+    for (Node *arm = turned; arm; arm = next) {
+        next = arm->next;
+        for (Node *v = arm->d; v; v = v->next) {
+            Node *test = direct && yes_or_no(v->a) ? v->a : binary(p, O_ID, x, v->a);
+            arm->a = arm->a ? fold(p, node(p, N_OR, arm->a, test)) : test;
+        }
+        arm->c = chain; arm->d = arm->next = NULL;
+        chain = arm->a ? arm : chain;
+    }
+    n->b = chain;
+    return n->a ? n : chain;
+}
 static Node *primary(Parser *p) {
     Node *n;
     if (p->tok == T_VAR) return variable(p);
@@ -3480,6 +3617,8 @@ static Node *primary(Parser *p) {
     if (eat_word(p, "include")) return include(p, true);
     if (eat_word(p, "runco")) return runco(p);
     if (eat_word(p, "runth")) return runth(p);
+    if (is(p, "match") && ahead(p, '(')) { next(p); return match(p); }
+    if (eat_word(p, "throw")) return call_of(p, "{throw}", expr(p, 1));
     if (is(p, "isset") || is(p, "empty")) {
         bool isset = is(p, "isset");
         next(p);
@@ -3493,7 +3632,8 @@ static Node *primary(Parser *p) {
         sprintf(whole, "%s.%s", n->name, part);
         n->name = whole;
     }
-    if (p->tok != '(') { // a constant of a header, the header itself for lib(), or a type for cget()
+    if ((p->tok != '(' || (p->nl && !p->depth)) && (!strcmp(n->name, "exit") || !strcmp(n->name, "die"))) { n->post = true; return n; }
+    if (p->tok != '(') { // a constant, the header itself for lib(), or a type for cget()
         const char *dot = strrchr(n->name, '.');
         char *key = alloc(p, strlen(n->name) + 2);
         size_t at = dot ? (size_t)(dot - n->name) + 1 : 0;
@@ -3502,6 +3642,8 @@ static Node *primary(Parser *p) {
         strcpy(key + at + 1, n->name + at);
         Value *v = find(p, key);
         if (v) return literal(p, copy(*v));
+        const StdConst *c = std_const(n->name, strlen(n->name));
+        if (c) return literal(p, std_value(p->vm, c));
         Type *t = as_type(find(p, n->name));
         if (t && (t->kind == K_FILE || t->ct)) return literal(p, INT(t->id));
         unexpected(p, "( after the function name");
@@ -3513,8 +3655,17 @@ static Node *arguments(Parser *p, Node *call) { // ( expressions )
     call->post = true; // arguments already read
     p->depth++;
     next(p);
+    if (p->tok == C3('.', '.', '.') && ahead(p, ')')) { // f(...) is f itself
+        if (call->c) fail(p, call->line, "a method is not a value by itself");
+        next(p); next(p);
+        p->depth--;
+        call->kind = N_NAMED;
+        return call->name ? call : call->a;
+    }
     while (p->tok != ')') {
         *tail = node(p, S_EXPR, NULL, NULL);
+        if (eat(p, C3('.', '.', '.'))) (*tail)->op = 1, call->d = *tail; // for place_args()
+        else if (p->tok == T_NAME && ahead(p, ':')) { (*tail)->name = word(p, "a name"); next(p); call->d = *tail; }
         (*tail)->post = eat_word(p, "ref");
         (*tail)->a = expr(p, 0);
         if ((*tail)->post) lvalue(p, (*tail)->a);
@@ -3582,8 +3733,23 @@ static int assign_op(int tok) { // -1 not an assignment, 0 plain, otherwise the 
         || tok == C3('=', '=', '=') || tok == C3('!', '=', '=')) return -1;
     return prec(tok >> 8, &op) ? op : -1;
 }
+static const char *cast_name(Parser *p) { // (int)$x: the function that does it
+    static const char *const names[] = {"int", "intval", "float", "floatval", "string", "strval", "bool", "boolval", "array", "{array}"};
+    const char *s = p->pos + strspn(p->pos, " "), *e = s;
+    while (is_name(*e)) e++;
+    if (e[strspn(e, " ")] != ')') return NULL;
+    for (u32 i = 0; i < sizeof names / sizeof *names; i += 2) if (strlen(names[i]) == (size_t)(e - s) && !memcmp(names[i], s, (size_t)(e - s))) return names[i + 1];
+    return NULL;
+}
 static Node *unary(Parser *p) {
     int t = p->tok;
+    if (t == '(' && cast_name(p)) {
+        const char *name = cast_name(p);
+        next(p); next(p); next(p);
+        Node *n = node(p, N_CALL, NULL, node(p, S_EXPR, expr(p, 15), NULL));
+        n->name = name; n->post = true; n->op = 1;
+        return n;
+    }
     if (t == '-' || t == '+') {
         next(p);
         Node *e = expr(p, 15);
@@ -3659,6 +3825,7 @@ static bool ahead(Parser *p, char c) { // is c the first character after the cur
 }
 static void top_level(Parser *p, const char *what) { if (p->nest || p->scope->up || p->scope->fn != p->unit->main->fn) fail(p, p->tline, "%s goes at file level", what); }
 
+static Value constant_value(Parser *p, Node *n);
 static Node *statement(Parser *p) {
     Node *n, **tail;
     if (eat(p, ';')) return NULL;
@@ -3737,7 +3904,43 @@ static Node *statement(Parser *p) {
         end_statement(p);
         return n;
     }
-    if (is(p, "break") || is(p, "continue")) { n->kind = is(p, "break") ? S_BREAK : S_CONTINUE; next(p); end_statement(p); return n; }
+    if (is(p, "break") || is(p, "continue")) {
+        n->kind = is(p, "break") ? S_BREAK : S_CONTINUE; n->op = 1;
+        next(p);
+        if (p->tok == T_LIT && !p->nl) { if (p->lit.t != T_INT || p->lit.i < 1) unexpected(p, "how many loops"); n->op = (int)p->lit.i; next(p); }
+        end_statement(p);
+        return n;
+    }
+    if (is(p, "switch") && ahead(p, '(')) { // a value, b cases: a value, or null for default, b statements. c: the variable that has the value, and is to be freed
+        next(p);
+        n->kind = S_SWITCH; n->a = paren(p); tail = &n->b;
+        bool plain = n->a->kind == N_VAR;
+        expect(p, '{');
+        p->nest++;
+        while (p->tok != '}') {
+            Node *c = *tail = node(p, S_BLOCK, NULL, NULL), **last = &c->b;
+            tail = &c->next;
+            if (eat_word(p, "case")) { c->a = expr(p, 0); plain &= calm(c->a); } else if (!eat_word(p, "default")) unexpected(p, "case, default or }");
+            if (!eat(p, ';')) expect(p, ':');
+            while (p->tok != '}' && !is(p, "case") && !is(p, "default")) { if (p->tok == T_END) unexpected(p, "}"); if ((*last = statement(p))) last = &(*last)->next; }
+        }
+        p->nest--;
+        next(p);
+        if (!plain) n->c = hidden(p);
+        return n;
+    }
+    if (is(p, "const") && !ahead(p, '(')) {
+        top_level(p, "const");
+        next(p);
+        char *key = alloc(p, p->len + 2);
+        strcpy(key + 1, word(p, "a name"));
+        *key = '#';
+        if (names_get(p->unit->names, key) || std_const(key + 1, strlen(key + 1))) fail(p, p->tline, "%s already exists", key + 1);
+        expect(p, '=');
+        arr_put(p->vm, writable(p->vm, &p->unit->names->names), key, constant_value(p, expr(p, 0)));
+        end_statement(p);
+        return NULL;
+    }
     if (eat_word(p, "throw")) { n->kind = S_THROW; n->a = expr(p, 0); end_statement(p); return n; }
     if (eat_word(p, "try")) {
         n->kind = S_TRY; n->a = block(p); tail = &n->b;
@@ -3752,7 +3955,11 @@ static Node *statement(Parser *p) {
             c->b = block(p);
             *tail = c; tail = &c->next;
         }
-        if (!n->b) unexpected(p, "catch");
+        if (eat_word(p, "finally")) { // c. With catch too, it is around a try that has only those
+            Node *last = block(p);
+            if (n->b) { Node *in = node(p, S_TRY, n->a, n->b); n->a = in; n->b = NULL; }
+            n->c = last;
+        } else if (!n->b) unexpected(p, "catch or finally");
         return n;
     }
     if (is(p, "fn") && p->pos < p->end) { // fn name(...): declaration
@@ -3831,7 +4038,7 @@ static Node *statement(Parser *p) {
 // ------------------------------------------------------------------------ bytecode generation
 
 // Rule for temporaries: a register above the variables holds no memory once it is no longer needed.
-typedef struct { Parser *p; Vm *vm; Fn *f; Scope *s; u32 nloc, top, line; int brk, cont; bool loop, guarded, tail; } Gen; // guarded: inside try. tail: the call generated next is all that is left to do
+typedef struct { Parser *p; Vm *vm; Fn *f; Scope *s; u32 nloc, top, line; struct In *in; bool guarded, tail; } Gen; // guarded: inside try. tail: the call generated next is all that is left to do
 
 static u32 reserve(Gen *g, u32 n) {
     u32 r = g->top;
@@ -3864,6 +4071,9 @@ static void patch(Gen *g, u32 at, u32 target) {
     if (d < -32768 || d > 32767) fail(g->p, g->line, "jump too long");
     g->f->code[at].a = (u16)d;
 }
+// What the code is inside of. A loop, or a switch if not turns: brk and cont are the jumps to complete, it is a register to free (or -1). Or a try, that began,
+// or began again, at from: last is its finally, id is in place of the target of its Try until that is known.
+typedef struct In { struct In *up; bool loop, turns; int brk, cont, it; Node *last; u32 from, id, err; } In;
 #define HERE (g->f->ncode)
 // Lists of jumps to complete, linked through field a.
 static void chain(Gen *g, int op, u32 b, u32 c, int *list) { *list = (int)emit(g, op, (u16)*list, b, c); }
@@ -4191,6 +4401,57 @@ static void call(Gen *g, Node *n, u32 d, bool tail) { // with ref arguments, or 
 }
 
 // Generates n. dst >= 0: writes there; -1: picks the register (a variable stays where it is); -2: result unused.
+static bool still(Node *n) { return n->kind == N_LIT || n->kind == N_VAR; }
+static void place_args(Gen *g, Node *n) { // f(...$x) and f(name: $x). When f is known and nothing is spread the values go in their places, otherwise it is {apply}(f, [...$x, "name": $x])
+    Value *f = n->name && !n->c ? find(g->p, n->name) : NULL;
+    Fn *fn = f && f->t == T_FN ? f->f->fn : NULL;
+    if (n->name && !n->c && !fn) fail(g->p, n->line, "function %s does not exist", n->name);
+    Node *at[200] = {0};
+    u32 used = 0;
+    bool all = !fn || !fn->params, mess = false, named = false;
+    int before = -1;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        int i = (int)used;
+        if (arg->name) for (i = 0; fn && fn->params && i < (int)(fn->nparams - fn->more) && strcmp(fn->params[i].name, arg->name);) i++;
+        if (named && !arg->name) fail(g->p, n->line, "after an argument with a name they all have one");
+        named |= arg->name != NULL;
+        if (arg->op || (arg->name && fn && fn->params && i == (int)(fn->nparams - fn->more))) { all = true; continue; }
+        mess |= i < before && !still(arg->a); // they are computed in the order they were written
+        before = i;
+        if (!all && at[i]) fail(g->p, n->line, "argument $%s is given twice", arg->name);
+        at[i] = arg;
+        used = (u32)i + 1 > used ? (u32)i + 1 : used;
+    }
+    n->d = NULL;
+    if (!all && !mess) {
+        Node **tail = &n->b;
+        for (u32 i = 0; i < used; i++) {
+            if (!at[i]) {
+                if (!fn->params[i].has) fail(g->p, n->line, "%s(): argument $%s is missing", n->name, fn->params[i].name);
+                bool ref = IS_REF(fn, i);
+                if (ref && !fn->native) fail(g->p, n->line, "%s(): $%s is ref: it is given together with those after it", n->name, fn->params[i].name);
+                at[i] = node(g->p, S_EXPR, literal(g->p, ref ? GAP : copy(fn->params[i].def)), NULL);
+            }
+            *tail = at[i];
+            tail = &at[i]->next;
+        }
+        *tail = NULL;
+        n->op = (int)used;
+        return;
+    }
+    Node *args = node(g->p, N_ARR, NULL, NULL), **tail = &args->a, *only = n->b->op && !n->b->next ? n->b->a : NULL;
+    for (Node *arg = n->b; arg; arg = arg->next) {
+        if (arg->post) fail(g->p, n->line, "ref and ... do not go together yet");
+        Node *it = *tail = node(g->p, N_ARR, arg->name ? literal(g->p, str_lit(g->vm, arg->name)) : NULL, arg->a);
+        it->post = arg->op;
+        tail = &it->next;
+    }
+    if (n->c) fail(g->p, n->line, "a method does not take ... or names yet");
+    Node *what = fn ? literal(g->p, copy(*f)) : n->a, *first = node(g->p, S_EXPR, what, NULL);
+    first->next = node(g->p, S_EXPR, only ? only : joined(g->p, args), NULL);
+    n->a = literal(g->p, copy(*names_get(g->vm->root, "{apply}")));
+    n->name = NULL; n->b = first; n->op = 2;
+}
 static u32 ex(Gen *g, Node *n, int dst) {
     u32 save = g->top, d = 0, line = g->line;
     int want = dst, k;
@@ -4207,7 +4468,7 @@ static u32 ex(Gen *g, Node *n, int dst) {
         return r;
     }
     // Whatever writes its result before it has finished reading uses a temporary when dst is a variable.
-    bool early = n->kind == N_AND || n->kind == N_OR || n->kind == N_COAL || n->kind == N_TERN || n->kind == N_ARR || n->kind == N_CALL || n->kind == N_UNIT;
+    bool early = n->kind == N_AND || n->kind == N_OR || n->kind == N_COAL || n->kind == N_TERN || n->kind == N_ARR || n->kind == N_CALL || n->kind == N_UNIT || n->kind == N_MATCH;
     d = dst >= 0 && !(early && (u32)dst < g->nloc) ? (u32)dst : reserve(g, 1);
     switch (n->kind) {
     case N_LIT: emit(g, O_MOV_K, d, 0, constant(g, copy(n->v))); break;
@@ -4290,8 +4551,16 @@ static u32 ex(Gen *g, Node *n, int dst) {
         if (base != d) emit(g, O_TAKE, d, base, 0);
         break;
     }
+    case N_MATCH: ex(g, n->a, -2); ex(g, n->b, (int)d); emit(g, O_FREE, (u32)n->a->a->op, 0, 0); break;
+    case N_NAMED: {
+        Value *f = find(g->p, n->name);
+        if (!f || f->t != T_FN) fail(g->p, n->line, "function %s does not exist", n->name);
+        emit(g, O_MOV_K, d, 0, constant(g, copy(*f)));
+        break;
+    }
     case N_CALL: {
         u32 fr = 0; k = 0;
+        if (n->d) place_args(g, n);
         bool refs = n->c, tail = g->tail;
         g->tail = false;
         for (Node *arg = n->b; arg; arg = arg->next) refs |= arg->post;
@@ -4329,18 +4598,42 @@ static u32 ex(Gen *g, Node *n, int dst) {
     return d;
 }
 
+static Value constant_value(Parser *p, Node *n) { // of const
+    Gen g = {.p = p, .vm = p->vm};
+    Value v = NIL;
+    if (!folded(&g, n, &v)) fail(p, n->line, "a constant has a value that is known when compiling");
+    return v;
+}
 static void st(Gen *g, Node *n);
 static void list(Gen *g, Node *n) { for (; n; n = n->next) st(g, n); }
 // Body of a loop: returns the list of breaks; continues go to cont, or to the current point if -1.
-static int loop_body(Gen *g, Node *body, int cont) {
-    Gen old = *g;
-    g->brk = g->cont = 0xFFFF; g->loop = true;
+static int loop_body(Gen *g, Node *body, int cont, int it) {
+    In in = {.up = g->in, .loop = true, .turns = true, .brk = 0xFFFF, .cont = 0xFFFF, .it = it};
+    g->in = &in;
     st(g, body);
-    patch_all(g, g->cont, cont < 0 ? HERE : (u32)cont);
-    int brk = g->brk;
-    g->brk = old.brk; g->cont = old.cont; g->loop = old.loop;
-    return brk;
+    patch_all(g, in.cont, cont < 0 ? HERE : (u32)cont);
+    g->in = in.up;
+    return in.brk;
 }
+static void try_pause(Gen *g, In *in) { // what comes next is not inside it
+    if (in->loop || in->from == ~0u) return;
+    if (in->from < HERE) { GROW(g->vm, g->f->tries, g->f->ntries); g->f->tries[g->f->ntries++] = (Try){in->from, HERE, in->id, in->err}; }
+    in->from = ~0u;
+}
+static bool go_out(Gen *g, In *to, bool frees) { // before a jump out of all that is inside to: runs each finally. True: call back() after the jump
+    bool any = false;
+    for (In *in = g->in, *was = in; in != to; in = in->up) {
+        if (in->loop && frees && in->it >= 0) emit(g, O_FREE, (u32)in->it, 0, 0);
+        if (in->loop || !in->last) continue;
+        for (In *i = was; i != in->up; i = i->up) try_pause(g, i);
+        g->in = in->up;
+        st(g, in->last);
+        g->in = was;
+        any = true;
+    }
+    return any;
+}
+static void back(Gen *g, In *to) { for (In *i = g->in; i != to; i = i->up) if (!i->loop && i->from == ~0u) i->from = HERE; }
 static void returns(Gen *g, Node *n) { // return n
     u32 top = g->top, r;
     if (n->kind == N_TERN && n->b) {
@@ -4356,9 +4649,14 @@ static void returns(Gen *g, Node *n) { // return n
     Fn *to = f && f->t == T_FN ? f->f->fn : NULL;
     if (to && to->ret == ret) ret = NULL; // it converts the value itself
     g->tail = n->kind == N_CALL && !ret && g->f != g->p->unit->main->fn && !g->guarded && !g->f->refs && !(to && to->native); // the variables of a file are not only its own
-    if (ret) r = reserve(g, 1), converted(g, n, ret, r, r); else r = ex(g, n, -1);
+    bool last = false; // the value is ready before the finally
+    for (In *in = g->in; in; in = in->up) last |= in->last != NULL;
+    if (ret) r = reserve(g, 1), converted(g, n, ret, r, r); else r = ex(g, n, last ? (int)reserve(g, 1) : -1);
     g->tail = false;
+    if (g->top > g->f->nheld) g->f->nheld = (u16)g->top;
+    last = go_out(g, NULL, false);
     emit(g, g->f->refs ? O_RETR : O_RET, r, 0, 0);
+    if (last) back(g, NULL);
     g->top = top;
 }
 static void st(Gen *g, Node *n) {
@@ -4406,7 +4704,7 @@ static void st(Gen *g, Node *n) {
         int enter = 0xFFFF, again = 0xFFFF;
         if (n->kind != S_DO) chain(g, O_JMP, 0, 0, &enter);
         u32 start = HERE;
-        int brk = loop_body(g, n->kind == S_FOR ? n->d : n->b, -1);
+        int brk = loop_body(g, n->kind == S_FOR ? n->d : n->b, -1, -1);
         if (n->kind == S_FOR && n->c) ex(g, n->c, -2);
         patch_all(g, enter, HERE);
         g->line = n->line;
@@ -4425,7 +4723,7 @@ static void st(Gen *g, Node *n) {
         if (n->b && n->b->kind == N_VAR && !g->s->vars[n->b->op].type) emit(g, O_FKEY, (u32)n->b->op, it, 0);
         else if (n->b) { u32 t = reserve(g, 1); emit(g, O_FKEY, t, it, 0); assign_from(g, n->b, t); emit(g, O_FREE, t, 0, 0); }
         if (!simple) { assign_from(g, n->c, val); emit(g, O_FREE, val, 0, 0); }
-        int brk = loop_body(g, n->d, (int)start);
+        int brk = loop_body(g, n->d, (int)start, (int)it);
         patch(g, emit(g, O_JMP, 0, 0, 0), start);
         patch(g, start, HERE);
         patch_all(g, brk, HERE);
@@ -4438,26 +4736,47 @@ static void st(Gen *g, Node *n) {
         returns(g, n->a ? n->a : &null);
         break;
     }
-    case S_BREAK: case S_CONTINUE:
-        if (!g->loop) fail(g->p, n->line, "break or continue outside a loop");
-        chain(g, O_JMP, 0, 0, n->kind == S_BREAK ? &g->brk : &g->cont);
+    case S_BREAK: case S_CONTINUE: {
+        In *to = g->in;
+        for (int left = n->op; to; to = to->up) if (to->loop && !--left) break;
+        if (!to) fail(g->p, n->line, n->op == 1 ? "break or continue outside a loop" : "there are not so many loops here");
+        if (n->kind == S_CONTINUE && !to->turns) fail(g->p, n->line, "a switch does not go on: for the loop around it, continue %d", n->op + 1);
+        bool any = go_out(g, to, true);
+        chain(g, O_JMP, 0, 0, n->kind == S_BREAK ? &to->brk : &to->cont);
+        if (any) back(g, to);
         break;
+    }
+    case S_SWITCH: {
+        In in = {.up = g->in, .loop = true, .brk = 0xFFFF, .cont = 0xFFFF, .it = n->c ? n->c->op : -1};
+        int other = 0xFFFF;
+        bool some = false;
+        if (n->c) ex(g, n->a, n->c->op);
+        for (Node *c = n->b; c; c = c->next) if (c->a) { c->op = 0xFFFF; Node test = {.kind = N_BIN, .op = O_EQ, .a = n->c ? n->c : n->a, .b = c->a, .line = c->line}; branch(g, &test, true, &c->op); }
+        chain(g, O_JMP, 0, 0, &other);
+        g->in = &in;
+        for (Node *c = n->b; c; c = c->next) { some |= !c->a; patch_all(g, c->a ? c->op : other, HERE); list(g, c->b); }
+        g->in = in.up;
+        if (!some) patch_all(g, other, HERE);
+        patch_all(g, in.brk, HERE);
+        if (n->c) emit(g, O_FREE, (u32)n->c->op, 0, 0);
+        break;
+    }
     case S_THROW: r = ex(g, n->a, (int)reserve(g, 1)); emit(g, O_THROW, r, 0, 0); break;
     case S_TRY: {
-        u32 start = HERE, err = reserve(g, 2), stop;
+        u32 err = reserve(g, 2);
+        In in = {.up = g->in, .last = n->c, .from = HERE, .id = 1u << 31 | g->f->ncode, .err = err};
         int end = 0xFFFF;
         bool outer = g->guarded;
         g->top = top;
-        g->guarded = true;
+        g->in = &in; g->guarded = true;
         st(g, n->a);
-        g->guarded = outer;
-        stop = HERE;
+        try_pause(g, &in);
+        g->in = in.up; g->guarded = outer;
+        if (n->c) st(g, n->c);
         chain(g, O_JMP, 0, 0, &end);
-        if (stop > start) {
-            GROW(g->vm, g->f->tries, g->f->ntries);
-            g->f->tries[g->f->ntries++] = (Try){start, stop, HERE, err};
-        }
+        for (u32 i = 0; i < g->f->ntries; i++) if (g->f->tries[i].target == in.id) g->f->tries[i].target = HERE;
         g->top = err + 2;
+        if (n->c) st(g, n->c);
         for (Node *c = n->b; c; c = c->next) {
             g->line = c->line;
             emit(g, O_ISA_K, err + 1, err, constant(g, copy(c->v)));
@@ -5038,7 +5357,7 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
         scope_end(p, &top, n);
         if (u->names->names.a) EACH(u->names->names.a, i, v) {
             const char *name = key_at(u->names->names.a, i).s->s;
-            if (*name != '$' && as_type(v) && !as_type(v)->known) fail(p, as_type(v)->line, "type %s is never defined", name);
+            if (*name != '$' && *name != '#' && as_type(v) && !as_type(v)->known) fail(p, as_type(v)->line, "type %s is never defined", name);
         }
         if (u->loose) {
             u->nvars = top.nvars - 1;
@@ -5076,6 +5395,158 @@ static bool load(Vm *vm, Unit *u, const char *src, size_t len, bool text) { // f
     for (Chunk *c = p->mem; c;) { Chunk *nx = c->next; unmem(vm, c); c = nx; }
     unmem(vm, p);
     return ok;
+}
+// ---- the library. A function made in C is described as in the manual of PHP, and gets values that are already of those types; one made in ph is its source.
+// Each comes into being when a program names it.
+typedef struct { const char *sig; Native fn; } Std; // a sig that starts with ! is of a function that is not pure
+#include "stdlib.c"
+#ifdef PH_X
+#include "stdlibx.c"
+#endif
+static const struct { const Std *fns; u32 nfns; const StdConst *consts; u32 nconsts; } std_sets[] = {
+#define SET(name) {name##_fns, sizeof name##_fns / sizeof *name##_fns, name##_consts, sizeof name##_consts / sizeof *name##_consts}
+    SET(std),
+#ifdef PH_X
+    SET(stdx),
+#endif
+#undef SET
+};
+#define EACH_STD(kind, x) for (u32 s_ = 0; s_ < sizeof std_sets / sizeof *std_sets; s_++) for (const __typeof__(*std_sets->kind) *x = std_sets[s_].kind; x < std_sets[s_].kind + std_sets[s_].n##kind; x++)
+
+static const StdConst *std_const(const char *name, size_t n) {
+    EACH_STD(consts, c) if (!strncmp(c->name, name, n) && !c->name[n]) return c;
+    return NULL;
+}
+static Value std_value(Vm *vm, const StdConst *c) { return c->text ? str_lit(vm, c->text) : c->v; }
+static u32 std_kinds(const char *s, size_t n) { // int|string, ?array
+    static const struct { const char *name; u32 bits; } kinds[] = {{"int", 1 << T_INT}, {"float", 1 << T_FLT}, {"string", 1 << T_STR}, {"bool", 1 << T_BOOL}, {"false", 1 << T_BOOL}, {"true", 1 << T_BOOL}, {"null", 1 << T_NULL}, {"void", 1 << T_NULL},
+        {"array", 1 << T_ARR}, {"callable", 1 << T_FN | 1 << T_STR}, {"mixed", 0xFFFF}};
+    u32 bits = 0;
+    if (n && *s == '?') { bits = 1 << T_NULL; s++; n--; }
+    for (size_t k; n; s += k, n -= k) {
+        for (k = 0; k < n && s[k] != '|';) k++;
+        u32 one = 0;
+        for (u32 i = 0; i < sizeof kinds / sizeof *kinds; i++) if (strlen(kinds[i].name) == k && !memcmp(kinds[i].name, s, k)) one = kinds[i].bits;
+        if (!one) { fprintf(stderr, "ph: %.*s is not a type\n", (int)k, s); exit(70); }
+        bits |= one;
+        k += k < n;
+    }
+    return bits;
+}
+static Fn *std_make(Vm *vm, const Std *std) {
+    const char *s = std->sig;
+    bool pure = *s != '!';
+    s += !pure;
+    size_t n = strcspn(s, "(");
+    Fn *f = fn_new(vm, memcpy(keep(vm, n + 1), s, n), "");
+    f->native = std->fn; f->pure = pure;
+    s += n + 1;
+    u32 room = 1;
+    for (const char *c = s; *c && *c != ')'; c++) room += *c == '$';
+    f->params = keep(vm, room * sizeof(Param));
+    while (*s != ')') { // ?int &$name = 1,
+        Param *p = f->params + f->nparams;
+        n = strcspn(s, " ");
+        p->kinds = std_kinds(s, n);
+        p->type = memcpy(keep(vm, n + 1), s, n);
+        s += n + 1;
+        if (*s == '&') { f->refs |= 1ull << f->nparams; s++; }
+        if (*s == '.') { f->more = true; s += 3; }
+        n = strcspn(++s, " ,)");
+        p->name = memcpy(keep(vm, n + 1), s, n);
+        s += n;
+        if ((p->has = !strncmp(s, " = ", 3))) {
+            s += 3;
+            if (*s == '"') {
+                Str *t = str_new(vm, "", 0);
+                for (s++; *s != '"'; s++) {
+                    char k = *s == '\\' ? *++s : 0, c = !k ? *s : k == 'n' ? '\n' : k == 'r' ? '\r' : k == 't' ? '\t' : k == 'v' ? '\v' : k == 'f' ? '\f' : k == '0' ? 0 : k;
+                    t = str_add(vm, t, &c, 1);
+                }
+                s++;
+                p->def = STR(t);
+            }
+            else if (*s == '[') { p->def = ARR(arr_new(vm)); s += 2; }
+            else {
+                n = strcspn(s, ",)");
+                const StdConst *c = std_const(s, n);
+                p->def = c ? std_value(vm, c) : !strncmp(s, "undef", 5) ? (Value){.t = T_UNDEF} : !strncmp(s, "null", 4) ? NIL : !strncmp(s, "true", 4) ? BOOL(1) : !strncmp(s, "false", 5) ? BOOL(0) : memchr(s, '.', n) ? FLT(strtod(s, NULL)) : INT(strtoll(s, NULL, 0));
+                s += n;
+            }
+        } else if (!f->more) f->nmin = (u16)(f->nparams + 1);
+        f->nparams++;
+        if (*s == ',') s += 2;
+    }
+    u32 gives = std_kinds(s + 3, strlen(s + 3));
+    f->gives = gives == 1 << T_STR ? T_STR : gives == 1 << T_INT ? T_INT : gives == 1 << T_FLT ? T_FLT : gives == 1 << T_BOOL ? T_BOOL : gives == 1 << T_NULL ? T_NULL : T_UNDEF;
+    return f;
+}
+static Value *std_get(Vm *vm, const char *name) { // it comes into being now
+    size_t n = strlen(name);
+    if (!n) return NULL;
+    EACH_STD(fns, std) {
+        const char *s = std->sig + (*std->sig == '!');
+        if (!std->fn) s += 3; // fn name(
+        if (*s != *name || strncmp(s, name, n) || s[n] != '(') continue;
+        if (std->fn) define(vm, vm->root, strcpy(keep(vm, n + 1), name), std_make(vm, std));
+        else {
+            Unit *u = keep(vm, sizeof *u);
+            *u = (Unit){.file = "prelude", .names = vm->root};
+            if (!load(vm, u, s - 3, strlen(s - 3), false)) { fprintf(stderr, "%s\n", vm->msg); exit(70); }
+        }
+        return names_get(vm->root, name);
+    }
+    return NULL;
+}
+static Clo *fn_called(Vm *vm, const char *name) { // a function given by its name, as a text
+    Value *v = names_get(vm->root, name);
+    if (!v) v = std_get(vm, name);
+    for (u32 i = 0; i < vm->nunits && !v; i++) v = names_get(vm->units[i]->names, name);
+    return v && v->t == T_FN ? v->f : NULL;
+}
+static bool std_as(Vm *vm, u32 kinds, Value *v) { // converts as PHP does
+    enum { I = 1 << T_INT, F = 1 << T_FLT, S = 1 << T_STR, B = 1 << T_BOOL };
+    Value x = *v;
+    u32 t = v->t;
+    if (t == T_NULL && !(kinds & (I | F | S | B))) return false;
+    if (t > T_STR) return false;
+    if (t != T_NULL && kinds & (I | F)) {
+        bool good = t != T_STR || str_num(v->s, &x) == 2;
+        if (x.t == T_BOOL) x.t = T_INT;
+        if (good && x.t == T_FLT && !(kinds & F)) {
+            i64 i;
+            good = to_int(x, &i) && !(kinds & S && (double)i != x.d);
+            x = INT(i);
+        }
+        if (good && x.t == T_INT && !(kinds & I)) x = FLT((double)x.i);
+        if (good) return set(vm, v, x), true;
+    }
+    if (t == T_NULL) x = kinds & S ? STR(str_new(vm, "", 0)) : kinds & I ? INT(0) : kinds & F ? FLT(0) : BOOL(0);
+    else if (kinds & S) x = STR(to_str(vm, v));
+    else if (kinds & B) x = BOOL(ph_truth(v));
+    else return false;
+    set(vm, v, x);
+    return true;
+}
+static bool std_args(Vm *vm, Fn *f, u32 *count, Value *v) { // the arguments of a native function, as it wants them. False: the error is in vm->err
+    u32 n = *count, most = f->nparams;
+    if (n < f->nmin || (n > most && !f->more)) {
+        u32 want = n < f->nmin ? f->nmin : most;
+        set(vm, &vm->err, error_new(vm, "ArgumentCountError", "%s() expects %s %u argument%s, %u given", f->name, f->nmin == most && !f->more ? "exactly" : n < f->nmin ? "at least" : "at most", want, want == 1 ? "" : "s", n));
+        return false;
+    }
+    for (u32 i = 0; i < n; i++) {
+        Param *p = f->params + (i < most ? i : most - 1);
+        if (v[i].t == T_UNDEF && v[i].i == 1) { v[i] = copy(p->def); continue; }
+        if (LIKELY(p->kinds >> v[i].t & 1)) continue;
+        if (std_as(vm, p->kinds, v + i)) continue;
+        bool named = !(f->more && i >= most - 1);
+        set(vm, &vm->err, error_new(vm, "TypeError", "%s(): Argument #%u%s%s%s must be of type %s, %s given", f->name, i + 1, named ? " ($" : "", named ? p->name : "", named ? ")" : "", p->type, v[i].t == T_BOOL ? v[i].i ? "true" : "false" : type_names[v[i].t]));
+        return false;
+    }
+    for (; n < most - f->more; n++) v[n] = copy(f->params[n].def);
+    *count = n;
+    return true;
 }
 #ifdef PH_AOT
 extern const File ph_files[]; // the first one is the program
@@ -5229,6 +5700,7 @@ static Vm *ph_new(void) {
     for (u32 i = 0; i < sizeof natives / sizeof *natives; i++) ph_def(vm, natives[i]);
     vm->task = names_get(vm->root, "{task}")->f->fn;
     vm->done = names_get(vm->root, "{done}")->f->fn;
+    vm->apply = names_get(vm->root, "{apply}")->f->fn;
     Unit *u = keep(vm, sizeof *u);
     *u = (Unit){.file = "prelude", .names = vm->root};
     if (!load(vm, u, prelude, sizeof prelude - 1, false)) { fputs(vm->msg, stderr); exit(70); }
@@ -5237,6 +5709,9 @@ static Vm *ph_new(void) {
 static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference counts are right
     drop(vm, vm->err);
     drop(vm, vm->cell);
+#ifdef PH_X
+    stdx_end(vm);
+#endif
     drop(vm, vm->kept);
     Sys *s = vm->sys;
     backs_left(vm, true);
@@ -5260,6 +5735,7 @@ static i64 ph_end(Vm *vm) { // returns the blocks left: zero if the reference co
     for (u32 i = 0; i < vm->nfns; i++) {
         Fn *f = vm->fns[i];
         for (u32 j = 0; j < f->nk; j++) drop(vm, f->k[j]);
+        for (u32 j = 0; j < f->nparams && f->params; j++) drop(vm, f->params[j].def);
         unmem(vm, f->k); unmem(vm, f->code); unmem(vm, f->line); unmem(vm, f->cap); unmem(vm, f->tries);
         free(f->loops);
         unmem(vm, f);

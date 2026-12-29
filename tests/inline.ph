@@ -20,13 +20,13 @@ fn Obj.both() => $this.inc() + $this.inc()
 
 fn numbers($n) { $s = 0; for ($i = 0; $i < $n; $i++) { $s += twice($i) + sign($i) } return $s }
 fn nulls($n) { $c = 0; for ($i = 0; $i < $n; $i++) { $v = maybe($i); if ($v === null) $c++ } return $c }
-fn refs($n) { $a = 1; $b = 2; $l = [0, 0, 0, 0]; for ($i = 0; $i < $n; $i++) { swap(ref $a, ref $b); put(ref $l, $i) } return json([$a, $b, $l]) }
-fn copies($n) { $l = [5, 6]; $m = $l; $s = 0; for ($i = 0; $i < $n; $i++) $s += change($l, $i); return json([$s, $l, $m]) }
-fn strings($n) { $c = 0; $w = "w" ~ $n; for ($i = 0; $i < $n; $i++) { $v = name($w, $i); if ($v == $w) $c++ } return json([$c, $v, $w]) }
-fn throws($n) { $s = 0; try { for ($i = 0; $i < $n; $i++) $s += outer($i) } catch (Error $e) { return json([$s, $i, $e.type, $e.message, $e.line]) } return $s }
+fn refs($n) { $a = 1; $b = 2; $l = [0, 0, 0, 0]; for ($i = 0; $i < $n; $i++) { swap(ref $a, ref $b); put(ref $l, $i) } return json_encode([$a, $b, $l]) }
+fn copies($n) { $l = [5, 6]; $m = $l; $s = 0; for ($i = 0; $i < $n; $i++) $s += change($l, $i); return json_encode([$s, $l, $m]) }
+fn strings($n) { $c = 0; $w = "w" ~ $n; for ($i = 0; $i < $n; $i++) { $v = name($w, $i); if ($v == $w) $c++ } return json_encode([$c, $v, $w]) }
+fn throws($n) { $s = 0; try { for ($i = 0; $i < $n; $i++) $s += outer($i) } catch (Error $e) { return json_encode([$s, $i, $e.type, $e.message, $e.line]) } return $s }
 fn deep($n) { $s = 0; for ($i = 0; $i < $n; $i++) $s += down($i % 9); return $s }
-fn points($n) { $p: P = [1, 2]; $q = $p; $s = 0; for ($i = 0; $i < $n; $i++) { $p.move(0.5); $s += $p.len2() } return json([$s, $p, $q]) }
-fn objects($n) { $o: Obj = ["n": 0]; $q = $o; $s = 0; for ($i = 0; $i < $n; $i++) $s += $o.both(); return json([$s, $o, $q]) }
+fn points($n) { $p: P = [1, 2]; $q = $p; $s = 0; for ($i = 0; $i < $n; $i++) { $p.move(0.5); $s += $p.len2() } return json_encode([$s, $p, $q]) }
+fn objects($n) { $o: Obj = ["n": 0]; $q = $o; $s = 0; for ($i = 0; $i < $n; $i++) $s += $o.both(); return json_encode([$s, $o, $q]) }
 fn mixed($n) { $s = 0; for ($i = 0; $i < $n; $i++) { $x = $i < 200 ? $i : $i + 0.5; $s = add($s, $x) } return $s }
 
 foreach ([fn($n) => numbers($n), fn($n) => nulls($n), fn($n) => refs($n), fn($n) => copies($n), fn($n) => strings($n), fn($n) => throws($n),

@@ -13,9 +13,9 @@ fn snapshot($l, $n) { $s = 0; for ($r = 0; $r < 50; $r++) for ($i = 0; $i < $n; 
 fn own($l, $n) { $s = 0; for ($r = 0; $r < 50; $r++) for ($i = 0; $i < $n; $i++) { $p = $l[$i]; $p.x += 1; $s += $p.x } return [$s, $l[1], $p] }
 fn names($l) { $last = ""; $s = 0; for ($r = 0; $r < 30; $r++) foreach ($l as $k: $p) { if ($p.name == "n2") $last = $p.name; $s += $k * $p.x } return [$last, $s, $p.name] }
 for ($i = 0; $i < 200; $i++) { $a: A = [$i, 1]; $b: B = [1, 1]; $mix[] = $i < 150 || $i % 2 ? $a : $b; $one[] = $a; $l[] = ["x": $i, "name": "n$i", "pos": ["y": 2, "z": 0]] }
-echo json(total($one)), json(total($mix)), json(total($l)[0]), "\n"
-$mix[190] = ["x": 0.5]; echo json(total($mix)), "\n"
+echo json_encode(total($one)), json_encode(total($mix)), json_encode(total($l)[0]), "\n"
+$mix[190] = ["x": 0.5]; echo json_encode(total($mix)), "\n"
 $l = [$l[0], $l[1], $l[2], $l[3]]
-echo json(walk($l, 4)), "\n", json(before($l, 4)), "\n", json(snapshot($l, 4)), "\n", json(own($l, 4)), "\n", json(names($l)), "\n", json($l), "\n"
+echo json_encode(walk($l, 4)), "\n", json_encode(before($l, 4)), "\n", json_encode(snapshot($l, 4)), "\n", json_encode(own($l, 4)), "\n", json_encode(names($l)), "\n", json_encode($l), "\n"
 $l[2] = 7
 try { walk($l, 4) } catch (Error $e) { echo $e.message, "\n" }

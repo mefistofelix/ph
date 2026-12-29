@@ -618,14 +618,14 @@ static void dry_run(Vm *vm) { // the function whose frame is at vm->r, that then
     }
     tries.top = t.up;
     Value *r = vm->r;
-    for (u32 i = 0; i < nregs; i++) if (!IS_REF(f, i)) leave(vm, r + i);
+    for (u32 i = 0; i < nregs; i++) if (!GIVEN_REF(FRAME(r), i)) leave(vm, r + i);
     r[-2] = copy(tries.f[id].gives); r[-1].t = T_NULL;
     vm->r = r - FRAME(r)->delta;
 }
 static void dry_program(Vm *vm, Fn *main, u32 nfns) {
     dry.on = ir_guessing = true;
     dry_room(vm);
-    n_ob_start(vm, 0, NULL);
+    vm->out = out_new(vm, vm->out); // nobody sees what it writes
     vm->stack = calloc(STACK + MARGIN, sizeof(Value));
     vm->top = vm->stack + STACK;
     for (u32 i = 0; i <= 2 * nfns; i++) { // the program, then the closures it made and did not call, then what nobody called
@@ -638,7 +638,7 @@ static void dry_program(Vm *vm, Fn *main, u32 nfns) {
         vm->r = r;
         dry_run(vm);
     }
-    drop(vm, n_ob_get_clean(vm, 0, NULL));
+    Echo *quiet = vm->out; quiet->s->len = 0; vm->out = quiet->up; vm->out->rc++; out_drop(vm, quiet);
     dry.on = false;
 }
 // ---- Optimizer

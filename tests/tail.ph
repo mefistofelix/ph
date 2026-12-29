@@ -6,15 +6,15 @@ fn even($n) => $n == 0 ? true : odd($n - 1)
 fn odd($n) => $n == 0 ? false : even($n - 1)
 fn gcd($a, $b) => $b == 0 ? $a : gcd($b, $a % $b)
 fn swap($n, $a, $b) => $n == 0 ? [$a, $b] : swap($n - 1, $b, $a)
-echo down(40000000), " ", add(20000000, 0), " ", typed(20000000, 0), " ", json([even(30000001), odd(30000001)]), " ", gcd(1071, 462), " ", json(swap(20000001, 1, 2)), "\n"
+echo down(40000000), " ", add(20000000, 0), " ", typed(20000000, 0), " ", json_encode([even(30000001), odd(30000001)]), " ", gcd(1071, 462), " ", json_encode(swap(20000001, 1, 2)), "\n"
 
 // what the caller owns is released, what it passes stays
 fn build($n, $list, $text) { $own = [$n, $text]; if (!$n) return [count($list), strlen($text), $own]; $list[] = $n; return build($n - 1, $list, $text ~ "x") }
-echo json(build(300, [], "")), "\n"
+echo json_encode(build(300, [], "")), "\n"
 fn more($n, $a = 5, $b = 7) { if ($n == 0) return $a * $b; return more($n - 1) }
 fn fewer($n, $a, $b, $c) { if ($n == 0) return $a; $x = [$a, $b, $c]; return one($n - 1, $x) }
 fn one($n, $x) => fewer($n, $x[1], $x[2], $x[0])
-echo more(20000000), " ", json([fewer(6000000, "a", "b", "c"), fewer(6000001, "a", "b", "c")]), "\n"
+echo more(20000000), " ", json_encode([fewer(6000000, "a", "b", "c"), fewer(6000001, "a", "b", "c")]), "\n"
 
 // closures, also from a variable of the function that ends
 fn step($f, $n) { $g = $f; return $g($n) }
@@ -41,7 +41,7 @@ fn safe($n) { try { return bad($n) } catch (Error $e) { return "caught " ~ $e["m
 fn bad($n) { if ($n == 0) throw ["type": "Error", "message": "bottom"]; return bad($n - 1) }
 fn grow(ref $l, $n) { $l[] = $n; return count($l) }
 fn refs($n) { $l = [1]; return grow(ref $l, $n) }
-echo plus(10000), " ", json(conv(10)), " ", safe(1000000), " ", refs(3), "\n"
+echo plus(10000), " ", json_encode(conv(10)), " ", safe(1000000), " ", refs(3), "\n"
 try { bad(5) } catch (Error $e) { echo $e["message"], "\n" }
 try { more() } catch (ArgumentCountError $e) { echo $e["message"], "\n" }
 fn wrong($f) { return $f(1, 2) }
@@ -51,6 +51,6 @@ try { forever(0) } catch (Error $e) { echo $e["message"], "\n" }
 // a type that changes on the way
 fn mix($n, $x) { if ($n == 0) return $x; return mix($n - 1, $n % 1000 == 0 ? $x + 0.5 : $x + 1) }
 fn big($n, $x) => $n == 0 ? $x : big($n - 1, $x * 3)
-echo json([mix(100000, 0), big(50, 1)]), "\n"
+echo json_encode([mix(100000, 0), big(50, 1)]), "\n"
 for ($i = 0; $i < 1000; $i++) $total += gcd($i, 36) + add($i % 7, 1)
 echo $total, "\n"

@@ -4,14 +4,14 @@ $c = lib("build/ffi", C)
 memdef Num { int v; }
 $l: Num[5] = [[5], [3], [9], [1], [7]]
 $c.sort(ref $l, 5, 4, fn($a, $b) => cget($a, "int") - cget($b, Num).v)
-echo json($l), "\n"
-echo $c.apply(fn($a, $b, $c, $d, $e, $f, $g, $h, $i, $j, $k, $l) { echo json([$a, $b, $c, $d, $e, $f, $g, $h, $i, $j, $k, $l]), "\n"; return $a + $b }, 2), "\n"
-echo json($c.turn(fn($p, $v, $c, $m) { echo json([$p, $v, $c, $m]), "\n"; return [$p.y + $v.x, $p.x + $m.d] }, [1, 2])), json($c.grow(fn($b, $n) { $b.v[1] = $n; return $b }, [[1, 2, 3, 4, 5]])), $c.halve(fn($x) => $x / 2, 3), " ", $c.apply(fn() => 1, 3), "\n"
+echo json_encode($l), "\n"
+echo $c.apply(fn($a, $b, $c, $d, $e, $f, $g, $h, $i, $j, $k, $l) { echo json_encode([$a, $b, $c, $d, $e, $f, $g, $h, $i, $j, $k, $l]), "\n"; return $a + $b }, 2), "\n"
+echo json_encode($c.turn(fn($p, $v, $c, $m) { echo json_encode([$p, $v, $c, $m]), "\n"; return [$p.y + $v.x, $p.x + $m.d] }, [1, 2])), json_encode($c.grow(fn($b, $n) { $b.v[1] = $n; return $b }, [[1, 2, 3, 4, 5]])), $c.halve(fn($x) => $x / 2, 3), " ", $c.apply(fn() => 1, 3), "\n"
 
 // kept by C, in a layout. Null, an error and what does not fit are zero for C
 state $seen = 0; state $log = []
 $c.on_event(["event": fn($data, $e) { $e = cget($e, C.Event); $seen += $e.kind; $log[] = [$e.kind, cstr($e.name)] }, "ask": fn($x) => $x == 3 ? null : $x * 10])
-echo $c.emit(1), " ", $c.emit(2), " ", $c.emit(3), " ", $seen, json($log), "\n"
+echo $c.emit(1), " ", $c.emit(2), " ", $c.emit(3), " ", $seen, json_encode($log), "\n"
 foreach ([fn() => $c.slow_ask(fn($x) { throw error("Bad", "asked " ~ $x) }, 1), fn() => $c.slow_ask(fn($x) => "word", 1), fn() => $c.slow_ask(fn($a, $b) => 1, 1), fn() => $c.any_way(fn() => 1),
           fn() => $c.move(fn() => 1, 1, 2), fn() => $c.absent(fn() => 1), fn() => cget(1, "nothing"), fn() => cput(1, 2)] as $f)
     try { echo $f(), "\n" } catch (Error $e) { echo $e.type, ": ", $e.message, "\n" }
@@ -27,7 +27,7 @@ $t = runco detached fn() { while (true) { sleep(0.005); $ticks++ } }
 $out = 0; $text = "        "
 echo runth $c.slow(60, 21), " ", $ticks > 2, " ", runth $c.slow_out(1, ref $out, ref $text), " ", $out, " ", $text, "\n"
 $t0 = clock(); $all = [runco runth $c.slow(60, 1), runco runth $c.slow(60, 2), runco runth $c.slow(60, 3)]
-echo json([$all[0].wait(), $all[1].wait(), $all[2].wait()]), " ", clock() - $t0 < 0.15, "\n"
+echo json_encode([$all[0].wait(), $all[1].wait(), $all[2].wait()]), " ", clock() - $t0 < 0.15, "\n"
 echo runth $c.slow_ask(fn($x) => $x + $ticks * 0, 5), "\n"
 foreach ([fn() => runth $c.slow("x", 1), fn() => runth $c.slow_ask(fn($x) { throw error("Bad", "from a thread " ~ $x) }, 1), fn() { $f = fn() => 1; return runth $f() }] as $f)
     try { echo $f(), "\n" } catch (Error $e) { echo $e.type, ": ", $e.message, "\n" }
@@ -38,7 +38,7 @@ try { $slow.wait() } catch (Error $e) { echo $e.type, "\n" }
 state $n = 0; state $turns = [0, 0, 0]
 $c.on_event(["event": fn($data, $e) { $n++; $turns[$n % 3] += 1 }])
 fn hot($c, $times) { $sum = 0; for ($i = 0; $i < $times; $i++) { $turns[0] += 2; $n += 1; $c.emit($i); $sum += $n + $turns[0] + $turns[1] } return $sum }
-echo hot($c, 3), " ", hot($c, 3000), " ", $n, json($turns), "\n"
+echo hot($c, 3), " ", hot($c, 3000), " ", $n, json_encode($turns), "\n"
 
 // the same, when it changes kinds, sizes and who shares
 state $v = 0; state $list = [0]; state $o = ["a": 1, "b": 2]
@@ -50,11 +50,11 @@ fn grows($c, $times) { $sum = 0; for ($i = 0; $i < $times; $i++) { $list[$i] = 2
 echo grows($c, 3000), " ", count($list), "\n"
 $c.on_event(["ask": fn($x) { $o = $x % 2 ? ["a": $x, "b": 1] : ["b": 3, "z": 1, "a": 2.5]; return 0 }])
 fn shapes($c, $times) { $sum = 0; for ($i = 0; $i < $times; $i++) { $o.b += 1; $c.emit($i); $sum += $o.a + $o.b; $o.a = 1 } return $sum }
-echo shapes($c, 3000), json($o), "\n"
+echo shapes($c, 3000), json_encode($o), "\n"
 state $held = [1, 2, 3]; state $copies = []
 $c.on_event(["ask": fn($x) { $copies[$x % 4] = $held; return 0 }])
 fn shares($c, $times) { $sum = 0; for ($i = 0; $i < $times; $i++) { $held[0] += 1; $c.emit($i); $held[0] += 1; $sum += $copies[$i % 4][0] } return $sum }
-echo shares($c, 3000), json($held), json($copies), "\n"
+echo shares($c, 3000), json_encode($held), json_encode($copies), "\n"
 
 fn many_waits($c) { $sum = 0; for ($i = 0; $i < 3000; $i++) $sum += suspend(fn($done) => $c.slow_ask(fn($x) { $done($x); return 0 }, $i)); return $sum }
 echo many_waits($c), "\n"

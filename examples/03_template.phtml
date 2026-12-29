@@ -1,6 +1,6 @@
 <?
 fn card($user) { ?>
-  <li><?= html($user["name"]) ?></li>
+  <li><?= htmlspecialchars($user["name"]) ?></li>
 <? }
 
 $users = [["name": "Ada"], ["name": "<Bob>"]];

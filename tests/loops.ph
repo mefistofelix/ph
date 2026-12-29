@@ -35,16 +35,16 @@ fn wild($n) { $k = 0; for ($i = 0; $i < $n; $i++) { for ($j = 0; $j < 3; $j++) $
 fn mandel($n) { $t = 0; for ($y = 0; $y < $n; $y++) for ($x = 0; $x < $n; $x++) { $cr = 2.0 * $x / $n - 1.5; $ci = 2.0 * $y / $n - 1; $r = 0.0; $i = 0.0; $k = 0; while ($k < 50 && $r * $r + $i * $i < 4) { $q = $r * $r - $i * $i + $cr; $i = 2 * $r * $i + $ci; $r = $q; $k++ } $t += $k } return $t }
 foreach ([0, 1, 49, 50, 51, 52, 60, 1000] as $n) {
     echo "n=", $n, "\n"
-    foreach ([counter($n), overflow($max - 500, $n), overflow($max - 55, $n), overflow(-3.5, $n), overmul($n > 300 ? 300 : $n), lcg($n), grow($n), nested($n > 120 ? 120 : $n), find($n * 7919 + 1), both($n), div0($n), fdiv0($n), shift($n), order($n), same($n), fsame($n), change($n), swap($n + 1), many($n), bits($n), squares($n), pick($n + 1), bigk($n + 1), down($n + 1), reset($n + 1), wild($n), mandel($n > 40 ? 40 : $n)] as $i: $v) echo $i, " ", json($v), "\n"
-    if ($n > 0) echo json(text($n)), "\n"
-    foreach ([1, 2.5, 3, 3.0, $nan, $inf, -0.0, $max] as $x) echo json([forder($x, $n)]), " "
+    foreach ([counter($n), overflow($max - 500, $n), overflow($max - 55, $n), overflow(-3.5, $n), overmul($n > 300 ? 300 : $n), lcg($n), grow($n), nested($n > 120 ? 120 : $n), find($n * 7919 + 1), both($n), div0($n), fdiv0($n), shift($n), order($n), same($n), fsame($n), change($n), swap($n + 1), many($n), bits($n), squares($n), pick($n + 1), bigk($n + 1), down($n + 1), reset($n + 1), wild($n), mandel($n > 40 ? 40 : $n)] as $i: $v) echo $i, " ", json_encode($v), "\n"
+    if ($n > 0) echo json_encode(text($n)), "\n"
+    foreach ([1, 2.5, 3, 3.0, $nan, $inf, -0.0, $max] as $x) echo json_encode([forder($x, $n)]), " "
     echo "\n"
     foreach ([[1, 1], [1, 1.0], [0.0, -0.0], [$nan, $nan], [2, 3], ["a", "a"]] as $p) echo ident($p[0], $p[1], $n), " "
     foreach ([[1, 2], [1.5, 2], [1, 0.5], [-0.0, 0.0], ["1", 2], [$max, $max]] as $p) echo poly($p[0], $p[1], $n), " "
     echo "\n"
 }
 fn early($a, $b, $n) { for ($i = 0; $i < $n; $i++) { if ($i > 184) return $b; $b -= 1; if ($i == $a) return [$b, $i] } return $b }
-echo json([early(-1, 5, 1000), early(150, 0.5, 1000), early(10, 1, 100), early(-1, 1, 100)]), "\n"
+echo json_encode([early(-1, 5, 1000), early(150, 0.5, 1000), early(10, 1, 100), early(-1, 1, 100)]), "\n"
 // Compiled while $s is null, entered again while it owns a string: the string must be released.
 fn owner($s, $n) { for ($i = 0; $i < $n; $i++) if ($i == 200) { $s = $i; break } return $s }
-echo json([owner(null, 300), owner("own" ~ $max, 300), owner("own" ~ $max, 100), owner([1, $max], 300)]), "\n"
+echo json_encode([owner(null, 300), owner("own" ~ $max, 300), owner("own" ~ $max, 100), owner([1, $max], 300)]), "\n"

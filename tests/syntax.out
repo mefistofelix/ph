@@ -1,0 +1,50 @@
+01615
+a 3 Rome|b 3 Paris|c 9 Rome|d 3 X
+Error Unknown named parameter $nope
+ArgumentCountError who(): 0 arguments, expected 1
+fewfewAother
+negzeropos
+TooBig
+UnhandledMatchError: Unhandled match case 5
+00 10 
+[fin 0]r
+[fin 1]caught 
+[in 1][fin 2]end
+[in 1][in 2][fin 3]end
+[in 1][in 2][fin 4]end
+2
+11x109223372036854775807
+5 15 255 1000
+hello w
+  two w
+raw $n
+int(12)
+float(1.5)
+string(1) "1"
+bool(false)
+array(1) {
+  [0]=>
+  string(1) "x"
+}
+ABC Abc
+Array
+(
+    [0] => 3
+    [1] => 2
+    [2] => 1
+)
+Array
+(
+    [0] => 1
+    [2] => 2
+    [4] => 3
+)
+[[1,"a"],[2,"b"]][3,8]
+a=1,b=2
+{"0":1,"1":2,"k":3,"2":4}
+a6b22c1212
+x
+x[7,2]
+STRASSE ὈΔΥΣΣΕΎΣ àé École D'été èìò3
+bye
+finally

@@ -1,7 +1,7 @@
 6765
 100000
-9.223372036854776e+18 3.5 3 1 -1 1024 0.5 -4
-0.30000000000000004 1 1e+100 255 1000 1 7 16
+9.223372036854776E+18 3.5 3 1 -1 1024 0.5 -4
+0.30000000000000004 1 1.0E+100 255 1000 1 7 16
 -1 -1 eq ne
 nnyyn
 {"x":{"y":[1,2]}}{"x":{"y":[1,2,3]}}{"y":[9,2,3]}
@@ -18,7 +18,7 @@ case t2 line 55
 ok
 cannot write an element into int
 division by zero
-count(): argument 1: expected array, got int
+count(): Argument #1 ($value) must be of type array, int given
 fib(): 0 arguments, expected 1
 aaaab aaaab! x\n$s $s "q" aaaab[0]
 7 12 short f

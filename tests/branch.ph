@@ -10,56 +10,56 @@ foreach ($all as $a) foreach ($all as $b) {
     $z = $a == $b ? true : false
     $w = false; while ($a == $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a == $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "== ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "== ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a != $b; $n++; if ($v) $yes++
     if ($a != $b) $x = true; else $x = false
     if (!($a != $b)) $y = false; else $y = true
     $z = $a != $b ? true : false
     $w = false; while ($a != $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a != $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "!= ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "!= ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a === $b; $n++; if ($v) $yes++
     if ($a === $b) $x = true; else $x = false
     if (!($a === $b)) $y = false; else $y = true
     $z = $a === $b ? true : false
     $w = false; while ($a === $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a === $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "=== ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "=== ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a !== $b; $n++; if ($v) $yes++
     if ($a !== $b) $x = true; else $x = false
     if (!($a !== $b)) $y = false; else $y = true
     $z = $a !== $b ? true : false
     $w = false; while ($a !== $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a !== $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "!== ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "!== ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a < $b; $n++; if ($v) $yes++
     if ($a < $b) $x = true; else $x = false
     if (!($a < $b)) $y = false; else $y = true
     $z = $a < $b ? true : false
     $w = false; while ($a < $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a < $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "< ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "< ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a <= $b; $n++; if ($v) $yes++
     if ($a <= $b) $x = true; else $x = false
     if (!($a <= $b)) $y = false; else $y = true
     $z = $a <= $b ? true : false
     $w = false; while ($a <= $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a <= $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "<= ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "<= ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a > $b; $n++; if ($v) $yes++
     if ($a > $b) $x = true; else $x = false
     if (!($a > $b)) $y = false; else $y = true
     $z = $a > $b ? true : false
     $w = false; while ($a > $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a > $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "> ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo "> ", json_encode($a), " ", json_encode($b), "\n" }
     $v = $a >= $b; $n++; if ($v) $yes++
     if ($a >= $b) $x = true; else $x = false
     if (!($a >= $b)) $y = false; else $y = true
     $z = $a >= $b ? true : false
     $w = false; while ($a >= $b) { $w = true; break }
     $d = 0; do { $d++; if ($d == 2) break } while ($a >= $b)
-    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo ">= ", json($a), " ", json($b), "\n" }
+    if ($v !== $x || $v !== $y || $v !== $z || $v !== $w || ($d == 2) !== $v) { $bad++; echo ">= ", json_encode($a), " ", json_encode($b), "\n" }
 }
 echo $n, " ", $yes, " ", $bad, "\n"
 // constants on the right
