@@ -1,0 +1,46 @@
+["GET","/a?b=1",{"user-agent":"ph","x-one":"1","accept":"text/plain"},""]
+["POST","/post",{"accept":"*/*","content-length":"7","content-type":"application/x-www-form-urlencoded"},"a=1&b=2"]
+["DELETE","/del",{"accept":"*/*"},""]
+["multipart/form-data",656]
+[0,"",true,"CurlHandle"]
+["nothing here",404,0]
+[false,22,"The requested URL returned error: 404"]
+["/copied",false]
+to the output: ["GET","/out",{"accept":"*/*"},""]true
+["/there",1,"/there",200,"GET","GET /there HTTP/1.1"]
+6000
+true
+["none","b=2; a=1",2]
+"HTTP/1.1 200 OK\r\nX-Test: yes\r\nContent-Length: 33\r\n\r\n"
+[true,3200000,["HTTP/1.1 200 OK","X-Test: yes","Content-Length: 3200000",""],""]
+[false,23]
+["Error","enough"]
+true
+3200000
+["PUT","one two three"]
+["PUT",3200000]
+[3200000,true]
+[false,42,"Callback aborted"]
+[20,["slow"],true]
+[false,"after"]
+Error: curl_exec(): another coroutine is using this handle
+"slow"
+["PUT","/ctx",{"user-agent":"me","accept":"*/*","content-type":"text/plain","x-a":"b","content-length":"4"},"text"]
+["HTTP/1.1 200 OK","X-Test: yes","Content-Length: 115"]
+[false,"file_get_contents(): Failed to open stream: HTTP request failed! HTTP/1.1 404 Not Found","nothing here"]
+[5,true]
+[false,true]
+ValueError: curl_setopt(): Argument #2 ($option) is not a valid cURL option
+TypeError: curl_setopt(): The CURLOPT_HTTPHEADER option must have an array value
+ValueError: curl_setopt(): cURL option CURLOPT_URL must not contain any null bytes
+TypeError: curl_setopt(): supplied argument is not a valid File-Handle resource
+ValueError: curl_setopt_array(): Argument #2 ($options) contains an invalid cURL option
+TypeError: curl_exec(): Argument #1 ($handle) must be of type CurlHandle, int given
+false
+false
+["a%20b%26%C3%A8%2F","a b&","Could not resolve hostname",10002,28]
+false
+[1,"Protocol \"nothing\" not supported"]
+[true,true,true,true,"4b4c4a0600","78014b4c4a0600024d0127"]
+[false,"gzinflate(): data error",false]
+ValueError: gzcompress(): Argument #2 ($level) must be between -1 and 9

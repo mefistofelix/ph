@@ -5468,7 +5468,11 @@ static const struct { const Std *fns; u32 nfns; const StdConst *consts; u32 ncon
 
 static const StdConst *std_const(const char *name, size_t n) {
     EACH_STD(consts, c) if (!strncmp(c->name, name, n) && !c->name[n]) return c;
+#ifdef PH_X
+    return curl_const(name, n);
+#else
     return NULL;
+#endif
 }
 static Value std_value(Vm *vm, const StdConst *c) { return c->text ? str_lit(vm, c->text) : c->v; }
 enum { K_PATH = 1 << (T_MEM + 1) }; // text that C sees as a name: no zeros inside

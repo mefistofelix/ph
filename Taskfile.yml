@@ -24,12 +24,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a{{if .WIN}} -lws2_32 -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/libressl/include -isystem deps/curl/include -DCURL_STATICLIB {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/libressl.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, libuv]
+    deps: [stencils, timelib, pcre2, sqlite, libuv, zlib, nghttp2, libressl, curl]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -126,6 +126,78 @@ tasks:
           OPTIONS: >-
             -Ideps/libuv/include -Ideps/libuv/src {{if .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_CRT_DECLARE_NONSTDC_NAMES=0{{else}}-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
             {{if contains "macos" .TARGET}}-D_DARWIN_UNLIMITED_SELECT=1 -D_DARWIN_USE_64_BIT_INODE=1{{else}}-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112{{end}}{{end}}
+
+  zlib: # what is compressed
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: zlib
+          FILES: deps/zlib/*.c
+          URL: github://madler/zlib?ref=v1.3.2
+          HOW: ' '
+          OPTIONS: '{{if not .WIN}}-DHAVE_UNISTD_H{{end}}'
+
+  libressl: # keys, certificates, TLS. unix, win and x64 are the files that not all the systems have
+    internal: true
+    vars:
+      DIRS: >-
+        aes asn1 bf bio bn buffer bytestring camellia cast chacha cmac cms conf ct curve25519 des dh dsa ec ecdh ecdsa engine err evp hkdf hmac idea kdf lhash md4 md5 mlkem
+        modes objects ocsp pem pkcs12 pkcs7 poly1305 rand rc2 rc4 ripemd rsa sha sm3 sm4 stack ts txt_db ui x509
+      ARCH: '{{if hasPrefix "x86_64" .TARGET}}amd64{{else}}aarch64{{end}}'
+      ASM: '{{if .WIN}}mingw64{{else if contains "macos" .TARGET}}macosx{{else}}elf{{end}}'
+      SYS: '{{if .WIN}}win{{else}}unix{{end}}'
+    cmds:
+      - task: lib
+        vars:
+          NAME: libressl
+          URL: https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz
+          THEN: >-
+            cd deps/libressl && mkdir unix win x64 && mv crypto/bio/b_posix.c crypto/ui/ui_openssl.c crypto/crypto_lock.c unix
+            && mv crypto/bio/b_win.c crypto/ui/ui_openssl_win.c crypto/compat/crypto_lock_win.c win && mv crypto/aes/aes_amd64.c crypto/modes/gcm128_amd64.c x64
+            && mv crypto/chacha/chacha-merged.c crypto/poly1305/poly1305-donna.c crypto/hidden && rm crypto/empty.c ssl/empty.c crypto/sha/*_amd64.c crypto/sha/*_aarch64.c
+          FILES: >-
+            {{$d := "deps/libressl/crypto/"}}{{$d}}*.c {{range splitList " " .DIRS}}{{$d}}{{.}}/*.c {{end}}deps/libressl/ssl/*.c deps/libressl/{{.SYS}}/*.c {{$d}}arch/{{.ARCH}}/crypto_cpu_caps{{if ne .ARCH "amd64"}}_{{if
+            .WIN}}windows{{else if contains "macos" .TARGET}}darwin{{else}}linux{{end}}{{end}}.c {{range splitList " " (printf "freezero reallocarray recallocarray strtonum syslog_r timingsafe_memcmp %s" (ternary
+            "arc4random arc4random_uniform explicit_bzero_win getdelim getentropy_win getline getpagesize getprogname_windows posix_win strlcat strlcpy strndup strsep timingsafe_bcmp" (ternary "explicit_bzero"
+            "arc4random arc4random_uniform getprogname_linux strlcat strlcpy timingsafe_bcmp" (contains "macos" .TARGET)) (ne .WIN "")))}}{{$d}}compat/{{.}}.c {{end}}{{if eq .ARCH "amd64"}}deps/libressl/x64/*.c {{$d}}aes/aes-{{.ASM}}-x86_64.S
+            {{$d}}aes/aesni-{{.ASM}}-x86_64.S {{$d}}modes/ghash-{{.ASM}}-x86_64.S {{if not .WIN}}{{$d}}bn/arch/amd64/*.[cS]{{end}}{{end}}
+          OPTIONS: >-
+            {{$d := "-Ideps/libressl/crypto/"}}-Ideps/libressl/ssl/hidden {{$d}}hidden -Ideps/libressl/include/compat -Ideps/libressl/include {{$d}} -Ideps/libressl/ssl {{range splitList " " .DIRS}}{{$d}}{{.}} {{end}}{{$d}}arch/{{.ARCH}}
+            {{$d}}bn/arch/{{.ARCH}} -DLIBRESSL_INTERNAL -DOPENSSL_NO_HW_PADLOCK -D__BEGIN_HIDDEN_DECLS= -D__END_HIDDEN_DECLS= -DHAVE_LITTLE_ENDIAN '-DOPENSSLDIR="/etc/ssl"' -DNO_SYSLOG -D_GNU_SOURCE -DHAVE_ASPRINTF
+            -DHAVE_GETOPT -DHAVE_STRCASECMP -DHAVE_STRNLEN {{if eq .ARCH "amd64"}}-DLIBRESSL_USE_AES_ASSEMBLY -DLIBRESSL_USE_GCM_ASSEMBLY -Dendbr32=endbr64{{end}} {{if .WIN}}-D_REENTRANT -D_POSIX_THREAD_SAFE_FUNCTIONS
+            -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_POSIX -D_POSIX_SOURCE -D__USE_MINGW_ANSI_STDIO{{else}}-DHAVE_FTRUNCATE -DHAVE_GETDELIM -DHAVE_GETLINE -DHAVE_STRNDUP -DHAVE_STRSEP -DHAVE_GETENTROPY
+            -DHAVE_GETPAGESIZE -DHAVE_MEMMEM -DHAVE_ERR_H -DHAVE_NETINET_IP_H {{if contains "macos" .TARGET}}-DHAVE_ARC4RANDOM_BUF -DHAVE_ARC4RANDOM_UNIFORM -DHAVE_STRLCAT -DHAVE_STRLCPY -DHAVE_GETPROGNAME -DHAVE_TIMINGSAFE_BCMP
+            -DHAVE_MACHINE_ENDIAN_H{{else}}-DHAVE_EXPLICIT_BZERO -DHAVE_GETAUXVAL -DHAVE_ENDIAN_H{{end}}{{end}}
+
+  nghttp2: # HTTP/2
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: nghttp2
+          FILES: deps/nghttp2/lib/*.c
+          URL: https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.gz
+          OPTIONS: -Ideps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -DBUILDING_NGHTTP2 {{if .WIN}}-DHAVE_WINDOWS_H -DHAVE_GETTICKCOUNT64{{else}}-DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_CLOCK_GETTIME{{end}}
+
+  curl: # HTTP and the like, for who asks
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: curl
+          FILES: deps/curl/lib/*.c deps/curl/lib/*/*.c
+          URL: https://curl.se/download/curl-8.22.0.tar.gz
+          THEN: rm deps/curl/lib/dllmain.c && touch deps/curl/lib/curl_config.h
+          OPTIONS: >-
+            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/libressl/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
+            -DHAVE_LIBZ -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
+            "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDDEF_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
+            }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_SSIZE_T=8 -DSIZEOF_TIME_T=8 {{if
+            .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DUSE_WIN32_IDN -DUSE_WIN32_CRYPTO -D_FILE_OFFSET_BITS=64 {{range splitList " " "CLOSESOCKET IOCTLSOCKET IOCTLSOCKET_FIONBIO IO_H SYS_UTIME_H"}}-DHAVE_{{.}}=1 {{end}}{{else}}-D_GNU_SOURCE {{range splitList " "
+            "ALARM ARPA_INET_H FCNTL FCNTL_O_NONBLOCK FNMATCH FSEEKO GETEUID GETIFADDRS GETPWUID GETPWUID_R GMTIME_R IFADDRS_H IF_NAMETOINDEX IOCTL_FIONBIO NETDB_H NETINET_IN_H NETINET_TCP_H NETINET_UDP_H NET_IF_H PIPE POLL POLL_H PWD_H REALPATH SA_FAMILY_T SCHED_YIELD SENDMSG SIGACTION SIGSETJMP SOCKETPAIR STRERROR_R SUSECONDS_T SYS_IOCTL_H SYS_POLL_H SYS_SELECT_H SYS_UN_H THREADS_POSIX"
+            }}-DHAVE_{{.}}=1 {{end}}{{if contains "macos" .TARGET}}-DHAVE_POSIX_STRERROR_R=1 -DHAVE_MACH_ABSOLUTE_TIME=1 -DHAVE_SYS_SOCKIO_H=1{{else}}-DHAVE_ACCEPT4=1 -DHAVE_EVENTFD=1 -DHAVE_SYS_EVENTFD_H=1 -DHAVE_PIPE2=1
+            -DHAVE_SENDMMSG=1 -DHAVE_LINUX_TCP_H=1 -DHAVE_MEMRCHR=1 {{if contains "musl" .TARGET}}-DHAVE_POSIX_STRERROR_R=1{{else}}-DHAVE_GLIBC_STRERROR_R=1{{end}}{{end}}{{end}}
 
   lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files
     internal: true

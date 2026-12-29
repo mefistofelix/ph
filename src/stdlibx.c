@@ -6,8 +6,11 @@
 #include "pcre2.h"
 #include "sqlite3.h"
 #include "timelib.h"
+#define CURL_DISABLE_DEPRECATION // the names of PHP
+#include "curl/curl.h"
+#include "zlib.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc; Value io_error, std[3]; uv_loop_t *uv; uv_async_t always; }; // what each VM has
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; }; // what each VM has
 static struct Stdx *stdx_of(Vm *vm) { struct Std *s = std_of(vm); if (!s->x) s->x = keep(vm, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -1099,6 +1102,17 @@ static void file_give(PhJob *j) {
     if (f->e >= 0) f->e = e;
 }
 static void file_copy(PhJob *j) { FileJob *f = (FileJob *)j; f->e = FS(copyfile(NULL, &r, f->path, f->b, 0, NULL)); }
+static Value lines_of(Vm *vm, char *p, size_t n, int flags) { // flags: of file()
+    Value r = ARR(arr_new(vm));
+    for (char *end = p + n, *next; p < end; p = next) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        next = nl ? nl + 1 : end;
+        size_t k = (size_t)((nl && flags & 2 ? nl : next) - p);
+        if (nl && flags & 2 && k && p[k - 1] == '\r') k--;
+        if (k || !(flags & 4)) arr_push(vm, r.a, TXT(p, k));
+    }
+    return r;
+}
 static Value file_over(Vm *vm, PhJob *j) { // what the function gives
     FileJob *f = (FileJob *)j;
     Value x;
@@ -1106,14 +1120,7 @@ static Value file_over(Vm *vm, PhJob *j) { // what the function gives
         if (f->e < 0) x = f->e == UV_EISDIR || f->e == UV_ENOMEM || f->e == UV_EFBIG ? io_wrong(vm, f->e, "file_get_contents(): Read failed") : io_wrong(vm, f->e, "%s(%s): Failed to open stream", f->flags < 0 ? "file_get_contents" : "file", f->path);
         else if (f->flags < 0) { x = STR(str_made(vm, f->got, f->room, f->n)); f->got = NULL; }
         else {
-            x = ARR(arr_new(vm));
-            for (char *p = f->got->s, *end = p + f->n, *next; p < end; p = next) {
-                char *nl = memchr(p, '\n', (size_t)(end - p));
-                next = nl ? nl + 1 : end;
-                size_t n = (size_t)((nl && !(f->flags & 2) ? nl + 1 : nl ? nl : end) - p);
-                if (nl && f->flags & 2 && n && p[n - 1] == '\r') n--;
-                if (n || !(f->flags & 4)) arr_push(vm, x.a, TXT(p, n));
-            }
+            x = lines_of(vm, f->got->s, f->n, f->flags);
         }
         free(f->got);
     } else if (j->work == file_give) x = f->e < 0 ? io_wrong(vm, f->e, "file_put_contents(%s): Failed to open stream", f->path) : INT((i64)f->n);
@@ -1132,12 +1139,15 @@ static Value file_job(Vm *vm, void (*work)(PhJob *), Value *path, Value *data, F
     if (data) { arr_push(vm, f->hold.a, copy(*data)); f->b = data->s->s; f->room = data->s->len; }
     return ph_job(vm, &f->j);
 }
+static bool is_url(const char *s) { return !strncmp(s, "http://", 7) || !strncmp(s, "https://", 8) || !strncmp(s, "ftp://", 6) || !strncmp(s, "ftps://", 7); }
+static Value url_get(Vm *vm, const char *what, Value *url, Value *context, i64 at, i64 most, int flags);
 STD(file_get_contents) {
     if (v[4].t == T_INT && v[4].i < 0) RAISE("ValueError", "(): Argument #5 ($length) must be greater than or equal to 0");
     if (!strcmp(v->s->s, "php://stdin")) return stream_read(vm, &INT(0), v[4].t == T_INT ? (u64)v[4].i : UINT64_MAX, ALL);
+    if (is_url(v->s->s)) return url_get(vm, "file_get_contents", v, v + 2, v[3].i > 0 ? v[3].i : 0, v[4].t == T_INT ? v[4].i : -1, -1);
     return file_job(vm, file_take, v, NULL, (FileJob){.at = v[3].i > 0 ? v[3].i : 0, .most = v[4].t == T_INT ? v[4].i : -1, .flags = -1});
 }
-STD(file) { return file_job(vm, file_take, v, NULL, (FileJob){.most = -1, .flags = (int)v[1].i & 6}); }
+STD(file) { return is_url(v->s->s) ? url_get(vm, "file", v, v + 2, 0, -1, (int)v[1].i & 6) : file_job(vm, file_take, v, NULL, (FileJob){.most = -1, .flags = (int)v[1].i & 6}); }
 STD(file_put_contents) {
     Value text = NIL;
     if (v[1].t == T_ARR) { Str *s = str_new(vm, "", 0); EACH(v[1].a, i, x) s = str_text(vm, s, x); text = STR(s); } else text = STR(to_str(vm, v + 1));
@@ -1191,8 +1201,10 @@ static void uv_shut(uv_handle_t *h, void *x) { if (!uv_is_closing(h)) uv_close(h
 static void uv_end(Vm *vm) { // the values are gone already: what is left is ours
     struct Stdx *x = stdx_of(vm);
     drop(vm, x->io_error);
+    drop(vm, x->heads);
     for (int i = 0; i < 3; i++) drop(vm, x->std[i]);
     if (!x->uv) return;
+    if (x->curl) curl_multi_cleanup(x->curl);
     uv_walk(x->uv, uv_shut, NULL);
     uv_run(x->uv, UV_RUN_DEFAULT);
     uv_loop_close(x->uv);
@@ -1609,8 +1621,526 @@ STD(escapeshellarg) {
     return STR(str_add(vm, s, q, 1));
 }
 
+// ------------------------------------------------------------------------------- the network: curl, as in PHP, and zlib
+
+// All the transfers of a VM are in one group of curl, in the loop of libuv: who does curl_exec waits, the others go on, and connections are kept for the next ones.
+// curl never runs ph code: what it brings for a function or a file of the program is a list, that curl_exec empties from the coroutine that called it. If that one is
+// slow the transfer stops until it has room. So these functions can wait, throw, and use anything.
+// The options are an array, set again at each run: a copy of the handle is a copy of it, a reset empties it. Their names and types come from curl itself.
+
+enum { BODY, HEAD, UPLOAD, PROGRESS, MANY = 1 << 20 }; // what curl brings. MANY: how much waits for the program
+enum { TO_OUTPUT, TO_TEXT, TO_FILE, TO_FUNCTION };
+typedef struct Curl {
+    CURL *h; Vm *vm;
+    Value opt, list, heads, self;            // opt: by number. list: of [what, data], for the program. heads: the lines, of who wants them. self: of a transfer without a handle in ph
+    struct curl_slist **lists; u32 nlists; curl_mime *form;
+    Str *body, *up; Value asked;             // body: what came, with CURLOPT_RETURNTRANSFER. up: the piece to send, up to sent. asked: what the program is looking at
+    size_t held, sent; int to, pause, code;  // code: how it ended
+    bool on, wait, sent_all, quiet;          // on: curl has it. wait: who is there. quiet: errors of HTTP are not errors
+    PhTicket who; const char *what; i64 at, most; int flags; // of a transfer without a handle: see url_get()
+    char error[CURL_ERROR_SIZE];
+} Curl;
+typedef struct { uv_poll_t h; Vm *vm; curl_socket_t s; } Watch;
+
+static Value *curl_opt(Curl *c, i64 id) { Value *x = arr_at(c->opt.a, id, NULL); return x && x->t != T_NULL ? x : NULL; }
+static void curl_clean(Curl *c) { // what the options point to
+    for (u32 i = 0; i < c->nlists; i++) curl_slist_free_all(c->lists[i]);
+    unmem(c->vm, c->lists); c->lists = NULL; c->nlists = 0;
+    curl_mime_free(c->form); c->form = NULL;
+}
+static bool curl_give(Curl *c, Value *r) { // the next thing for the program, or null at the end. False: there is nothing yet
+    Vm *vm = c->vm;
+    if (c->list.t != T_ARR || !c->list.a->n) { *r = NIL; return !c->on; }
+    set(vm, &c->asked, copy(*val_at(c->list.a, 0)));
+    Arr *rest = arr_new(vm);
+    EACH(c->list.a, i, x) if (i) arr_push(vm, rest, copy(*x));
+    set(vm, &c->list, ARR(rest));
+    i64 kind = val_at(c->asked.a, 0)->i;
+    Value *data = val_at(c->asked.a, 1), *f = curl_opt(c, (int[]){CURLOPT_WRITEFUNCTION, CURLOPT_HEADERFUNCTION, CURLOPT_READFUNCTION, CURLOPT_XFERINFOFUNCTION}[kind]);
+    if (kind == PROGRESS && !f) f = curl_opt(c, CURLOPT_PROGRESSFUNCTION);
+    if (kind == BODY && c->to != TO_FUNCTION) f = NULL;
+    Value *to = kind == PROGRESS || (kind == BODY && c->to != TO_FILE) ? NULL : curl_opt(c, (int[]){CURLOPT_WRITEDATA, CURLOPT_HEADERDATA, CURLOPT_READDATA}[kind]);
+    if (data->t == T_STR) c->held -= data->s->len;
+    *r = ARR(arr_new(vm));
+    arr_push(vm, r->a, f ? copy(*f) : NIL); arr_push(vm, r->a, to ? copy(*to) : NIL); arr_push(vm, r->a, copy(*data));
+    return true;
+}
+static void curl_wake(Curl *c) { Value r; if (c->wait && curl_give(c, &r)) { c->wait = false; ends(c->vm, c->who, r); } }
+static void curl_bring(Curl *c, int kind, Value data) {
+    if (data.t == T_STR) c->held += data.s->len;
+    Arr *a = arr_new(c->vm);
+    arr_push(c->vm, a, INT(kind)); arr_push(c->vm, a, data);
+    arr_push(c->vm, writable(c->vm, &c->list), ARR(a));
+    curl_wake(c);
+}
+static size_t curl_body(char *p, size_t one, size_t n, void *x) {
+    Curl *c = x;
+    n *= one;
+    if (c->to == TO_TEXT) { c->body = str_add(c->vm, c->body, p, n); return n; }
+    if (c->held > MANY) { c->pause |= CURLPAUSE_RECV; return CURL_WRITEFUNC_PAUSE; }
+    curl_bring(c, BODY, STR(str_new(c->vm, p, n)));
+    return n;
+}
+static size_t curl_head(char *p, size_t one, size_t n, void *x) {
+    Curl *c = x;
+    n *= one;
+    if (c->heads.t == T_ARR) { size_t m = n; while (m && (p[m - 1] == '\n' || p[m - 1] == '\r')) m--; if (m) arr_push(c->vm, c->heads.a, STR(str_new(c->vm, p, m))); }
+    else if (curl_opt(c, CURLOPT_HEADERFUNCTION) || curl_opt(c, CURLOPT_HEADERDATA)) curl_bring(c, HEAD, STR(str_new(c->vm, p, n)));
+    return n;
+}
+static size_t curl_up(char *p, size_t one, size_t n, void *x) {
+    Curl *c = x;
+    n *= one;
+    if (c->up && c->sent < c->up->len) {
+        if (n > c->up->len - c->sent) n = c->up->len - c->sent;
+        memcpy(p, c->up->s + c->sent, n);
+        c->sent += n;
+        return n;
+    }
+    if (c->sent_all) return 0;
+    c->pause |= CURLPAUSE_SEND;
+    curl_bring(c, UPLOAD, INT((i64)n));
+    return CURL_READFUNC_PAUSE;
+}
+static int curl_progress(void *x, curl_off_t a, curl_off_t b, curl_off_t d, curl_off_t e) {
+    Curl *c = x;
+    if (c->list.t == T_ARR) EACH(c->list.a, i, one) if (val_at(one->a, 0)->i == PROGRESS) return 0; // it has not seen the last one yet
+    Arr *n = arr_new(c->vm);
+    arr_push(c->vm, n, INT(a)); arr_push(c->vm, n, INT(b)); arr_push(c->vm, n, INT(d)); arr_push(c->vm, n, INT(e));
+    curl_bring(c, PROGRESS, ARR(n));
+    return 0;
+}
+static int curl_said(CURL *h, curl_infotype kind, char *p, size_t n, void *x) { // for CURLINFO_HEADER_OUT
+    Curl *c = x;
+    if (kind == CURLINFO_HEADER_OUT) set(c->vm, arr_slot(c->vm, writable(c->vm, &c->opt), -CURLINFO_HEADER_OUT, NULL), STR(str_new(c->vm, p, n)));
+    return 0;
+}
+
+static Value url_over(Vm *vm, Curl *c);
+static void curl_stop(Curl *c, int code) {
+    if (!c->on) return;
+    c->on = false; c->code = code;
+    curl_multi_remove_handle(stdx_of(c->vm)->curl, c->h);
+}
+static void curl_look(Vm *vm) { // who has ended
+    CURLMsg *m;
+    while ((m = curl_multi_info_read(stdx_of(vm)->curl, &(int){0}))) {
+        if (m->msg != CURLMSG_DONE) continue;
+        Curl *c;
+        int code = m->data.result;
+        curl_easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &c);
+        curl_stop(c, code);
+        if (!c->what) { curl_wake(c); continue; }
+        PhTicket who = c->who;
+        Value self = c->self, r = url_over(vm, c);
+        c->self = NIL;
+        drop(vm, self);
+        ends(vm, who, r);
+    }
+}
+static void curl_ready(uv_poll_t *h, int e, int events) {
+    Watch *w = (Watch *)h;
+    curl_multi_socket_action(stdx_of(w->vm)->curl, w->s, e < 0 ? CURL_CSELECT_ERR : (events & UV_READABLE ? CURL_CSELECT_IN : 0) | (events & UV_WRITABLE ? CURL_CSELECT_OUT : 0), &(int){0});
+    curl_look(w->vm);
+}
+static void curl_late(uv_timer_t *t) { curl_multi_socket_action(stdx_of(t->data)->curl, CURL_SOCKET_TIMEOUT, 0, &(int){0}); curl_look(t->data); }
+static void curl_gone(uv_handle_t *h) { free(h); }
+static int curl_watch(CURL *h, curl_socket_t s, int what, void *vm, void *x) {
+    Watch *w = x;
+    if (what == CURL_POLL_REMOVE) { if (w) uv_close((uv_handle_t *)&w->h, curl_gone); return 0; }
+    if (!w) {
+        w = malloc(sizeof *w);
+        w->vm = vm; w->s = s;
+        if (uv_poll_init_socket(uv(vm), &w->h, s)) { free(w); return -1; }
+        curl_multi_assign(stdx_of(vm)->curl, s, w);
+    }
+    return uv_poll_start(&w->h, (what & CURL_POLL_IN ? UV_READABLE : 0) | (what & CURL_POLL_OUT ? UV_WRITABLE : 0), curl_ready) ? -1 : 0;
+}
+static int curl_timer(CURLM *m, long ms, void *vm) {
+    uv_timer_t *t = &stdx_of(vm)->tick;
+    if (ms < 0) return uv_timer_stop(t);
+    uv_update_time(uv(vm));
+    return uv_timer_start(t, curl_late, (u64)ms, 0);
+}
+static CURLM *curl_all(Vm *vm) {
+    struct Stdx *x = stdx_of(vm);
+    if (x->curl) return x->curl;
+    uv_timer_init(uv(vm), &x->tick);
+    x->tick.data = vm;
+    x->curl = curl_multi_init();
+    curl_multi_setopt(x->curl, CURLMOPT_SOCKETFUNCTION, curl_watch); curl_multi_setopt(x->curl, CURLMOPT_SOCKETDATA, vm);
+    curl_multi_setopt(x->curl, CURLMOPT_TIMERFUNCTION, curl_timer); curl_multi_setopt(x->curl, CURLMOPT_TIMERDATA, vm);
+    return x->curl;
+}
+
+static bool curl_field(Vm *vm, Curl *c, Value name, Value *x) { // of a form. False: an error
+    if (x->t == T_ARR && !arr_get(x->a, "type")) { EACH(x->a, i, y) if (!curl_field(vm, c, name, y)) return false; return true; }
+    curl_mimepart *p = curl_mime_addpart(c->form);
+    Str *s = to_str(vm, &name);
+    curl_mime_name(p, s->s);
+    drop(vm, STR(s));
+    if (error_is(x, "CURLFile") || error_is(x, "CURLStringFile")) {
+        Value *file = arr_get(x->a, "name"), *data = arr_get(x->a, "data"), *mime = arr_get(x->a, "mime"), *post = arr_get(x->a, "postname");
+        if (data && data->t == T_STR) curl_mime_data(p, data->s->s, data->s->len); else if (!file || file->t != T_STR || curl_mime_filedata(p, file->s->s)) return false;
+        curl_mime_type(p, mime && mime->t == T_STR ? mime->s->s : "application/octet-stream");
+        if (post && post->t == T_STR) curl_mime_filename(p, post->s->s);
+        return true;
+    }
+    s = to_str(vm, x);
+    curl_mime_data(p, s->s, s->len);
+    drop(vm, STR(s));
+    return true;
+}
+static Value curl_put(Vm *vm, Curl *c, i64 id, Value *x) { // hands an option to curl
+    CURLoption o = (CURLoption)id;
+    if (id == CURLINFO_HEADER_OUT || id == CURLOPT_PRIVATE) return YES; // they are ours
+    const struct curl_easyoption *e = curl_easy_option_by_id(o);
+    if (!e) RAISE("ValueError", "(): Argument #2 ($option) is not a valid cURL option");
+    CURLcode r = CURLE_OK;
+    i64 i = 0;
+    if (e->type == CURLOT_LONG || e->type == CURLOT_VALUES || e->type == CURLOT_OFF_T) {
+        if (x->t == T_BOOL || x->t == T_NULL) i = truth(x); else if (!to_int(*x, &i)) RAISE("TypeError", "(): The CURLOPT_%s option must have an int value", e->name);
+        r = e->type == CURLOT_OFF_T ? curl_easy_setopt(c->h, o, (curl_off_t)i) : curl_easy_setopt(c->h, o, (long)i);
+    } else if (e->type == CURLOT_SLIST) {
+        if (x->t != T_ARR) RAISE("TypeError", "(): The CURLOPT_%s option must have an array value", e->name);
+        struct curl_slist *l = NULL;
+        EACH(x->a, k, y) { Str *s = to_str(vm, y); l = curl_slist_append(l, s->s); drop(vm, STR(s)); }
+        GROW(vm, c->lists, c->nlists);
+        c->lists[c->nlists++] = l;
+        r = curl_easy_setopt(c->h, o, l);
+    } else if (o == CURLOPT_POSTFIELDS && x->t == T_ARR) {
+        curl_mime_free(c->form);
+        c->form = curl_mime_init(c->h);
+        EACH(x->a, k, y) if (!curl_field(vm, c, key_at(x->a, k), y)) return NO;
+        r = curl_easy_setopt(c->h, CURLOPT_MIMEPOST, c->form);
+    } else if (e->type == CURLOT_STRING || e->type == CURLOT_BLOB || o == CURLOPT_POSTFIELDS) {
+        if (x->t == T_NULL) return BOOL(!curl_easy_setopt(c->h, o, NULL));
+        Str *s = to_str(vm, x);
+        if (e->type == CURLOT_BLOB) r = curl_easy_setopt(c->h, o, (&(struct curl_blob){s->s, s->len, CURL_BLOB_COPY}));
+        else if (o == CURLOPT_POSTFIELDS) { curl_easy_setopt(c->h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)s->len); r = curl_easy_setopt(c->h, CURLOPT_COPYPOSTFIELDS, s->s); }
+        else if (memchr(s->s, 0, s->len)) { drop(vm, STR(s)); RAISE("ValueError", "(): cURL option CURLOPT_%s must not contain any null bytes", e->name); }
+        else r = curl_easy_setopt(c->h, o, s->s);
+        drop(vm, STR(s));
+    } else if (e->type == CURLOT_FUNCTION) {
+        if (x->t != T_FN && x->t != T_NULL) RAISE("TypeError", "(): Argument #3 ($value) must be a valid callback for option CURLOPT_%s", e->name);
+        if (o != CURLOPT_WRITEFUNCTION && o != CURLOPT_HEADERFUNCTION && o != CURLOPT_READFUNCTION && o != CURLOPT_XFERINFOFUNCTION && o != CURLOPT_PROGRESSFUNCTION) RAISE("ValueError", "(): CURLOPT_%s is not there in ph", e->name);
+    } else if (o != CURLOPT_WRITEDATA && o != CURLOPT_HEADERDATA && o != CURLOPT_READDATA) RAISE("ValueError", "(): CURLOPT_%s is not there in ph", e->name);
+    else if (x->t != T_NULL) { Value wrong; if (!stream_of(vm, x, &wrong)) { drop(vm, wrong); RAISE("TypeError", "(): supplied argument is not a valid File-Handle resource"); } }
+    c->code = r;
+    return BOOL(!r);
+}
+static Value curl_set(Vm *vm, Curl *c, i64 id, Value *x) {
+    enum { RETURN = 19913, BINARY = 19914, SAFE = -1 };
+    if (id == BINARY || id == SAFE) return YES;
+    if (id == RETURN) { c->to = truth(x) ? TO_TEXT : TO_OUTPUT; return YES; }
+    Value r = curl_put(vm, c, id, x);
+    if (vm->failed || !r.i) return r;
+    if (id == CURLOPT_WRITEFUNCTION) c->to = x->t == T_NULL ? TO_OUTPUT : TO_FUNCTION;
+    if (id == CURLOPT_WRITEDATA) c->to = x->t == T_NULL ? TO_OUTPUT : TO_FILE;
+    set(vm, arr_slot(vm, writable(vm, &c->opt), id, NULL), copy(*x));
+    return YES;
+}
+static void curl_ways(Curl *c) { // what is not up to the program
+    #define SET(name, x) curl_easy_setopt(c->h, CURLOPT_##name, x)
+    SET(NOSIGNAL, 1L); SET(PRIVATE, c); SET(ERRORBUFFER, c->error); SET(MAXREDIRS, 20L); SET(NOPROGRESS, 1L);
+    SET(WRITEFUNCTION, curl_body); SET(WRITEDATA, c); SET(HEADERFUNCTION, curl_head); SET(HEADERDATA, c); SET(READFUNCTION, curl_up); SET(READDATA, c);
+    SET(XFERINFOFUNCTION, curl_progress); SET(XFERINFODATA, c);
+#ifdef _WIN32
+    SET(SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+#else
+    static const char *const places[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"}; // each system has its own
+    const char *own = getenv("SSL_CERT_FILE");
+    for (u32 i = 0; !own && i < sizeof places / sizeof *places; i++) if (!access(places[i], R_OK)) own = places[i];
+    if (own) SET(CAINFO, own);
+    if (!access("/system/etc/security/cacerts", R_OK)) SET(CAPATH, "/system/etc/security/cacerts"); // Android
+#endif
+}
+static Value curl_begin(Vm *vm, Curl *c) {
+    CURLM *all = curl_all(vm);
+    curl_easy_reset(c->h);
+    curl_clean(c);
+    curl_ways(c);
+    EACH(c->opt.a, i, x) { i64 id = key_at(c->opt.a, i).i; if (id < 0) continue; Value r = curl_put(vm, c, id, x); if (vm->failed) return r; }
+    if (curl_opt(c, CURLINFO_HEADER_OUT)) { SET(DEBUGFUNCTION, curl_said); SET(DEBUGDATA, c); SET(VERBOSE, 1L); }
+    #undef SET
+    set(vm, &c->list, NIL); set(vm, &c->asked, NIL);
+    if (c->body) drop(vm, STR(c->body));
+    if (c->up) drop(vm, STR(c->up));
+    c->body = c->to == TO_TEXT ? str_new(vm, "", 0) : NULL; c->up = NULL;
+    c->held = c->sent = 0; c->pause = 0; *c->error = 0;
+    c->sent_all = !curl_opt(c, CURLOPT_READFUNCTION) && !curl_opt(c, CURLOPT_READDATA);
+    c->code = curl_multi_add_handle(all, c->h) ? CURLE_FAILED_INIT : CURLE_OK;
+    c->on = !c->code;
+    return BOOL(c->on);
+}
+static void curl_end(Vm *vm, void *p) {
+    Curl *c = p;
+    curl_stop(c, 0);
+    curl_easy_cleanup(c->h);
+    curl_clean(c);
+    drop(vm, c->opt); drop(vm, c->list); drop(vm, c->heads); drop(vm, c->asked);
+    if (c->body) drop(vm, STR(c->body));
+    if (c->up) drop(vm, STR(c->up));
+    give(vm, c, sizeof *c);
+}
+static Value curl_new(Vm *vm) {
+    struct Stdx *x = stdx_of(vm);
+    if (!x->handle) x->handle = thing_type(vm, "CurlHandle", curl_end, NULL);
+    Curl *c = take(vm, sizeof *c);
+    *c = (Curl){.h = curl_easy_init(), .vm = vm, .opt = ARR(arr_new(vm))};
+    curl_ways(c);
+    return thing(vm, x->handle, c);
+}
+static Curl *curl_of(Vm *vm, Value *v, Value *err, const char *name) { // name: empty for the one of the function itself
+    if (v->t == T_MEM && stdx_of(vm)->handle && v->m->type == stdx_of(vm)->handle) return THING(*v);
+    vm->failed = true;
+    *err = error_new(vm, "TypeError", "%s(): Argument #1 ($handle) must be of type CurlHandle, %s given", name, v->t == T_MEM ? v->m->type->name : type_names[v->t]);
+    return NULL;
+}
+#define HANDLE_OF(c, name) Value no; Curl *c = curl_of(vm, v, &no, name); if (!c) return no
+#define HANDLE(c) HANDLE_OF(c, "")
+STD(curl_init) {
+    Value h = curl_new(vm);
+    if (v->t != T_STR) return h;
+    Value r = curl_set(vm, THING(h), CURLOPT_URL, v);
+    if (vm->failed) { drop(vm, h); return r; }
+    return h;
+}
+STD(curl_setopt) { HANDLE(c); return curl_set(vm, c, v[1].i, v + 2); }
+STD(curl_setopt_array) {
+    HANDLE(c);
+    EACH(v[1].a, i, x) {
+        Value k = key_at(v[1].a, i);
+        if (k.t != T_INT) RAISE("ValueError", "(): Argument #2 ($options) contains an invalid cURL option");
+        Value r = curl_set(vm, c, k.i, x);
+        if (vm->failed || !r.i) return r;
+    }
+    return YES;
+}
+STD(curl_copy_handle) {
+    HANDLE(c);
+    Value h = curl_new(vm);
+    Curl *d = THING(h);
+    d->to = c->to;
+    set(vm, &d->opt, copy(c->opt));
+    return h;
+}
+STD(curl_reset) { HANDLE(c); set(vm, &c->opt, ARR(arr_new(vm))); c->to = TO_OUTPUT; return NIL; }
+STD(_curl_begin) { HANDLE_OF(c, "curl_exec"); if (c->on || c->asked.t == T_ARR) RAISE("Error", "curl_exec(): another coroutine is using this handle"); return curl_begin(vm, c); }
+STD(_curl_next) {
+    HANDLE(c);
+    Value r;
+    if (curl_give(c, &r)) return r;
+    if (c->pause & CURLPAUSE_RECV && (curl_easy_pause(c->h, c->pause &= ~CURLPAUSE_RECV), curl_give(c, &r))) return r; // there is room again
+    c->who = ph_waits(vm, -1);
+    c->wait = true;
+    return NIL;
+}
+STD(_curl_said) { // what the program answered to the last thing. False: it is enough
+    HANDLE(c);
+    i64 kind = val_at(c->asked.a, 0)->i, i = 0;
+    Value *data = val_at(c->asked.a, 1);
+    if (kind == UPLOAD) {
+        if (c->up) drop(vm, STR(c->up));
+        c->up = v[1].t == T_STR ? copy(v[1]).s : NULL; c->sent = 0;
+        c->sent_all = !c->up || !c->up->len;
+        if (c->on) curl_easy_pause(c->h, c->pause &= ~CURLPAUSE_SEND);
+        return YES;
+    }
+    if (v[1].t != T_NULL && !to_int(v[1], &i)) i = -1;
+    if (i == (kind == PROGRESS ? 0 : data->s->len)) return YES;
+    if (c->on) curl_stop(c, 0);
+    c->code = kind == PROGRESS ? CURLE_ABORTED_BY_CALLBACK : CURLE_WRITE_ERROR;
+    if (kind == PROGRESS) strcpy(c->error, "Callback aborted"); else snprintf(c->error, sizeof c->error, "Failure writing output to destination, passed %u returned %lld", data->s->len, (long long)i);
+    return NO;
+}
+STD(_curl_end) { // also when a function of the program has thrown
+    HANDLE(c);
+    curl_stop(c, CURLE_ABORTED_BY_CALLBACK);
+    set(vm, &c->asked, NIL); set(vm, &c->list, NIL);
+    if (c->code) return NO;
+    if (c->to != TO_TEXT || !c->body) return YES;
+    Value r = STR(c->body);
+    c->body = NULL;
+    return r;
+}
+STD(curl_errno) { HANDLE(c); return INT(c->code); }
+STD(curl_error) { HANDLE(c); return str_lit(vm, !c->code ? "" : *c->error ? c->error : curl_easy_strerror(c->code)); }
+STD(curl_strerror) { return str_lit(vm, curl_easy_strerror((CURLcode)v->i)); }
+STD(curl_pause) { HANDLE(c); return INT(curl_easy_pause(c->h, c->pause = (int)v[1].i)); }
+static Value curl_code(Vm *vm, Curl *c, Value *s, bool out) {
+    int len = 0;
+    char *p = out ? curl_easy_escape(c->h, s->s->s, (int)s->s->len) : curl_easy_unescape(c->h, s->s->s, (int)s->s->len, &len);
+    if (!p) return NO;
+    Value r = STR(str_new(vm, p, out ? strlen(p) : (size_t)len));
+    curl_free(p);
+    return r;
+}
+STD(curl_escape) { HANDLE(c); return curl_code(vm, c, v + 1, true); }
+STD(curl_unescape) { HANDLE(c); return curl_code(vm, c, v + 1, false); }
+static Value curl_list(Vm *vm, struct curl_slist *l) { Arr *a = arr_new(vm); for (; l; l = l->next) arr_push(vm, a, str_lit(vm, l->data)); return ARR(a); }
+static Value curl_info(Vm *vm, Curl *c, i64 id) {
+    union { char *s; long l; double d; curl_off_t o; struct curl_slist *p; struct curl_certinfo *c; } x = {0};
+    if (id == CURLINFO_PRIVATE || id == CURLINFO_HEADER_OUT) { Value *y = curl_opt(c, id == CURLINFO_PRIVATE ? CURLOPT_PRIVATE : -id); return y ? copy(*y) : NO; }
+    if (curl_easy_getinfo(c->h, (CURLINFO)id, &x)) return NO;
+    switch (id & CURLINFO_TYPEMASK) {
+    case CURLINFO_STRING: return x.s ? str_lit(vm, x.s) : id == CURLINFO_CONTENT_TYPE ? NIL : str_lit(vm, "");
+    case CURLINFO_LONG: return INT(x.l);
+    case CURLINFO_DOUBLE: return FLT(x.d);
+    case CURLINFO_OFF_T: return INT(x.o);
+    case CURLINFO_SLIST:
+        if (id != CURLINFO_CERTINFO) { Value r = curl_list(vm, x.p); curl_slist_free_all(x.p); return r; }
+        Arr *a = arr_new(vm);
+        for (int i = 0; i < x.c->num_of_certs; i++) arr_push(vm, a, curl_list(vm, x.c->certinfo[i]));
+        return ARR(a);
+    }
+    return NO;
+}
+STD(curl_getinfo) {
+    HANDLE(c);
+    if (v[1].t == T_INT) return curl_info(vm, c, v[1].i);
+    static const struct { const char *name; CURLINFO id; } all[] = {
+        {"url", CURLINFO_EFFECTIVE_URL}, {"content_type", CURLINFO_CONTENT_TYPE}, {"http_code", CURLINFO_RESPONSE_CODE}, {"header_size", CURLINFO_HEADER_SIZE}, {"request_size", CURLINFO_REQUEST_SIZE}, {"filetime", CURLINFO_FILETIME},
+        {"ssl_verify_result", CURLINFO_SSL_VERIFYRESULT}, {"redirect_count", CURLINFO_REDIRECT_COUNT}, {"total_time", CURLINFO_TOTAL_TIME}, {"namelookup_time", CURLINFO_NAMELOOKUP_TIME}, {"connect_time", CURLINFO_CONNECT_TIME},
+        {"pretransfer_time", CURLINFO_PRETRANSFER_TIME}, {"size_upload", CURLINFO_SIZE_UPLOAD}, {"size_download", CURLINFO_SIZE_DOWNLOAD}, {"size_delivered", CURLINFO_SIZE_DELIVERED}, {"speed_download", CURLINFO_SPEED_DOWNLOAD},
+        {"speed_upload", CURLINFO_SPEED_UPLOAD}, {"download_content_length", CURLINFO_CONTENT_LENGTH_DOWNLOAD}, {"upload_content_length", CURLINFO_CONTENT_LENGTH_UPLOAD}, {"starttransfer_time", CURLINFO_STARTTRANSFER_TIME},
+        {"redirect_time", CURLINFO_REDIRECT_TIME}, {"redirect_url", CURLINFO_REDIRECT_URL}, {"primary_ip", CURLINFO_PRIMARY_IP}, {"certinfo", CURLINFO_CERTINFO}, {"primary_port", CURLINFO_PRIMARY_PORT}, {"local_ip", CURLINFO_LOCAL_IP},
+        {"local_port", CURLINFO_LOCAL_PORT}, {"http_version", CURLINFO_HTTP_VERSION}, {"protocol", CURLINFO_PROTOCOL}, {"ssl_verifyresult", CURLINFO_PROXY_SSL_VERIFYRESULT}, {"scheme", CURLINFO_SCHEME},
+        {"appconnect_time_us", CURLINFO_APPCONNECT_TIME_T}, {"queue_time_us", CURLINFO_QUEUE_TIME_T}, {"connect_time_us", CURLINFO_CONNECT_TIME_T}, {"namelookup_time_us", CURLINFO_NAMELOOKUP_TIME_T},
+        {"pretransfer_time_us", CURLINFO_PRETRANSFER_TIME_T}, {"redirect_time_us", CURLINFO_REDIRECT_TIME_T}, {"starttransfer_time_us", CURLINFO_STARTTRANSFER_TIME_T}, {"posttransfer_time_us", CURLINFO_POSTTRANSFER_TIME_T},
+        {"total_time_us", CURLINFO_TOTAL_TIME_T}, {"effective_method", CURLINFO_EFFECTIVE_METHOD}, {"capath", CURLINFO_CAPATH}, {"cainfo", CURLINFO_CAINFO}, {"used_proxy", CURLINFO_USED_PROXY}, {"httpauth_used", CURLINFO_HTTPAUTH_USED},
+        {"proxyauth_used", CURLINFO_PROXYAUTH_USED}, {"conn_id", CURLINFO_CONN_ID}};
+    Arr *a = arr_new(vm);
+    for (u32 i = 0; i < sizeof all / sizeof *all; i++) arr_put(vm, a, all[i].name, curl_info(vm, c, all[i].id));
+    if (curl_opt(c, -CURLINFO_HEADER_OUT)) arr_put(vm, a, "request_header", curl_info(vm, c, CURLINFO_HEADER_OUT));
+    return ARR(a);
+}
+STD(curl_version) {
+    curl_version_info_data *d = curl_version_info(CURLVERSION_NOW);
+    Arr *a = arr_new(vm), *p = arr_new(vm), *f = arr_new(vm);
+    for (const char *const *s = d->protocols; *s; s++) arr_push(vm, p, str_lit(vm, *s));
+    for (const char *const *s = d->feature_names; *s; s++) arr_put(vm, f, *s, YES);
+    arr_put(vm, a, "version_number", INT(d->version_num)); arr_put(vm, a, "age", INT(d->age)); arr_put(vm, a, "features", INT(d->features)); arr_put(vm, a, "feature_list", ARR(f));
+    arr_put(vm, a, "ssl_version_number", INT(0)); arr_put(vm, a, "version", str_lit(vm, d->version)); arr_put(vm, a, "host", str_lit(vm, d->host)); arr_put(vm, a, "ssl_version", str_lit(vm, d->ssl_version));
+    arr_put(vm, a, "libz_version", str_lit(vm, d->libz_version)); arr_put(vm, a, "protocols", ARR(p));
+    return ARR(a);
+}
+
+// ---- file_get_contents and file, of an address
+static Value url_get(Vm *vm, const char *what, Value *url, Value *context, i64 at, i64 most, int flags) { // flags: of file(), or -1 for the whole text. The context of PHP: [http: [method:, header:, content:, ...], ssl: [...]]
+    Value self = curl_new(vm), line = NIL, x = NIL;
+    Curl *c = THING(self);
+    c->what = what; c->self = self; c->at = at; c->most = most; c->to = TO_TEXT; c->flags = flags;
+    c->heads = ARR(arr_new(vm));
+    #define SET(id, y) (x = (y), line = vm->failed ? line : curl_set(vm, c, id, &x), drop(vm, x))
+    SET(CURLOPT_URL, copy(*url));
+    Value *http = context->t == T_ARR ? arr_get(context->a, "http") : NULL, *ssl = context->t == T_ARR ? arr_get(context->a, "ssl") : NULL, *o;
+    #define HAS(in, name) (in && in->t == T_ARR && (o = arr_get(in->a, name)))
+    bool follow = !HAS(http, "follow_location") || truth(o);
+    SET(CURLOPT_FOLLOWLOCATION, BOOL(follow));
+    if (HAS(http, "content")) SET(CURLOPT_POSTFIELDS, STR(to_str(vm, o)));
+    if (HAS(http, "method")) { SET(CURLOPT_CUSTOMREQUEST, copy(*o)); if (o->t == T_STR && !strcmp(o->s->s, "HEAD")) SET(CURLOPT_NOBODY, YES); }
+    if (HAS(http, "header")) {
+        if (o->t == T_ARR) SET(CURLOPT_HTTPHEADER, copy(*o));
+        else {
+            Str *s = to_str(vm, o);
+            Value all = ARR(arr_new(vm));
+            for (char *p = s->s; *p;) { size_t k = strcspn(p, "\r\n"); if (k) arr_push(vm, all.a, TXT(p, k)); p += k; p += strspn(p, "\r\n"); }
+            drop(vm, STR(s));
+            SET(CURLOPT_HTTPHEADER, all);
+        }
+    }
+    if (HAS(http, "user_agent")) SET(CURLOPT_USERAGENT, copy(*o));
+    if (HAS(http, "proxy") && o->t == T_STR) SET(CURLOPT_PROXY, str_lit(vm, o->s->s + (strncmp(o->s->s, "tcp://", 6) ? 0 : 6)));
+    if (HAS(http, "max_redirects")) SET(CURLOPT_MAXREDIRS, copy(*o));
+    if (HAS(http, "protocol_version") && (o->t == T_FLT ? o->d == 1.0 : o->t == T_STR && !strcmp(o->s->s, "1.0"))) SET(CURLOPT_HTTP_VERSION, INT(CURL_HTTP_VERSION_1_0));
+    if (HAS(http, "timeout")) { Value t; if (to_num(o, &t)) SET(CURLOPT_TIMEOUT_MS, INT((i64)(dbl(t) * 1000))); }
+    if (HAS(http, "ignore_errors")) c->quiet = truth(o);
+    if (HAS(ssl, "verify_peer") && !truth(o)) { SET(CURLOPT_SSL_VERIFYPEER, INT(0)); SET(CURLOPT_SSL_VERIFYHOST, INT(0)); }
+    if (HAS(ssl, "verify_peer_name") && !truth(o)) SET(CURLOPT_SSL_VERIFYHOST, INT(0));
+    if (HAS(ssl, "cafile")) SET(CURLOPT_CAINFO, copy(*o));
+    if (HAS(ssl, "capath")) SET(CURLOPT_CAPATH, copy(*o));
+    if (HAS(ssl, "local_cert")) SET(CURLOPT_SSLCERT, copy(*o));
+    if (HAS(ssl, "local_pk")) SET(CURLOPT_SSLKEY, copy(*o));
+    if (HAS(ssl, "passphrase")) SET(CURLOPT_KEYPASSWD, copy(*o));
+    #undef HAS
+    #undef SET
+    if (!vm->failed) line = curl_begin(vm, c);
+    if (vm->failed) { drop(vm, self); return line; }
+    c->who = ph_waits(vm, -1);
+    return NIL;
+}
+static Value url_over(Vm *vm, Curl *c) {
+    long code = 0;
+    curl_easy_getinfo(c->h, CURLINFO_RESPONSE_CODE, &code);
+    Value *last = NULL;
+    EACH(c->heads.a, i, x) if (!strncmp(x->s->s, "HTTP/", 5)) last = x;
+    set(vm, &stdx_of(vm)->heads, copy(c->heads));
+    if (c->code) return io_wrong(vm, 0, "%s(): Failed to open stream: %s", c->what, *c->error ? c->error : curl_easy_strerror(c->code));
+    if (code >= 400 && !c->quiet) return io_wrong(vm, 0, "%s(): Failed to open stream: HTTP request failed! %s", c->what, last ? last->s->s : "");
+    size_t at = c->at < c->body->len ? (size_t)c->at : c->body->len, n = c->body->len - at;
+    if (c->most >= 0 && (u64)c->most < n) n = (size_t)c->most;
+    if (c->flags >= 0) return lines_of(vm, c->body->s, c->body->len, c->flags);
+    if (at || n < c->body->len) return TXT(c->body->s + at, n);
+    Value r = STR(c->body);
+    c->body = NULL;
+    return r;
+}
+STD(http_get_last_response_headers) { return copy(stdx_of(vm)->heads); }
+STD(http_clear_last_response_headers) { set(vm, &stdx_of(vm)->heads, NIL); return NIL; }
+
+// ---- zlib. bits: 15 zlib, 31 gzip, -15 nothing around, 47 it looks
+static Value squeeze(Vm *vm, Value *s, i64 level, i64 bits, int which) {
+    if (level < -1 || level > 9) RAISE("ValueError", "(): Argument #2 ($level) must be between -1 and 9");
+    if (bits != 15 && bits != 31 && bits != -15) RAISE("ValueError", "(): Argument #%d ($encoding) must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE", which);
+    z_stream z = {.next_in = (u8 *)s->s->s, .avail_in = s->s->len};
+    if (deflateInit2(&z, (int)level, Z_DEFLATED, (int)bits, 8, Z_DEFAULT_STRATEGY)) return NO;
+    size_t most = deflateBound(&z, s->s->len);
+    Str *r = str_new(vm, NULL, most);
+    z.next_out = (u8 *)r->s; z.avail_out = (u32)most;
+    deflate(&z, Z_FINISH);
+    r->len = (u32)z.total_out; r->s[r->len] = 0;
+    deflateEnd(&z);
+    return STR(r);
+}
+static Value unsqueeze(Vm *vm, const char *name, Value *s, i64 most, int bits) {
+    if (most < 0) RAISE("ValueError", "(): Argument #2 ($max_length) must be greater than or equal to 0");
+    z_stream z = {.next_in = (u8 *)s->s->s, .avail_in = s->s->len};
+    if (inflateInit2(&z, bits)) return NO;
+    Str *r = str_new(vm, "", 0);
+    char b[1 << 14];
+    int e;
+    do {
+        z.next_out = (u8 *)b; z.avail_out = sizeof b;
+        e = inflate(&z, Z_NO_FLUSH);
+        r = str_add(vm, r, b, sizeof b - z.avail_out);
+        if (most && r->len > most) e = Z_BUF_ERROR;
+    } while (e == Z_OK && (z.avail_in || !z.avail_out));
+    inflateEnd(&z);
+    if (e == Z_STREAM_END) return STR(r);
+    drop(vm, STR(r));
+    return io_wrong(vm, 0, "%s(): %s", name, e == Z_BUF_ERROR && most ? "insufficient memory" : "data error");
+}
+STD(gzcompress) { return squeeze(vm, v, v[1].i, v[2].i, 3); }
+STD(zlib_encode) { return squeeze(vm, v, v[2].i, v[1].i, 2); }
+STD(gzuncompress) { return unsqueeze(vm, "gzuncompress", v, v[1].i, 15); }
+STD(gzinflate) { return unsqueeze(vm, "gzinflate", v, v[1].i, -15); }
+STD(gzdecode) { return unsqueeze(vm, "gzdecode", v, v[1].i, 31); }
+STD(zlib_decode) { return unsqueeze(vm, "zlib_decode", v, v[1].i, 47); }
+
 // ------------------------------------------------------------------------------------ the tables
 
+static const StdConst *curl_const(const char *name, size_t n) { // CURLOPT_...: curl has the names
+    static _Thread_local StdConst c;
+    char b[64];
+    if (n < 9 || n >= 8 + sizeof b || strncmp(name, "CURLOPT_", 8)) return NULL;
+    memcpy(b, name + 8, n - 8);
+    b[n - 8] = 0;
+    const struct curl_easyoption *o = curl_easy_option_by_name(b);
+    if (!o || strcmp(o->name, b)) return NULL;
+    c = (StdConst){o->name, INT(o->id), NULL};
+    return &c;
+}
 static const StdConst stdx_consts[] = {
     {"PDO.PARAM_NULL", {.i = 0, .t = T_INT}, NULL}, {"PDO.PARAM_INT", {.i = 1, .t = T_INT}, NULL}, {"PDO.PARAM_STR", {.i = 2, .t = T_INT}, NULL}, {"PDO.PARAM_LOB", {.i = 3, .t = T_INT}, NULL}, {"PDO.PARAM_BOOL", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_DEFAULT", {.i = 0, .t = T_INT}, NULL}, {"PDO.FETCH_ASSOC", {.i = 2, .t = T_INT}, NULL}, {"PDO.FETCH_NUM", {.i = 3, .t = T_INT}, NULL}, {"PDO.FETCH_BOTH", {.i = 4, .t = T_INT}, NULL}, {"PDO.FETCH_OBJ", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_COLUMN", {.i = 7, .t = T_INT}, NULL}, {"PDO.FETCH_KEY_PAIR", {.i = 12, .t = T_INT}, NULL}, {"PDO.FETCH_GROUP", {.i = 65536, .t = T_INT}, NULL}, {"PDO.FETCH_UNIQUE", {.i = 196608, .t = T_INT}, NULL}, {"PDO.ATTR_TIMEOUT", {.i = 2, .t = T_INT}, NULL}, {"PDO.ATTR_ERRMODE", {.i = 3, .t = T_INT}, NULL}, {"PDO.ATTR_SERVER_VERSION", {.i = 4, .t = T_INT}, NULL}, {"PDO.ATTR_CLIENT_VERSION", {.i = 5, .t = T_INT}, NULL}, {"PDO.ATTR_DRIVER_NAME", {.i = 16, .t = T_INT}, NULL}, {"PDO.ATTR_DEFAULT_FETCH_MODE", {.i = 19, .t = T_INT}, NULL}, {"PDO.ERRMODE_EXCEPTION", {.i = 2, .t = T_INT}, NULL},
 #define K(name, n) {#name, INT(n), NULL}
@@ -1620,6 +2150,41 @@ static const StdConst stdx_consts[] = {
     {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
+    K(CURLOPT_RETURNTRANSFER, 19913), K(CURLOPT_BINARYTRANSFER, 19914), K(CURLOPT_SAFE_UPLOAD, -1), K(ZLIB_ENCODING_RAW, -15), K(ZLIB_ENCODING_GZIP, 31), K(ZLIB_ENCODING_DEFLATE, 15), K(FORCE_GZIP, 31), K(FORCE_DEFLATE, 15), // the other CURLOPT_: see std_const()
+#define C(name) K(name, name)
+    C(CURLFOLLOW_ALL), C(CURLFOLLOW_OBEYCODE), C(CURLFOLLOW_FIRSTONLY), C(CURLE_ABORTED_BY_CALLBACK), C(CURLE_BAD_CALLING_ORDER), C(CURLE_BAD_CONTENT_ENCODING), C(CURLE_BAD_DOWNLOAD_RESUME), C(CURLE_BAD_FUNCTION_ARGUMENT),
+    C(CURLE_BAD_PASSWORD_ENTERED), C(CURLE_COULDNT_CONNECT), C(CURLE_COULDNT_RESOLVE_HOST), C(CURLE_COULDNT_RESOLVE_PROXY), C(CURLE_FAILED_INIT), C(CURLE_FILE_COULDNT_READ_FILE), C(CURLE_FTP_ACCESS_DENIED),
+    C(CURLE_FTP_BAD_DOWNLOAD_RESUME), C(CURLE_FTP_CANT_GET_HOST), C(CURLE_FTP_CANT_RECONNECT), C(CURLE_FTP_COULDNT_GET_SIZE), C(CURLE_FTP_COULDNT_RETR_FILE), C(CURLE_FTP_COULDNT_SET_ASCII), C(CURLE_FTP_COULDNT_SET_BINARY),
+    C(CURLE_FTP_COULDNT_STOR_FILE), C(CURLE_FTP_COULDNT_USE_REST), C(CURLE_FTP_PARTIAL_FILE), C(CURLE_FTP_PORT_FAILED), C(CURLE_FTP_QUOTE_ERROR), C(CURLE_FTP_USER_PASSWORD_INCORRECT), C(CURLE_FTP_WEIRD_227_FORMAT),
+    C(CURLE_FTP_WEIRD_PASS_REPLY), C(CURLE_FTP_WEIRD_PASV_REPLY), C(CURLE_FTP_WEIRD_SERVER_REPLY), C(CURLE_FTP_WEIRD_USER_REPLY), C(CURLE_FTP_WRITE_ERROR), C(CURLE_FUNCTION_NOT_FOUND), C(CURLE_GOT_NOTHING), C(CURLE_HTTP_NOT_FOUND),
+    C(CURLE_HTTP_PORT_FAILED), C(CURLE_HTTP_POST_ERROR), C(CURLE_HTTP_RANGE_ERROR), C(CURLE_HTTP_RETURNED_ERROR), C(CURLE_LIBRARY_NOT_FOUND), C(CURLE_MALFORMAT_USER), C(CURLE_OK), C(CURLE_OPERATION_TIMEDOUT),
+    C(CURLE_OPERATION_TIMEOUTED), C(CURLE_OUT_OF_MEMORY), C(CURLE_PARTIAL_FILE), C(CURLE_READ_ERROR), C(CURLE_RECV_ERROR), C(CURLE_SEND_ERROR), C(CURLE_SHARE_IN_USE), C(CURLE_SSL_CACERT), C(CURLE_SSL_CERTPROBLEM), C(CURLE_SSL_CIPHER),
+    C(CURLE_SSL_CONNECT_ERROR), C(CURLE_SSL_ENGINE_NOTFOUND), C(CURLE_SSL_ENGINE_SETFAILED), C(CURLE_SSL_PEER_CERTIFICATE), C(CURLE_SSL_PINNEDPUBKEYNOTMATCH), C(CURLE_TOO_MANY_REDIRECTS), C(CURLE_UNSUPPORTED_PROTOCOL),
+    C(CURLE_URL_MALFORMAT), C(CURLE_URL_MALFORMAT_USER), C(CURLE_WRITE_ERROR), C(CURLINFO_CONNECT_TIME), C(CURLINFO_CONTENT_LENGTH_DOWNLOAD), C(CURLINFO_CONTENT_LENGTH_UPLOAD), C(CURLINFO_CONTENT_TYPE), C(CURLINFO_EFFECTIVE_URL),
+    C(CURLINFO_FILETIME), C(CURLINFO_HEADER_OUT), C(CURLINFO_HEADER_SIZE), C(CURLINFO_HTTP_CODE), C(CURLINFO_NAMELOOKUP_TIME), C(CURLINFO_PRETRANSFER_TIME), C(CURLINFO_PRIVATE), C(CURLINFO_REDIRECT_COUNT), C(CURLINFO_REDIRECT_TIME),
+    C(CURLINFO_REQUEST_SIZE), C(CURLINFO_SIZE_DOWNLOAD), C(CURLINFO_SIZE_UPLOAD), C(CURLINFO_SPEED_DOWNLOAD), C(CURLINFO_SPEED_UPLOAD), C(CURLINFO_SSL_VERIFYRESULT), C(CURLINFO_STARTTRANSFER_TIME), C(CURLINFO_TOTAL_TIME),
+    C(CURLINFO_EFFECTIVE_METHOD), C(CURLINFO_CAPATH), C(CURLINFO_CAINFO), C(CURLINFO_HTTPAUTH_USED), C(CURLINFO_PROXYAUTH_USED), C(CURLPROXY_HTTP), C(CURLPROXY_SOCKS4), C(CURLPROXY_SOCKS5), C(CURL_HTTP_VERSION_1_0),
+    C(CURL_HTTP_VERSION_1_1), C(CURL_HTTP_VERSION_NONE), C(CURL_NETRC_IGNORED), C(CURL_NETRC_OPTIONAL), C(CURL_NETRC_REQUIRED), C(CURL_SSLVERSION_DEFAULT), C(CURL_SSLVERSION_SSLv2), C(CURL_SSLVERSION_SSLv3), C(CURL_SSLVERSION_TLSv1),
+    C(CURL_TIMECOND_IFMODSINCE), C(CURL_TIMECOND_IFUNMODSINCE), C(CURL_TIMECOND_LASTMOD), C(CURL_TIMECOND_NONE), C(CURL_VERSION_ASYNCHDNS), C(CURL_VERSION_CONV), C(CURL_VERSION_DEBUG), C(CURL_VERSION_GSSNEGOTIATE), C(CURL_VERSION_IDN),
+    C(CURL_VERSION_IPV6), C(CURL_VERSION_LARGEFILE), C(CURL_VERSION_LIBZ), C(CURL_VERSION_NTLM), C(CURL_VERSION_SPNEGO), C(CURL_VERSION_SSL), C(CURL_VERSION_SSPI), C(CURLAUTH_ANY), C(CURLAUTH_ANYSAFE), C(CURLAUTH_BASIC),
+    C(CURLAUTH_DIGEST), C(CURLAUTH_GSSNEGOTIATE), C(CURLAUTH_NONE), C(CURLAUTH_NTLM), C(CURLINFO_HTTP_CONNECTCODE), C(CURLE_FILESIZE_EXCEEDED), C(CURLINFO_HTTPAUTH_AVAIL), C(CURLINFO_RESPONSE_CODE), C(CURLINFO_PROXYAUTH_AVAIL),
+    C(CURL_IPRESOLVE_V4), C(CURL_IPRESOLVE_V6), C(CURL_IPRESOLVE_WHATEVER), C(CURLE_FTP_SSL_FAILED), C(CURLINFO_OS_ERRNO), C(CURLINFO_NUM_CONNECTS), C(CURLINFO_SSL_ENGINES), C(CURLINFO_COOKIELIST), C(CURLFTPMETHOD_DEFAULT),
+    C(CURLFTPMETHOD_MULTICWD), C(CURLFTPMETHOD_NOCWD), C(CURLFTPMETHOD_SINGLECWD), C(CURLINFO_FTP_ENTRY_PATH), C(CURLE_SSL_CACERT_BADFILE), C(CURLE_SSH), C(CURLUSESSL_ALL), C(CURLUSESSL_CONTROL), C(CURLUSESSL_NONE), C(CURLUSESSL_TRY),
+    C(CURLPAUSE_ALL), C(CURLPAUSE_CONT), C(CURLPAUSE_RECV), C(CURLPAUSE_RECV_CONT), C(CURLPAUSE_SEND), C(CURLPAUSE_SEND_CONT), C(CURL_READFUNC_ABORT), C(CURL_READFUNC_PAUSE), C(CURL_WRITEFUNC_PAUSE), C(CURLPROXY_SOCKS4A),
+    C(CURLPROXY_SOCKS5_HOSTNAME), C(CURLINFO_REDIRECT_URL), C(CURLINFO_APPCONNECT_TIME), C(CURLINFO_PRIMARY_IP), C(CURLINFO_CERTINFO), C(CURL_REDIR_POST_301), C(CURL_REDIR_POST_302), C(CURL_REDIR_POST_ALL), C(CURLAUTH_DIGEST_IE),
+    C(CURLINFO_CONDITION_UNMET), C(CURLPROTO_ALL), C(CURLPROTO_DICT), C(CURLPROTO_FILE), C(CURLPROTO_FTP), C(CURLPROTO_FTPS), C(CURLPROTO_HTTP), C(CURLPROTO_HTTPS), C(CURLPROTO_SCP), C(CURLPROTO_SFTP), C(CURLPROTO_TFTP),
+    C(CURLPROXY_HTTP_1_0), C(CURL_VERSION_CURLDEBUG), C(CURLPROTO_IMAP), C(CURLPROTO_IMAPS), C(CURLPROTO_POP3), C(CURLPROTO_POP3S), C(CURLPROTO_SMTP), C(CURLPROTO_SMTPS), C(CURLINFO_LOCAL_IP), C(CURLINFO_LOCAL_PORT),
+    C(CURLINFO_PRIMARY_PORT), C(CURLPROTO_GOPHER), C(CURLAUTH_ONLY), C(CURL_VERSION_TLSAUTH_SRP), C(CURLSSLOPT_ALLOW_BEAST), C(CURL_REDIR_POST_303), C(CURL_HTTP_VERSION_2_0), C(CURL_VERSION_HTTP2), C(CURL_SSLVERSION_TLSv1_0),
+    C(CURL_SSLVERSION_TLSv1_1), C(CURL_SSLVERSION_TLSv1_2), C(CURLHEADER_SEPARATE), C(CURLHEADER_UNIFIED), C(CURLAUTH_NEGOTIATE), C(CURL_VERSION_GSSAPI), C(CURLPROTO_SMB), C(CURLPROTO_SMBS), C(CURL_VERSION_KERBEROS5),
+    C(CURL_VERSION_UNIX_SOCKETS), C(CURL_HTTP_VERSION_2), C(CURLSSLOPT_NO_REVOKE), C(CURL_HTTP_VERSION_2TLS), C(CURL_VERSION_PSL), C(CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE), C(CURLINFO_HTTP_VERSION), C(CURLE_WEIRD_SERVER_REPLY),
+    C(CURL_SSLVERSION_TLSv1_3), C(CURL_VERSION_HTTPS_PROXY), C(CURLINFO_PROTOCOL), C(CURLINFO_PROXY_SSL_VERIFYRESULT), C(CURLINFO_SCHEME), C(CURLPROXY_HTTPS), C(CURL_SSLVERSION_MAX_DEFAULT), C(CURL_SSLVERSION_MAX_NONE),
+    C(CURL_SSLVERSION_MAX_TLSv1_0), C(CURL_SSLVERSION_MAX_TLSv1_1), C(CURL_SSLVERSION_MAX_TLSv1_2), C(CURL_SSLVERSION_MAX_TLSv1_3), C(CURLAUTH_GSSAPI), C(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T), C(CURLINFO_CONTENT_LENGTH_UPLOAD_T),
+    C(CURLINFO_SIZE_DOWNLOAD_T), C(CURLINFO_SIZE_UPLOAD_T), C(CURLINFO_SPEED_DOWNLOAD_T), C(CURLINFO_SPEED_UPLOAD_T), C(CURL_VERSION_MULTI_SSL), C(CURL_VERSION_BROTLI), C(CURLINFO_FILETIME_T), C(CURLAUTH_BEARER),
+    C(CURLINFO_QUEUE_TIME_T), C(CURLINFO_APPCONNECT_TIME_T), C(CURLINFO_CONNECT_TIME_T), C(CURLINFO_NAMELOOKUP_TIME_T), C(CURLINFO_PRETRANSFER_TIME_T), C(CURLINFO_REDIRECT_TIME_T), C(CURLINFO_STARTTRANSFER_TIME_T),
+    C(CURLINFO_TOTAL_TIME_T), C(CURLINFO_USED_PROXY), C(CURLINFO_POSTTRANSFER_TIME_T), C(CURLINFO_CONN_ID), C(CURLINFO_SIZE_DELIVERED), C(CURL_VERSION_ALTSVC), C(CURL_VERSION_HTTP3), C(CURLINFO_RETRY_AFTER), C(CURL_HTTP_VERSION_3),
+    C(CURLSSLOPT_NO_PARTIALCHAIN), C(CURLSSLOPT_REVOKE_BEST_EFFORT), C(CURLPROTO_MQTT), C(CURLSSLOPT_NATIVE_CA), C(CURL_VERSION_UNICODE), C(CURL_VERSION_ZSTD), C(CURLE_PROXY), C(CURLINFO_PROXY_ERROR), C(CURL_VERSION_HSTS),
+    C(CURLAUTH_AWS_SIGV4), C(CURLINFO_REFERER), C(CURL_VERSION_GSASL), C(CURLSSLOPT_AUTO_CLIENT_CERT), C(CURL_HTTP_VERSION_3ONLY),
+#undef C
 #undef K
 #define K(name, text) {#name, {.t = T_STR}, text}
     K(DATE_ATOM, "Y-m-d\\TH:i:sP"), K(DATE_COOKIE, "l, d-M-Y H:i:s T"), K(DATE_ISO8601, "Y-m-d\\TH:i:sO"), K(DATE_ISO8601_EXPANDED, "X-m-d\\TH:i:sP"), K(DATE_RFC822, "D, d M y H:i:s O"), K(DATE_RFC850, "l, d-M-y H:i:s T"),
@@ -1629,6 +2194,37 @@ static const StdConst stdx_consts[] = {
 };
 #define PH(...) {#__VA_ARGS__, NULL}
 static const Std stdx_fns[] = {
+    // the network
+    {"!curl_init(?string $url = null): object", f_curl_init}, {"!curl_setopt(mixed $handle, int $option, mixed $value): bool", f_curl_setopt}, {"!curl_setopt_array(mixed $handle, array $options): bool", f_curl_setopt_array},
+    {"!curl_copy_handle(mixed $handle): object", f_curl_copy_handle}, {"!curl_reset(mixed $handle): void", f_curl_reset}, {"!curl_errno(mixed $handle): int", f_curl_errno}, {"!curl_error(mixed $handle): string", f_curl_error},
+    {"curl_strerror(int $error_code): string", f_curl_strerror}, {"!curl_pause(mixed $handle, int $flags): int", f_curl_pause}, {"!curl_escape(mixed $handle, string $string): string|false", f_curl_escape},
+    {"!curl_unescape(mixed $handle, string $string): string|false", f_curl_unescape}, {"!curl_getinfo(mixed $handle, ?int $option = null): mixed", f_curl_getinfo}, {"!curl_version(): array", f_curl_version},
+    {"!_curl_begin(mixed $handle): bool", f__curl_begin}, {"!_curl_next(mixed $handle): ?array", f__curl_next}, {"!_curl_said(mixed $handle, mixed $answer): bool", f__curl_said}, {"!_curl_end(mixed $handle): string|bool", f__curl_end},
+    PH(fn curl_exec($handle) {
+        if (!_curl_begin($handle)) return false;
+        try {
+            while ($e = _curl_next($handle)) {
+                [$f, $file, $x] = $e;
+                if (is_array($x)) $r = $f ? $f($handle, ...$x) : 0;
+                elseif (is_int($x)) $r = $f ? $f($handle, $file, $x) : fread($file, $x);
+                elseif ($f) $r = $f($handle, $x);
+                elseif ($file !== null) $r = fwrite($file, $x);
+                else { echo $x; $r = strlen($x) }
+                if (!_curl_said($handle, $r)) break
+            }
+        } finally { $r = _curl_end($handle) }
+        return $r
+    }),
+    PH(fn curl_close($handle) => null),
+    PH(fn CURLFile($filename, $mime_type = null, $posted_filename = null) => ["type": "CURLFile", "name": $filename, "mime": $mime_type ?? "", "postname": $posted_filename ?? ""]),
+    PH(fn curl_file_create($filename, $mime_type = null, $posted_filename = null) => CURLFile($filename, $mime_type, $posted_filename)),
+    PH(fn CURLStringFile($data, $postname, $mime = "application/octet-stream") => ["type": "CURLStringFile", "data": $data, "postname": $postname, "mime": $mime]),
+    PH(fn stream_context_create($options = null, $params = null) => $options ?? []),
+    {"!http_get_last_response_headers(): ?array", f_http_get_last_response_headers}, {"!http_clear_last_response_headers(): void", f_http_clear_last_response_headers},
+    {"!gzcompress(string $data, int $level = -1, int $encoding = 15): string|false", f_gzcompress}, {"!gzdeflate(string $data, int $level = -1, int $encoding = -15): string|false", f_gzcompress},
+    {"!gzencode(string $data, int $level = -1, int $encoding = 31): string|false", f_gzcompress}, {"!zlib_encode(string $data, int $encoding, int $level = -1): string|false", f_zlib_encode},
+    {"!gzuncompress(string $data, int $max_length = 0): string|false", f_gzuncompress}, {"!gzinflate(string $data, int $max_length = 0): string|false", f_gzinflate},
+    {"!gzdecode(string $data, int $max_length = 0): string|false", f_gzdecode}, {"!zlib_decode(string $data, int $max_length = 0): string|false", f_zlib_decode},
     // files
     {"!error_get_last(): ?array", f_error_get_last}, {"!error_clear_last(): void", f_error_clear_last}, {"!_wrong(string $message): bool", f__wrong},
     {"!file_exists(path $filename): bool", f_file_exists}, {"!is_file(path $filename): bool", f_is_file}, {"!is_dir(path $filename): bool", f_is_dir}, {"!is_link(path $filename): bool", f_is_link},
