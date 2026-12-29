@@ -10,9 +10,10 @@ fn ask($at, $path, $for) { $e = clock() + $for; $c = null; while (clock() < $e) 
 foreach (["/compute", "/wait", "/turn"] as $path) for ($try = 0; $try < 4; $try++) { // it depends on what else the computer does
     $all = []; for ($i = 0; $i < 6; $i++) $all[] = runco runth ask($at, $path, 1.6);
     $two = 0; for ($i = 0; $i < 140; $i++) { sleep(0.01); if (_http_load($s)[0] === 2) $two++; } foreach ($all as $t) $t.wait();
+    for ($i = 0; $i < 300 && _http_load($s)[0] > 1; $i++) sleep(0.01); // a trial that something else disturbed is not made again while there is work
     if ($try < 3 && ($path === "/compute" ? $two <= 50 : $two >= 90)) continue;
     echo $path, " ", $path === "/compute" ? $two > 50 ? "two threads" : "one thread, $two" : ($two < 100 ? "one thread" : "two threads, $two"), "\n";
-    for ($i = 0; $i < 300 && _http_load($s)[0] > 1; $i++) sleep(0.01); echo _http_load($s)[0], "\n"; break;
+    echo _http_load($s)[0], "\n"; break;
 }
 $f = fopen("php://memory", "r"); try { http_serve("127.0.0.1:0", fn($r) => $f, ["threads": 2]); } catch (TypeError $e) { echo $e.message, "\n"; }
 fclose($s); $srv.wait(); echo "over\n";

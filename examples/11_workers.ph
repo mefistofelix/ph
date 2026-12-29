@@ -4,7 +4,7 @@
 
 fn line($event, $more = "") => sprintf("v=1 event=%s ts=%d000%s\n", $event, (int)(microtime(true) * 1e6), $more);
 
-// ---- a worker
+// ---- a worker, by hand. http_serve(8080, fn($req) { page($req); }) alone does all this: it finds the socket of its parent, takes as many threads as they are worth and says the same lines
 
 fn page($req) { // what the program does. Here: a page that takes some time
     $id = bin2hex(random_bytes(6)); $began = hrtime(true);

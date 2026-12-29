@@ -2253,7 +2253,7 @@ static void http_told(Th *th, Task *t) { // the page is ready
             h->status = 500;
         }
     }
-    if (w->door) w->door->open--;
+    if (w->enough) w->door->open--;
     if (w->door && w->door->told) http_say(h, "end");
     if (w->eye) { atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed); atomic_store_explicit(&w->eye->spent, w->eye->spent + ph_now() - h->began, memory_order_relaxed); }
     if (w->door && w->door->turn != w->turn) { w->turn = w->door->turn; w->shed = w->n / w->door->parts; }
@@ -2281,7 +2281,7 @@ static void http_go(Th *th, Http *h) { // is the request here?
     t->tell = http_told; t->x = h;
     h->at = PAGE;
     h->began = ph_now();
-    if (w->door) w->door->open++;
+    if (w->enough) w->door->open++;
     if (w->door && w->door->told) { h->id = ++w->door->ids; http_say(h, "start"); }
     *th->last = t;
     th->last = &t->next;
@@ -2299,7 +2299,7 @@ static void http_came(Stream *s) { // something came, or has gone
 static void site_again(uv_timer_t *t) { Site *w = t->data; if (w->eye) look_at(w->th, w->eye); }
 static void site_later(Site *w, double s) { if (!w->again) w->again = timer_new(w->th, w); uv_timer_start(w->again, site_again, ms(s), 0); }
 static bool site_full(Site *w) { // this process makes as many pages as its parent counts on: if another one has less to do it can take who comes. If it is still there after a moment it is ours
-    w->gave = w->enough && !w->gave && w->door->open >= w->enough;
+    w->gave = w->enough && !w->gave && w->door->open >= w->enough; // by all its threads
     if (w->gave) site_later(w, 0.002);
     return w->gave;
 }
@@ -2420,7 +2420,7 @@ STD(_http_serve) { // $socket, $function, $options, is it a thread that helps an
     double threads = option(v + 2, "threads", 0);
     Site *w = take(th, sizeof *w);
     *w = (Site){.th = th, .who = nobody, .of = copy(v[0]), .fn = copy(v[1]), .options = copy(v[2]), .globals = co_globals(th), .most = (size_t)option(v + 2, "max_body", 8388608), .wait = option(v + 2, "timeout", 60),
-        .needs = 1, .every = option(v + 2, "every", 0.5), .enough = (u32)option(v + 2, "concurrency", 0), .pause = 4, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
+        .needs = 1, .every = option(v + 2, "every", 0.5), .enough = s->kind == S_DOOR ? (u32)option(v + 2, "concurrency", 0) : 0, .pause = 4, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
     w->globals->rc++;
     const char *no = NULL;
     if (s->kind == S_DOOR) {

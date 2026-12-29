@@ -675,6 +675,7 @@ ph with more threads, on Windows, `hello`, 128 connections, the client on 8 of t
   They stay if there are more pages in a second (at least 30% of what they could add), or as many but each sooner by 30% and a millisecond. If not they go away, and the next trial is later, from 4 to 256 windows, unless the pages grow
   meanwhile. They go 1, 2, 4, 8 while it is worth it, and away one at a time when the others would be busy for less than half of the time. No thread is added with less than a tenth of the memory left. So it stops by itself where pages fight for a
   lock, wait for a database, or the processors are over. A window is `every`, 0.5 seconds.
+  If something else on the computer disturbs a trial, a thread that is not needed can stay: it costs little, and goes away when there is less to do.
 - A connection stays on the thread that accepted it. When a thread is added, each of the others closes some of those that are kept open, after an answer: who had them opens a new one, that goes to who is free.
 - **`$globals` are copied to a thread when it is added**: what changes later in the main program is seen only by the pages of that thread. What all must see goes through a channel.
 - A function that captured something that cannot leave its thread, a database that is open or a file, is served by one thread, in silence; with `threads` above 1 it is an error at the start.
