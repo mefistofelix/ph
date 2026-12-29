@@ -1,0 +1,31 @@
+-- a parent that follows it
+v=1 event=ready ts=N
+from the worker /a
+v=1 event=start ts=N id=N
+v=1 event=end ts=N id=N duration_ns=N
+v=1 event=start ts=N id=N
+from the worker /slow
+v=1 event=end ts=N id=N duration_ns=N
+0
+-- a parent that dies
+v=1 event=ready ts=N
+""0
+-- a loop of our own, that gives it one connection at a time
+/1 by hand
+/2 by hand
+closed
+/3 by hand
+closed
+/4 by hand
+closed
+-- cancelled in the middle
+the task was cancelled
+the page ended
+["","",true]
+-- who says nothing, and who does not read
+"" in time
+cut
+20000000
+another coroutine is using this stream
+http_serve(): expected a socket
+nobody

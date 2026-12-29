@@ -1613,7 +1613,7 @@ struct Task {
     Box *globals; Echo *out;
     Ccall *call;                      // of C, on another thread. Until it returns nothing can be thrown here
     struct Asked *asked;              // who called this function from another thread, and waits for its value
-    struct Far *there;                // it stands for a function of ph on another thread
+    void (*tell)(Th *, Task *); void *x; // C that has to know: that this coroutine has ended; or, if only C can end it, that who waits is cancelled, which will happen when it does
     struct Line *line;                // where it waits for a channel
     double until, timer;              // until when it waits, negative: no limit. When its timer rings, 0: it has none
 };
@@ -1662,6 +1662,7 @@ static void go_next(Th *th, Task *t) { // it is the next one that runs
     th->ready = t;
 }
 static void wake(Th *th, Task *t, Value v, bool threw) { // it waited, and can go on
+    if (t->late.t && !t->call) { drop(th, v); v = t->late; t->late = NIL; threw = true; } // it was cancelled, and what it waited for had to end first
     bool next = t->on && t->on->first;
     th->tasks[t->slot].turn++;
     t->waits = false; t->on = NULL; t->got = v; t->threw = threw; t->next = NULL;
@@ -1706,6 +1707,7 @@ static void task_end(Th *th, Task *t, Value v, bool failed) {
     t->value = v; t->failed = failed;
     for (Task *w = t->waiters, *next; w; w = next) { next = w->next; t->seen = true; wake(th, w, copy(v), failed); }
     t->waiters = NULL;
+    if (t->co && t->tell) t->tell(th, t);
     if (t->co) th->alive--;
     Task *up = parent(th, t);
     if (!t->handle) task_left(th, t);
@@ -1714,6 +1716,7 @@ static void task_end(Th *th, Task *t, Value v, bool failed) {
 static void task_cancel(Th *th, Task *t) {
     if (t->ended || t->cancelled) return;
     t->cancelled = true;
+    if (!t->co && t->tell) { t->tell(th, t); return; }
     Value e = error_new(th, "Cancelled", "the task was cancelled");
     if (t->co) hurt(th, t, e); else task_end(th, t, e, true);
 }
@@ -1726,12 +1729,11 @@ static bool co_late(Th *th) { // is there an error for who runs? It goes in th->
     return true;
 }
 static Box *co_globals(Th *th) { return th->now ? th->now->globals : th->home; }
-static void far_stop(struct Far *a);
 static void hurt(Th *th, Task *t, Value err) { // an error from outside is thrown where it waits, or the next time it does
     if (t->over && !t->failed) { drop(th, t->value); t->value = err; t->failed = true; kids_cancel(th, t); return; }
     if (t->over || t->late.t) { drop(th, err); return; }
     if (!t->waits || t->call) { t->late = err; return; }
-    if (t->on && t->on->there) { t->late = err; far_stop(t->on->there); return; } // that ends first, as a child does
+    if (t->on && !t->on->co && t->on->tell) { t->late = err; t->on->tell(th, t->on); return; } // that ends first, as a child does
     if (t->on) {
         Task *on = t->on, **w = &on->waiters;
         while (*w != t) w = &(*w)->next;
@@ -2271,11 +2273,12 @@ static const char *cross(Th *th, Value *v) { // other threads will have it too, 
     return no;
 }
 typedef struct Far { PhJob j; Value f, args, globals, r; bool failed; _Atomic bool stop; Th *_Atomic on; PhTicket who; } Far; // who: its task there, by id
-static void far_stop(Far *a) { // who waited for it was cancelled
+static void far_stop(Far *a) {
     atomic_store(&a->stop, true);
     Th *on = atomic_load(&a->on);
     if (on) ph_done(on, a->who, (PhValue){PH_STOP});
 }
+static void far_tell(Th *th, Task *t) { far_stop(t->x); }
 static void line_tell(Th *th, struct Line *l);
 #ifdef PH_X
 static void doors_leave(Th *th);
@@ -2322,10 +2325,8 @@ static void far_work(void *x) {
 }
 static Value far_after(Th *th, PhJob *j) {
     Far *a = (Far *)j;
-    Task *t = task_at(th, j->who), *by = t ? t->waiters : NULL;
     Value r = a->r;
     th->failed = a->failed;
-    if (by && by->late.t) { drop(th, r); r = by->late; by->late = NIL; th->failed = true; }
     free(a);
     return r;
 }
@@ -2447,7 +2448,8 @@ NATIVE(apart) { // what runth gave, called
     if (no) { drop(th, args); drop(th, globals); RAISE("TypeError", "runth: %s cannot leave its thread", no); }
     Far *a = malloc(sizeof *a);
     *a = (Far){.j = {.after = far_after, .th = th, .who = ph_waits(th, -1)}, .f = copy(c->cap[1]), .args = args, .globals = globals};
-    task_at(th, a->j.who)->there = a;
+    Task *t = task_at(th, a->j.who);
+    t->tell = far_tell; t->x = a;
     ph_work(th, far_work, a);
     return NIL;
 }
