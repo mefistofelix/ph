@@ -1,0 +1,249 @@
+
+## requests
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 163
+
+{"method":"GET","path":"\/show","query":{"a":{"0":"1","k":"2"},"b_c":"&","d":""},"uri":"\/show?a[]=1&a[k]=2&b.c=%26&d","cookies":[],"post":[],"files":[],"body":""}
+HTTP/1.1 404 Not Found
+Content-Type: text/html; charset=UTF-8
+Content-Length: 21
+
+no POST /show me/../x
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 154
+
+{"method":"POST","path":"\/show","query":[],"uri":"\/show","cookies":{"a":"1","b":"x y","c":"3"},"post":{"x":"1","y":["2"]},"files":[],"body":"x=1&y[]=2"}
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 40
+
+{"host":"h","x-one":"1, 2","x-empty":""}
+
+## one after the other, on the same connection
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 8
+
+server 1HTTP/1.1 404 Not Found
+Content-Type: text/html; charset=UTF-8
+Content-Length: 13
+
+no POST /noneHTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 8
+Connection: close
+
+server 2
+
+## each one has its own globals
+server 1
+server 2
+server 3
+server
+
+## answers
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Transfer-Encoding: chunked
+
+8
+piece 1;
+8
+piece 2;
+8
+piece 3;
+0
+
+
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Connection: close
+
+piece 1;piece 2;piece 3;
+HTTP/1.1 404 Not Found
+Content-Type: text/html; charset=UTF-8
+Content-Length: 12
+Connection: keep-alive
+
+no GET /none
+HTTP/1.1 404 Not Found
+Content-Type: text/html; charset=UTF-8
+Content-Length: 13
+
+
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Transfer-Encoding: chunked
+
+
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 6
+
+abcdef
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 60
+
+abc
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 12
+
+child parent
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 2
+
+in
+Array
+(
+    [0] => finally
+)
+
+## headers
+HTTP/1.1 201 Created
+X-One: 1
+X-One: 2
+X-Two: 2
+Content-Type: text/plain;charset=UTF-8
+Set-Cookie: a=x%20y%3B
+Set-Cookie: b=deleted; expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0
+Set-Cookie: c=r%w; path=/p; domain=h.it; secure; HttpOnly; SameSite=Lax
+Transfer-Encoding: chunked
+
+b
+7 201 false
+5
+ true
+0
+
+
+HTTP/1.1 302 Found
+Location: /x
+Content-Length: 0
+
+
+HTTP/1.1 307 Temporary Redirect
+Location: /x
+Content-Length: 0
+
+
+HTTP/1.1 418 Im A Teapot
+Content-Type: text/html; charset=UTF-8
+Content-Length: 3
+
+418
+HTTP/1.1 204 No Content
+
+
+bool(false)
+bool(false)
+array(0) {
+}
+
+## refused
+HTTP/1.1 400 Bad Request
+HTTP/1.1 400 Bad Request
+HTTP/1.1 400 Bad Request
+HTTP/1.1 400 Bad Request
+HTTP/1.1 413 Payload Too Large
+HTTP/1.1 431 Request Header Fields Too Large
+HTTP/1.1 413 Payload Too Large
+HTTP/1.1 400 Bad Request
+HTTP/1.1 400 Bad Request
+
+## a form with files
+Array
+(
+    [a] => Array
+        (
+            [x] => 1
+        )
+
+)
+Array
+(
+    [f] => Array
+        (
+            [name] => one; è.txt
+            [type] => text/plain
+            [size] => 11
+            [data] => line
+--b
+
+        )
+
+    [g] => Array
+        (
+            [0] => Array
+                (
+                    [name] => two
+                    [type] => 
+                    [size] => 0
+                    [data] => 
+                )
+
+        )
+
+)
+
+## who asks can go away
+it went away
+
+## a file in pieces
+the same
+
+## WebSocket
+4 text
+0 text
+126 text
+65536 text
+2 text
+ff0041 binary
+it took too long
+NULL
+bool(false)
+[[3000,""],[[3000,"enough"]]]
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+in pieces, with a ping between them: 8a01708103414243880203e8
+no mask: 880203ea
+a reserved bit: 880203ea
+nothing to go on with: 880203ea
+not UTF-8: 880203ef
+too long: 880203f1
+the other goes away: 810141880203e8
+HTTP/1.1 426 Upgrade Required
+Upgrade: websocket
+Content-Length: 0
+
+
+
+## the errors, that also go to stderr
+tests/server.ph:24: Error: a page that fails
+HTTP/1.1 500 Internal Server Error
+Content-Type: text/plain;charset=UTF-8
+Content-Length: 22
+
+Internal Server Error
+
+tests/server.ph:23: Error: half way
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Transfer-Encoding: chunked
+
+4
+half
+
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=UTF-8
+Content-Length: 102
+
+{"method":"GET","path":"\/show","query":[],"uri":"\/show","cookies":[],"post":[],"files":[],"body":""}
+the task was cancelled
+bool(false)

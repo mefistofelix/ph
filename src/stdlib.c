@@ -854,6 +854,27 @@ static Str *query(Vm *vm, Str *s, Arr *a, Str *up, Value *v) {
     return s;
 }
 STD(http_build_query) { return STR(query(vm, str_new(vm, "", 0), v->a, NULL, v)); }
+static void form_put(Vm *vm, Value *form, Str *name, Value x) { // name: a[b][], as in a form. It takes both
+    char *s = name->s;
+    while (*s == ' ') s++;
+    char *b = strchr(s, '[');
+    if (b == s) b = NULL;
+    if (b && !strchr(b, ']')) { *b = '_'; b = NULL; }
+    size_t len = b ? (size_t)(b - s) : strlen(s);
+    for (size_t i = 0; i < len; i++) if (s[i] == '.' || s[i] == ' ') s[i] = '_';
+    Value *at = form;
+    for (bool more = len > 0; more; ) {
+        Arr *a = at->t == T_ARR || at->t == T_NULL ? writable(vm, at) : (set(vm, at, ARR(arr_new(vm))), at->a);
+        Value key = TXT(s, len);
+        i64 i; Str *ks;
+        if (len || s == name->s) { key_norm(&key, &i, &ks); at = arr_slot(vm, a, i, ks); } else at = arr_slot(vm, a, a->next, NULL);
+        drop(vm, key);
+        char *close = b && *b == '[' ? strchr(b, ']') : NULL;
+        if ((more = close != NULL)) { s = b + 1; len = (size_t)(close - s); b = close + 1; }
+    }
+    if (len || at != form) set(vm, at, x); else drop(vm, x);
+    drop(vm, STR(name));
+}
 STD(parse_str) { // a[b][]=1&c=2
     set(vm, v + 1, ARR(arr_new(vm)));
     const char *p = v->s->s, *end = p + v->s->len, *e;
@@ -861,26 +882,7 @@ STD(parse_str) { // a[b][]=1&c=2
         if (!(e = memchr(p, '&', (size_t)(end - p)))) e = end;
         const char *eq = memchr(p, '=', (size_t)(e - p));
         if (e == p || eq == p) continue;
-        Str *name = url_plain(vm, p, (size_t)((eq ? eq : e) - p), false), *to = eq ? url_plain(vm, eq + 1, (size_t)(e - eq - 1), false) : str_new(vm, "", 0);
-        char *s = name->s;
-        while (*s == ' ') s++;
-        char *b = strchr(s, '[');
-        if (b == s) b = NULL;
-        if (b && !strchr(b, ']')) { *b = '_'; b = NULL; }
-        size_t len = b ? (size_t)(b - s) : strlen(s);
-        for (size_t i = 0; i < len; i++) if (s[i] == '.' || s[i] == ' ') s[i] = '_';
-        Value *at = v + 1;
-        for (bool more = len > 0; more; ) {
-            Arr *a = at->t == T_ARR || at->t == T_NULL ? writable(vm, at) : (set(vm, at, ARR(arr_new(vm))), at->a);
-            Value key = TXT(s, len);
-            i64 i; Str *ks;
-            if (len || s == name->s) { key_norm(&key, &i, &ks); at = arr_slot(vm, a, i, ks); } else at = arr_slot(vm, a, a->next, NULL);
-            drop(vm, key);
-            char *close = b && *b == '[' ? strchr(b, ']') : NULL;
-            if ((more = close != NULL)) { s = b + 1; len = (size_t)(close - s); b = close + 1; }
-        }
-        if (len || at != v + 1) set(vm, at, STR(to)); else drop(vm, STR(to));
-        drop(vm, STR(name));
+        form_put(vm, v + 1, url_plain(vm, p, (size_t)((eq ? eq : e) - p), false), eq ? STR(url_plain(vm, eq + 1, (size_t)(e - eq - 1), false)) : TXT("", 0));
     }
     return NIL;
 }
@@ -1229,7 +1231,12 @@ STD(ob_flush) { return ob(vm, false, true, false); }
 STD(ob_get_contents) { return vm->out->up ? TXT(vm->out->s->s, vm->out->s->len) : NO; }
 STD(ob_get_length) { return vm->out->up ? INT(vm->out->s->len) : NO; }
 STD(ob_get_level) { i64 k = 0; for (Echo *o = vm->out; o->up; o = o->up) k++; return INT(k); }
-STD(flush) { finish(vm); return NIL; }
+#ifdef PH_X
+static Value page_flush(Vm *vm, struct Http *page); // of a server, see stdlibx.c
+#else
+#define page_flush(vm, page) NIL
+#endif
+STD(flush) { struct Http *page = page_of(vm->out); if (page) return page_flush(vm, page); finish(vm); return NIL; }
 
 static Str *shown(Vm *vm, Str *s, Value *v, u32 in) { // print_r
     if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(vm, v->m)); s = shown(vm, s, &a, in); drop(vm, a); return s; }
@@ -1875,7 +1882,7 @@ STD(hrtime) {
 }
 
 STD(exit) { // an error that only finally sees: the coroutines end, then the program
-    if (v->t == T_STR) ph_echo(vm, v); else vm->code = (int)v->i;
+    if (v->t == T_STR) ph_echo(vm, v); else if (!page_of(vm->out)) vm->code = (int)v->i;
     RAISE("Exit", "the program ended");
 }
 

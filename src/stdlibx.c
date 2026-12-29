@@ -9,8 +9,9 @@
 #define CURL_DISABLE_DEPRECATION // the names of PHP
 #include "curl/curl.h"
 #include "zlib.h"
+#include "llhttp.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; }; // what each VM has
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; }; // what each VM has
 static struct Stdx *stdx_of(Vm *vm) { struct Std *s = std_of(vm); if (!s->x) s->x = keep(vm, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -804,12 +805,13 @@ typedef struct Stream {
     uv_file fd;
     char *b; size_t at, len, room;           // what was read and nobody has taken yet. Of a memory stream, all of it
     i64 pos;                                 // of a file: where what was read ends. Negative: it has no places
-    enum { LINE, SOME, ALL } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said. take: what it gets
-    bool open, eof, read, write, append, busy, on; // busy: a thread is using it. on: libuv is reading
+    enum { LINE, SOME, ALL, REQUEST, MESSAGE } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said, a request of HTTP, a message of a WebSocket. take: what it gets
+    bool open, eof, read, write, append, busy, on, broken; // busy: a thread is using it. on: libuv is reading. broken: nothing can be written any more
     int wrong; u32 waiting;                  // waiting: connections that nobody has accepted
     PhTicket reader; double timeout;
     u32 left;                                // who needs this struct: the value, libuv
     char mode[8];
+    struct Http *http; struct Ws *ws;
 } Stream;
 
 static const char *io_text(int e) { // of an error of libuv, in the words of C, as in PHP
@@ -1169,7 +1171,8 @@ static void stream_shut(Stream *s) {
     Task *t = task_at(s->vm, s->reader);
     if (t) task_end(s->vm, t, NO, false);
 }
-static void stream_end(Vm *vm, void *p) { stream_shut(p); stream_free(p); }
+static void http_free(Vm *vm, struct Http *h);
+static void stream_end(Vm *vm, void *p) { Stream *s = p; stream_shut(s); if (s->http) http_free(vm, s->http); s->http = NULL; stream_free(s); }
 static Stream *stream_new(Vm *vm, int kind) {
     Stream *s = take(vm, sizeof *s);
     *s = (Stream){.vm = vm, .kind = kind, .fd = -1, .open = true, .timeout = -1, .left = 1, .read = true, .write = true, .mode = "r+"};
@@ -1197,7 +1200,10 @@ static uv_loop_t *uv(Vm *vm) { // joins our loop the first time
     ph_add(vm, (PhLoop){.fd = &fd, .step = uv_step, .x = x->uv});
     return x->uv;
 }
-static void uv_shut(uv_handle_t *h, void *x) { if (!uv_is_closing(h)) uv_close(h, NULL); }
+static void uv_shut(uv_handle_t *h, void *x) {
+    if (h->type == UV_TCP || h->type == UV_NAMED_PIPE) stream_shut(h->data); // it was connecting
+    else if (!uv_is_closing(h)) uv_close(h, NULL);
+}
 static void curl_leave(Vm *vm);
 static void uv_end(Vm *vm) { // the values are gone already: what is left is ours
     struct Stdx *x = stdx_of(vm);
@@ -1245,7 +1251,10 @@ static void stream_room(Stream *s, size_t n) {
     if (s->at && s->len + n > s->room) { memmove(s->b, s->b + s->at, s->len - s->at); s->len -= s->at; s->at = 0; }
     if (s->len + n > s->room) { s->room = (s->len + n) * 2; s->b = realloc(s->b, s->room); if (!s->b) { fputs("ph: out of memory\n", stderr); exit(70); } }
 }
+static bool http_fed(Stream *s), ws_fed(Stream *s);
+static Value http_request(Vm *vm, Stream *s), ws_message(Vm *vm, Stream *s);
 static bool stream_has(Stream *s) { // enough for the reader? How much, in take
+    if (s->how >= REQUEST) return s->how == REQUEST ? http_fed(s) : ws_fed(s);
     size_t n = s->len - s->at;
     char *nl = s->how == LINE && n ? memchr(s->b + s->at, '\n', n) : NULL;
     s->take = nl ? (size_t)(nl - s->b) + 1 - s->at : n;
@@ -1253,6 +1262,7 @@ static bool stream_has(Stream *s) { // enough for the reader? How much, in take
     return nl || s->eof || (s->how == SOME ? n > 0 : n >= s->want);
 }
 static Value stream_take(Vm *vm, Stream *s) {
+    if (s->how >= REQUEST) return s->how == REQUEST ? http_request(vm, s) : ws_message(vm, s);
     size_t at = s->at, n = s->take;
     s->at += n;
     if (s->wrong) { int e = s->wrong; s->wrong = 0; if (!n) return io_wrong(vm, e, "Read of %llu bytes failed", (unsigned long long)s->want); }
@@ -1321,9 +1331,23 @@ static Value stream_read(Vm *vm, Value *v, u64 want, int how) {
 typedef struct { uv_write_t r; Vm *vm; PhTicket who; Value text; } Write;
 static void uv_wrote(uv_write_t *r, int e) {
     Write *w = (Write *)r;
+    if (e) ((Stream *)r->handle->data)->broken = true;
     ends(w->vm, w->who, e ? io_wrong(w->vm, e, "fwrite(): Send of %u bytes failed", w->text.s->len) : INT(w->text.s->len));
     drop(w->vm, w->text);
     give(w->vm, w, sizeof *w);
+}
+static Value uv_put(Vm *vm, Stream *s, Str *t, size_t queue) { // queue: how much may be on its way before who writes has to wait
+    int n = s->broken ? UV_EPIPE : uv_try_write(&s->s, &(uv_buf_t){.base = t->s, .len = t->len}, 1);
+    if (n == (int)t->len) return INT(n);
+    if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) { s->broken = true; return io_wrong(vm, n, "fwrite(): Send of %u bytes failed", t->len); }
+    if (n < 0) n = 0;
+    Write *w = take(vm, sizeof *w);
+    *w = (Write){.vm = vm, .text = copy(STR(t)), .who = {UINT32_MAX, 0}};
+    int e = uv_write(&w->r, &s->s, &(uv_buf_t){.base = t->s + n, .len = t->len - (u32)n}, 1, uv_wrote);
+    if (e) { drop(vm, w->text); give(vm, w, sizeof *w); return io_wrong(vm, e, "fwrite(): Send of %u bytes failed", t->len); }
+    if (uv_stream_get_write_queue_size(&s->s) < queue) return INT(t->len);
+    w->who = ph_waits(vm, s->timeout);
+    return NIL;
 }
 static Value stream_write(Vm *vm, Value *v, Str *t) {
     STREAM(s, 0);
@@ -1343,16 +1367,7 @@ static Value stream_write(Vm *vm, Value *v, Str *t) {
         if (s->fd == 1) finish(vm);
         return stream_job(vm, s, *v, stream_pour, copy(STR(t)));
     }
-    int n = uv_try_write(&s->s, &(uv_buf_t){.base = t->s, .len = t->len}, 1);
-    if (n == (int)t->len) return INT(n);
-    if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) return io_wrong(vm, n, "fwrite(): Send of %u bytes failed", t->len);
-    if (n < 0) n = 0;
-    Write *w = take(vm, sizeof *w);
-    *w = (Write){.vm = vm, .text = copy(STR(t))};
-    int e = uv_write(&w->r, &s->s, &(uv_buf_t){.base = t->s + n, .len = t->len - (u32)n}, 1, uv_wrote);
-    if (e) { drop(vm, w->text); give(vm, w, sizeof *w); return io_wrong(vm, e, "fwrite(): Send of %u bytes failed", t->len); }
-    w->who = ph_waits(vm, -1);
-    return NIL;
+    return uv_put(vm, s, t, 0);
 }
 STD(fopen) {
     const char *path = v->s->s, *m = v[1].s->s;
@@ -1535,6 +1550,408 @@ STD(stream_socket_shutdown) { // the other reads the end, and can still write
     free(r);
     return NO;
 }
+
+// ---- HTTP server: http_serve, in the table. A coroutine for each connection reads a request, runs a function in a coroutine of its own, and sends what that wrote with
+// echo. header() and the others find the request from the buffer where they would write: Echo.page
+
+typedef struct Http {
+    llhttp_t p;                               // first: its functions get this
+    Stream *s; Mem *of;                       // of: the value of s, that who runs this connection has
+    Str *url, *name, *value, *body; Arr *heads; // of the request, while it comes
+    size_t size, most;                        // of its head; of the body, no more than that
+    int wrong;                                // the status for a request that is refused
+    bool done, keep, sent, chunks, up;        // up: it has become a WebSocket
+    Echo *out; Value list; i64 status, length, wrote; // the answer: its headers, how long it will be, how much has gone
+} Http;
+
+static int http_no(Http *h, int status) { h->wrong = status; return -1; }
+static int http_add(Http *h, Str **to, const char *at, size_t n) { if ((h->size += n) > 1 << 16) return http_no(h, 431); *to = str_add(h->s->vm, *to, at, n); return 0; }
+static int http_url(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->url, at, n); }
+static int http_name(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->name, at, n); }
+static int http_value(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->value, at, n); }
+static int http_header(llhttp_t *p) { // one is complete
+    Http *h = (Http *)p;
+    Vm *vm = h->s->vm;
+    for (char *c = h->name->s; *c; c++) *c = (char)low((u8)*c);
+    Value *old = arr_get(h->heads, h->name->s);
+    if (old && !strcmp(h->name->s, "host")) return http_no(h, 400);
+    if (old) { // both, in one
+        Str *more = h->value;
+        h->value = str_add(vm, str_puts(vm, str_new(vm, old->s->s, old->s->len), strcmp(h->name->s, "cookie") ? ", " : "; "), more->s, more->len);
+        drop(vm, STR(more));
+    }
+    arr_put(vm, h->heads, h->name->s, STR(h->value));
+    h->name->len = 0; h->name->s[0] = 0;
+    h->value = str_new(vm, "", 0);
+    return 0;
+}
+static int http_head(llhttp_t *p) { // all of them are
+    Http *h = (Http *)p;
+    if (p->http_minor && !arr_get(h->heads, "host")) return http_no(h, 400);
+    if (p->content_length > h->most) return http_no(h, 413);
+    Value *x = arr_get(h->heads, "expect");
+    if (x && !cmp_text(x->s->s, x->s->len, "100-continue", 12, true)) uv_try_write(&h->s->s, &(uv_buf_t){.base = "HTTP/1.1 100 Continue\r\n\r\n", .len = 25}, 1);
+    return 0;
+}
+static int http_body(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; if (h->body->len + n > h->most) return http_no(h, 413); h->body = str_add(h->s->vm, h->body, at, n); return 0; }
+static int http_done(llhttp_t *p) { Http *h = (Http *)p; h->done = true; h->keep = llhttp_should_keep_alive(p); return HPE_PAUSED; }
+static const llhttp_settings_t http_calls = {.on_url = http_url, .on_header_field = http_name, .on_header_value = http_value, .on_header_value_complete = http_header, .on_headers_complete = http_head,
+    .on_body = http_body, .on_message_complete = http_done};
+static bool http_fed(Stream *s) { // what came goes to the parser, no further than the end of a request
+    Http *h = s->http;
+    while (!h->done && !h->wrong && s->at < s->len) {
+        int e = llhttp_execute(&h->p, s->b + s->at, s->len - s->at);
+        s->at = e == HPE_OK ? s->len : (size_t)(llhttp_get_error_pos(&h->p) - s->b);
+        if (e == HPE_PAUSED) llhttp_resume(&h->p); else if (e == HPE_PAUSED_UPGRADE) llhttp_resume_after_upgrade(&h->p); else if (e && !h->wrong) h->wrong = 400;
+    }
+    return h->done || h->wrong || s->eof;
+}
+static void http_over(Vm *vm, Http *h) { // the answer is complete
+    if (h->out) { h->out->page = NULL; out_drop(vm, h->out); }
+    drop(vm, h->list);
+    h->out = NULL; h->list = NIL;
+}
+static void http_begin(Vm *vm, Http *h) { // of a new request
+    h->url = str_new(vm, "", 0); h->name = str_new(vm, "", 0); h->value = str_new(vm, "", 0); h->body = str_new(vm, "", 0); h->heads = arr_new(vm);
+    h->done = h->sent = h->chunks = false;
+    h->size = 0; h->status = 200; h->length = -1; h->wrote = 0;
+}
+static void http_free(Vm *vm, Http *h) {
+    http_over(vm, h);
+    if (h->heads) { drop(vm, STR(h->url)); drop(vm, STR(h->body)); drop(vm, ARR(h->heads)); }
+    drop(vm, STR(h->name)); drop(vm, STR(h->value));
+    give(vm, h, sizeof *h);
+}
+
+static const char *within(const char *p, const char *end, const char *what, size_t n) { for (; (size_t)(end - p) >= n && (p = memchr(p, *what, (size_t)(end - p) - n + 1)); p++) if (!memcmp(p, what, n)) return p; return NULL; }
+static Value param(Vm *vm, const char *p, const char *end, const char *name) { // of a header: ...; name="text"
+    size_t n = strlen(name);
+    for (; p < end; p++) {
+        if (*p == '"' && !(p = memchr(p + 1, '"', (size_t)(end - p) - 1))) return NIL;
+        if (*p != ';') continue;
+        while (p + 1 < end && p[1] == ' ') p++;
+        if ((size_t)(end - p) < n + 2 || cmp_text(p + 1, n, name, n, true) || p[n + 1] != '=') continue;
+        p += n + 2;
+        bool quoted = p < end && *p == '"';
+        const char *e = p += quoted;
+        if (quoted) e = memchr(p, '"', (size_t)(end - p)); else while (e < end && !strchr("; \t\r\n", *e)) e++;
+        return e ? TXT(p, (size_t)(e - p)) : NIL;
+    }
+    return NIL;
+}
+static void http_parts(Vm *vm, Str *body, Str *mark, Value *post, Value *files) { // multipart/form-data
+    const char *p = body->s, *end = p + body->len;
+    if (body->len < mark->len || memcmp(p, mark->s + 2, mark->len - 2)) return; // mark begins with a new line, that here is not there
+    for (p += mark->len - 2; end - p > 2 && *p == '\r'; ) {
+        const char *line = p + 2, *data = within(p, end, "\r\n\r\n", 4), *stop = data ? within(data += 4, end, mark->s, mark->len) : NULL;
+        if (!stop) return;
+        Value name = NIL, file = NIL, type = NIL;
+        for (const char *e; line < data - 2; line = e + 2) {
+            e = within(line, data, "\r\n", 2);
+            if (e - line > 20 && !cmp_text(line, 20, "content-disposition:", 20, true)) { set(vm, &name, param(vm, line, e, "name")); set(vm, &file, param(vm, line, e, "filename")); }
+            if (e - line > 13 && !cmp_text(line, 13, "content-type:", 13, true)) { for (line += 13; *line == ' '; line++) {} set(vm, &type, line < e ? TXT(line, (size_t)(e - line)) : NIL); }
+        }
+        Value x = TXT(data, (size_t)(stop - data));
+        if (name.t && file.t && file.s->len) {
+            Arr *a = arr_new(vm);
+            arr_put(vm, a, "name", copy(file)); arr_put(vm, a, "type", type.t ? copy(type) : TXT("", 0)); arr_put(vm, a, "size", INT(x.s->len)); arr_put(vm, a, "data", x);
+            form_put(vm, files, name.s, ARR(a));
+        } else if (name.t && !file.t) form_put(vm, post, name.s, x);
+        else { drop(vm, x); drop(vm, name); }
+        drop(vm, file); drop(vm, type);
+        p = stop + mark->len;
+    }
+}
+static const char *http_reason(char *b, int status) { // NOT_FOUND -> Not Found
+    snprintf(b, 48, "%s", status == 200 ? "OK" : llhttp_status_name((llhttp_status_t)status));
+    for (char *c = b + 1; status != 200 && *c; c++) *c = *c == '_' ? ' ' : c[-1] == ' ' ? *c : (char)low((u8)*c);
+    return b;
+}
+static Value http_request(Vm *vm, Stream *s) { // null: there are no more
+    Http *h = s->http;
+    if (h->wrong) {
+        char b[200], t[48];
+        int n = snprintf(b, sizeof b, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", h->wrong, http_reason(t, h->wrong));
+        uv_try_write(&s->s, &(uv_buf_t){.base = b, .len = (u32)n}, 1);
+    }
+    if (h->wrong || !h->done) { h->keep = false; return NIL; }
+    Arr *a = arr_new(vm);
+    const char *u = h->url->s, *q;
+    if (*u != '/' && (q = strstr(u, "://"))) u = (q = strchr(q + 3, '/')) ? q : "/";
+    if (!(q = strchr(u, '?'))) q = u + strlen(u);
+    arr_put(vm, a, "method", str_lit(vm, llhttp_method_name((llhttp_method_t)h->p.method)));
+    arr_put(vm, a, "path", STR(url_plain(vm, u, (size_t)(q - u), true)));
+    Value w[2] = {*q ? TXT(q + 1, strlen(q + 1)) : TXT("", 0), NIL}, post = ARR(arr_new(vm)), files = ARR(arr_new(vm)), cookies = ARR(arr_new(vm)), *x;
+    f_parse_str(vm, 2, w);
+    drop(vm, w[0]);
+    arr_put(vm, a, "query", w[1]);
+    arr_put(vm, a, "uri", STR(h->url));
+    if ((x = arr_get(h->heads, "cookie"))) for (const char *c = x->s->s, *e, *is; *c; c = *e ? e + 1 : e) {
+        while (*c == ' ') c++;
+        if (!(e = strchr(c, ';'))) e = c + strlen(c);
+        if ((is = memchr(c, '=', (size_t)(e - c)))) form_put(vm, &cookies, str_new(vm, c, (size_t)(is - c)), STR(url_plain(vm, is + 1, (size_t)(e - is - 1), false)));
+    }
+    if ((x = arr_get(h->heads, "content-type"))) {
+        const char *t = x->s->s; size_t n = strcspn(t, "; ");
+        if (!cmp_text(t, n, "application/x-www-form-urlencoded", 33, true)) { w[0] = STR(h->body); w[1] = post; f_parse_str(vm, 2, w); post = w[1]; }
+        else if (!cmp_text(t, n, "multipart/form-data", 19, true)) {
+            Value m = param(vm, t, t + x->s->len, "boundary");
+            Str *mark = str_new(vm, "\r\n--", 4);
+            if (m.t) { mark = str_add(vm, mark, m.s->s, m.s->len); drop(vm, m); http_parts(vm, h->body, mark, &post, &files); }
+            drop(vm, STR(mark));
+        }
+    }
+    arr_put(vm, a, "headers", ARR(h->heads)); arr_put(vm, a, "cookies", cookies); arr_put(vm, a, "post", post); arr_put(vm, a, "files", files); arr_put(vm, a, "body", STR(h->body));
+    struct sockaddr_storage peer; char ip[80] = ""; int size = sizeof peer;
+    if (s->h.type == UV_TCP && !uv_tcp_getpeername(&s->tcp, (struct sockaddr *)&peer, &size)) uv_ip_name((struct sockaddr *)&peer, ip, sizeof ip);
+    arr_put(vm, a, "ip", str_lit(vm, strncmp(ip, "::ffff:", 7) ? ip : ip + 7));
+    h->heads = NULL;
+    h->out = out_new(vm, NULL);
+    h->out->page = h;
+    h->list = ARR(arr_new(vm));
+    return ARR(a);
+}
+STD(_http_next) { // $stream, $max_body, $timeout
+    STREAM(s, 0);
+    Http *h = s->http;
+    if (s->kind != S_UV) RAISE("TypeError", "http_serve(): expected a socket");
+    if (!h) {
+        *(h = s->http = take(vm, sizeof *h)) = (Http){.s = s, .of = v->m, .most = (size_t)v[1].i};
+        llhttp_init(&h->p, HTTP_REQUEST, &http_calls);
+        s->timeout = v[2].d;
+    } else if (!h->keep || s->broken) return NIL;
+    else { drop(vm, STR(h->name)); drop(vm, STR(h->value)); }
+    http_begin(vm, h);
+    return stream_read(vm, v, UINT64_MAX, REQUEST);
+}
+STD(_http_run) { // $stream, $function, $request. In a coroutine with its own $globals, that begin as ours
+    STREAM(s, 0);
+    if (v[1].t != T_FN || v[1].f->fn->native) RAISE("TypeError", "http_serve(): expected a function");
+    Task *up = vm->now;
+    Box *own = take(vm, sizeof *own);
+    *own = (Box){0, copy(vm->state[0])};
+    Task *t = co_call(vm, v[1].f, 1, v + 2, own, s->http->out);
+    t->up = up->slot; t->up_id = up->id; up->kids++;
+    *vm->last = t;
+    vm->last = &t->next;
+    return waits(vm, t, -1);
+}
+static bool is_header(Str *s, const char *name) { size_t n = strlen(name); return s->len > n && s->s[n] == ':' && !cmp_text(s->s, n, name, n, true); }
+static Str *http_answer(Vm *vm, Http *h, bool end) { // what can go: the head, if it has not yet, and what is in the buffer
+    Str *b = h->out->s, *r = str_new(vm, "", 0);
+    bool none = h->status < 200 || h->status == 204 || h->status == 304, silent = none || h->p.method == HTTP_HEAD;
+    char t[256], name[48];
+    if (!h->sent) {
+        bool type = none || (end && !b->len), date = false;
+        r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "HTTP/1.1 %d %s\r\n", (int)h->status, http_reason(name, (int)h->status)));
+        EACH(h->list.a, i, x) {
+            if (is_header(x->s, "content-length")) { h->length = atoll(x->s->s + 15); continue; }
+            if (is_header(x->s, "transfer-encoding")) continue;
+            if (is_header(x->s, "connection")) { if (strstr(x->s->s + 11, "close")) h->keep = false; continue; }
+            date |= is_header(x->s, "date");
+            r = str_add(vm, r, x->s->s, x->s->len);
+            if (is_header(x->s, "content-type")) { type = true; if (strstr(x->s->s, "text/") && !strstr(x->s->s, "charset")) r = str_puts(vm, r, ";charset=UTF-8"); }
+            r = str_puts(vm, r, "\r\n");
+        }
+        if (!type) r = str_puts(vm, r, "Content-Type: text/html; charset=UTF-8\r\n");
+        time_t now = time(NULL);
+        struct tm *g = gmtime(&now);
+        if (!date) r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[g->tm_wday], g->tm_mday, month_names[g->tm_mon], g->tm_year + 1900, g->tm_hour, g->tm_min, g->tm_sec));
+        if (end && !(silent && h->length >= 0)) h->length = b->len;
+        if (h->length < 0 && !none) { if (h->p.http_minor) { h->chunks = true; r = str_puts(vm, r, "Transfer-Encoding: chunked\r\n"); } else h->keep = false; }
+        if (h->length >= 0 && !none) r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "Content-Length: %lld\r\n", (long long)h->length));
+        r = str_puts(vm, r, !h->keep ? "Connection: close\r\n\r\n" : h->p.http_minor ? "\r\n" : "Connection: keep-alive\r\n\r\n");
+        h->sent = true;
+    }
+    if (!silent) {
+        if (h->chunks && b->len) r = str_add(vm, r, t, (size_t)snprintf(t, sizeof t, "%x\r\n", b->len));
+        r = str_add(vm, r, b->s, b->len);
+        if (h->chunks) r = str_puts(vm, r, b->len ? end ? "\r\n0\r\n\r\n" : "\r\n" : end ? "0\r\n\r\n" : "");
+        h->wrote += b->len;
+        if (end && h->length >= 0 && h->wrote != h->length) h->keep = false; // it had promised something else
+    }
+    drop(vm, STR(b));
+    h->out->s = str_new(vm, "", 0);
+    return r;
+}
+static Value page_flush(Vm *vm, Http *h) { // flush(): the answer goes in pieces
+    if (h->s->broken) { vm->now->cancelled = true; RAISE("Cancelled", "who asked is gone"); }
+    if (h->up) return NIL;
+    Str *r = http_answer(vm, h, false);
+    Value x = r->len ? uv_put(vm, h->s, r, 0) : NIL;
+    drop(vm, STR(r));
+    return x;
+}
+STD(_http_end) { // the request is over: what is left goes
+    STREAM(s, 0);
+    Http *h = s->http;
+    Str *r = h->up ? str_new(vm, "", 0) : http_answer(vm, h, true);
+    if (h->up) h->keep = false;
+    http_over(vm, h);
+    Value x = r->len ? uv_put(vm, s, r, 0) : NIL;
+    drop(vm, STR(r));
+    return x;
+}
+STD(_http_wrong) { // the function threw an error
+    STREAM(s, 0);
+    Http *h = s->http;
+    if (s->broken) return NIL;
+    int code = vm->code;
+    report(vm, v + 1);
+    vm->code = code;
+    if (h->sent || h->up) { s->broken = true; return NIL; } // half an answer must not look like a whole one
+    set(vm, &h->list, ARR(arr_new(vm)));
+    drop(vm, STR(h->out->s));
+    h->out->s = str_lit(vm, "Internal Server Error\n").s;
+    arr_push(vm, h->list.a, str_lit(vm, "Content-Type: text/plain"));
+    h->status = 500;
+    return NIL;
+}
+STD(_http_lingers) { STREAM(s, 0); return BOOL(!s->broken && !s->http->up && !s->eof); } // to close at once would throw away what is still going
+#define PAGE(no) Http *h = page_of(vm->out); if (!h) return no
+STD(header) { // $header, $replace, $response_code
+    PAGE(NIL);
+    Str *s = v->s;
+    if (h->sent) { io_wrong(vm, 0, "Cannot modify header information - headers already sent"); return NIL; }
+    if (strpbrk(s->s, "\r\n") || strlen(s->s) < s->len) { io_wrong(vm, 0, "Header may not contain more than a single header, new line detected"); return NIL; }
+    if (!cmp_text(s->s, s->len < 5 ? s->len : 5, "HTTP/", 5, true)) { const char *sp = strchr(s->s, ' '); if (sp && atoi(sp) >= 100 && atoi(sp) < 1000) h->status = atoi(sp); return NIL; }
+    const char *c = strchr(s->s, ':');
+    if (c && c == s->s + strcspn(s->s, " \t:")) {
+        char name[100];
+        snprintf(name, sizeof name, "%.*s", (int)(c - s->s), s->s);
+        Arr *a = arr_new(vm);
+        EACH(h->list.a, i, x) if (!v[1].i || !is_header(x->s, name)) arr_push(vm, a, copy(*x));
+        arr_push(vm, a, copy(*v));
+        set(vm, &h->list, ARR(a));
+        if (is_header(s, "location") && h->status != 201 && h->status / 100 != 3) h->status = 302;
+    }
+    if (v[2].i >= 100 && v[2].i < 1000) h->status = v[2].i;
+    return NIL;
+}
+STD(header_remove) {
+    PAGE(NIL);
+    Arr *a = arr_new(vm);
+    if (v->t == T_STR) EACH(h->list.a, i, x) if (!is_header(x->s, v->s->s)) arr_push(vm, a, copy(*x));
+    set(vm, &h->list, ARR(a));
+    return NIL;
+}
+STD(headers_list) { PAGE(ARR(arr_new(vm))); return copy(h->list); }
+STD(headers_sent) { PAGE(NO); return BOOL(h->sent); }
+STD(http_response_code) { PAGE(NO); i64 was = h->status; if (v->i >= 100 && v->i < 1000) h->status = v->i; return INT(was); }
+
+// ---- WebSocket, of a server and of a client: websocket(), in the table
+
+typedef struct Ws { Value of; Stream *s; Str *part; int op, code; Value reason; bool client, done, said, over, binary; } Ws; // part: the message that is coming. said: we have closed. over: the other one has
+enum { WS_MOST = 1 << 24, WS_QUEUE = 1 << 20 }; // the longest message; how much may wait to go before send() waits too
+
+static Value ws_put(Vm *vm, Ws *w, int op, const char *p, size_t n) {
+    u8 b[14] = {(u8)(128 | op), (u8)(n < 126 ? n : n < 65536 ? 126 : 127)};
+    size_t k = 2;
+    if (n >= 126) for (int i = n < 65536 ? 1 : 7; i >= 0; i--) b[k++] = (u8)((u64)n >> 8 * i);
+    if (w->client) { b[1] |= 128; chance(b + k, 4); k += 4; }
+    Str *s = str_new(vm, NULL, k + n);
+    memcpy(s->s, b, k);
+    if (n) memcpy(s->s + k, p, n);
+    if (w->client) for (size_t i = 0; i < n; i++) s->s[k + i] ^= (char)b[k - 4 + i % 4];
+    Value r = uv_put(vm, w->s, s, op == 1 || op == 2 ? WS_QUEUE : SIZE_MAX);
+    drop(vm, STR(s));
+    return r;
+}
+static void ws_bye(Vm *vm, Ws *w, int code, const char *why, size_t n) {
+    if (w->said || w->s->broken || !w->s->open) return;
+    char b[125] = {(char)(code >> 8), (char)code};
+    if (n > 123) n = 123;
+    memcpy(b + 2, why, n);
+    drop(vm, ws_put(vm, w, 8, b, code == 1005 ? 0 : n + 2));
+    w->said = true;
+}
+static bool ws_fed(Stream *s) { // reads what came, up to the end of a message
+    Ws *w = s->ws;
+    Vm *vm = s->vm;
+    while (!w->done && !w->over && s->len - s->at >= 2) {
+        u8 *p = (u8 *)s->b + s->at;
+        int op = p[0] & 15, bad = 0;
+        bool fin = p[0] & 128, masked = p[1] & 128;
+        u64 n = p[1] & 127;
+        size_t k = n == 126 ? 4 : n == 127 ? 10 : 2, all = k + (masked ? 4 : 0);
+        if (s->len - s->at < all) break;
+        if (k > 2) { n = 0; for (size_t i = 2; i < k; i++) n = n << 8 | p[i]; }
+        if ((p[0] & 112) || masked == w->client || (op > 2 && op < 8) || op > 10 || (op & 8 && (!fin || n > 125)) || (op < 8 && !op != !!w->part)) bad = 1002;
+        else if (n + (w->part ? w->part->len : 0) > WS_MOST) bad = 1009;
+        if (!bad && s->len - s->at < all + n) { stream_room(s, 65536); break; }
+        char *d = (char *)p + all;
+        if (!bad) { s->at += all + n; if (masked) for (size_t i = 0; i < n; i++) d[i] ^= (char)p[k + i % 4]; }
+        if (!bad && op == 9) drop(vm, ws_put(vm, w, 10, d, n));
+        else if (!bad && op == 8) {
+            w->over = true;
+            w->code = n > 1 ? (u8)d[0] << 8 | (u8)d[1] : 1005;
+            w->reason = n > 2 ? TXT(d + 2, n - 2) : TXT("", 0);
+            ws_bye(vm, w, w->code, "", 0);
+        } else if (!bad && op < 3) {
+            w->part = str_add(vm, w->part ? w->part : str_new(vm, "", 0), d, n);
+            if (op) w->op = op;
+            Value text = STR(w->part);
+            w->done = fin;
+            if (fin && w->op == 1 && !f_mb_check_encoding(vm, 1, &text).i) { bad = 1007; w->done = false; }
+        }
+        if (bad) { ws_bye(vm, w, bad, "", 0); w->over = true; w->code = bad; w->reason = TXT("", 0); }
+    }
+    if (s->eof && !w->done && !w->over) { w->over = true; w->code = 1006; w->reason = TXT("", 0); }
+    return w->done || w->over;
+}
+static Value ws_message(Vm *vm, Stream *s) { // null: there are no more
+    Ws *w = s->ws;
+    if (!w->done) return NIL;
+    Value r = STR(w->part);
+    w->binary = w->op == 2;
+    w->done = false; w->part = NULL;
+    return r;
+}
+static void ws_end(Vm *vm, void *p) {
+    Ws *w = p;
+    ws_bye(vm, w, 1000, "", 0);
+    w->s->ws = NULL;
+    if (w->part) drop(vm, STR(w->part));
+    drop(vm, w->reason);
+    drop(vm, w->of);
+    give(vm, w, sizeof *w);
+}
+static Value ws_new(Vm *vm, Value of, bool client) {
+    struct Stdx *x = stdx_of(vm);
+    if (!x->socket) x->socket = thing_type(vm, "WebSocket", ws_end, NULL);
+    Ws *w = take(vm, sizeof *w);
+    *w = (Ws){.of = copy(of), .s = THING(of), .client = client};
+    w->s->timeout = -1;
+    return thing(vm, x->socket, w->s->ws = w);
+}
+static Value ws_key(Vm *vm, Str *key) { // what a server answers to it
+    Value k = STR(str_puts(vm, str_new(vm, key->s, key->len), "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), h = hashed(vm, "sha1", k.s, true), r = f_base64_encode(vm, 1, &h);
+    drop(vm, k); drop(vm, h);
+    return r;
+}
+STD(_ws_key) { return ws_key(vm, v->s); }
+STD(_ws_open) { STREAM(s, 0); return ws_new(vm, *v, true); }
+STD(_ws_accept) { // $request: the one of this coroutine becomes a WebSocket. If it does not ask for that, it ends here
+    Http *h = page_of(vm->out);
+    Value *heads = arr_get(v->a, "headers"), *up = heads ? arr_get(heads->a, "upgrade") : NULL, *key = heads ? arr_get(heads->a, "sec-websocket-key") : NULL;
+    if (!h || h->up || h->sent) RAISE("Error", "websocket(): there is no request that can become one");
+    if (!up || !key || cmp_text(up->s->s, up->s->len, "websocket", 9, true)) { h->status = 426; arr_push(vm, writable(vm, &h->list), str_lit(vm, "Upgrade: websocket")); RAISE("Exit", "not a WebSocket"); }
+    Value k = ws_key(vm, key->s);
+    Str *r = str_puts(vm, str_puts(vm, str_lit(vm, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ").s, k.s->s), "\r\n");
+    EACH(h->list.a, i, x) r = str_puts(vm, str_add(vm, r, x->s->s, x->s->len), "\r\n");
+    r = str_puts(vm, r, "\r\n");
+    drop(vm, k);
+    drop(vm, uv_put(vm, h->s, r, SIZE_MAX));
+    drop(vm, STR(r));
+    h->up = true;
+    return ws_new(vm, MEM(h->of), false);
+}
+#define WS Ws *w = THING(*v)
+STD(ws_send) { WS; if (w->said || w->over || w->s->broken) return NO; Value r = ws_put(vm, w, v[2].i ? 2 : 1, v[1].s->s, v[1].s->len); return r.t == T_INT ? YES : r; }
+STD(ws_recv) { WS; if (v[1].t == T_FLT) { w->s->timeout = v[1].d; } Value r = stream_read(vm, &w->of, UINT64_MAX, MESSAGE); w->s->timeout = -1; return r; }
+STD(ws_close) { WS; ws_bye(vm, w, (int)v[1].i, v[2].s->s, v[2].s->len); return NIL; }
+STD(ws_binary) { WS; return BOOL(w->binary); }
+STD(ws_closed) { WS; if (!w->over) return NIL; Arr *a = arr_new(vm); arr_push(vm, a, INT(w->code)); arr_push(vm, a, copy(w->reason)); return ARR(a); }
 
 // ---- processes
 
@@ -2268,7 +2685,15 @@ static const Std stdx_fns[] = {
         $l = preg_replace("/\r?\n$/D", "", $l);
         return $l === "" ? [null] : str_getcsv($l, $separator, $enclosure, $escape)
     }),
-    PH(fn readfile($filename) { $s = file_get_contents($filename); if ($s === false) return false; echo $s; return strlen($s) }),
+    PH(fn readfile($filename) {
+        $f = fopen($filename, "r");
+        if (!$f) return _wrong(str_replace("fopen(", "readfile(", error_get_last().message));
+        $n = 0;
+        while (($s = fread($f, 1048576)) !== false && $s !== "") { if ($n) flush(); echo $s; $n += strlen($s) }
+        return $n
+    }),
+    PH(fn hash_file($algo, $filename, $binary = false) { $s = file_get_contents($filename); return $s === false ? false : hash($algo, $s, $binary) }),
+    PH(fn md5_file($filename, $binary = false) => hash_file("md5", $filename, $binary)), PH(fn sha1_file($filename, $binary = false) => hash_file("sha1", $filename, $binary)),
     PH(fn fpassthru($stream) { $n = 0; while (($s = fread($stream, 65536)) !== false && $s !== "") { echo $s; $n += strlen($s) } return $n }),
     PH(fn stream_copy_to_stream($from, $to, $length = null, $offset = 0) {
         if ($offset > 0) fseek($from, $offset, 1);
@@ -2346,6 +2771,61 @@ static const Std stdx_fns[] = {
     }),
     PH(fn gethostbynamel($hostname) { $r = _resolve($hostname, 4); return $r ? array_values(array_unique($r)) : false }),
     PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
+    // HTTP server and WebSocket
+    {"!_http_next(resource $stream, int $max, float $timeout): ?array", f__http_next}, {"!_http_run(resource $stream, mixed $function, array $request): mixed", f__http_run}, {"!_http_end(resource $stream): mixed", f__http_end},
+    {"!_http_wrong(resource $stream, mixed $error): void", f__http_wrong}, {"!_http_lingers(resource $stream): bool", f__http_lingers},
+    {"!header(string $header, bool $replace = true, int $response_code = 0): void", f_header}, {"!header_remove(?string $name = null): void", f_header_remove}, {"!headers_list(): array", f_headers_list},
+    {"!headers_sent(): bool", f_headers_sent}, {"!http_response_code(int $response_code = 0): int|false", f_http_response_code},
+    PH(fn _http_talk($c, $fn, $max, $timeout) {
+        try {
+            while ($r = _http_next($c, $max, $timeout)) {
+                try { _http_run($c, $fn, $r) } catch (Error $e) { _http_wrong($c, $e) }
+                $r = null;
+                _http_end($c)
+            }
+            if (_http_lingers($c)) { stream_socket_shutdown($c, 1); stream_set_timeout($c, 2); for ($i = 0; $i < 100 && fread($c, 65536); $i++) {} }
+        } catch (Error $e) {}
+    }),
+    PH(fn http_serve($where, $fn, $options = []) {
+        $s = is_object($where) ? $where : stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why);
+        if (!$s) throw error("Error", "http_serve(): unable to listen on $where ($why)");
+        while ($c = stream_socket_accept($s)) { runco _http_talk($c, $fn, $options.max_body ?? 8388608, (float)($options.timeout ?? 60)); $c = null }
+    }),
+    PH(fn setrawcookie($name, $value = "", $expires_or_options = 0, $path = "", $domain = "", $secure = false, $httponly = false) {
+        $o = is_array($expires_or_options) ? array_change_key_case($expires_or_options) : ["expires": $expires_or_options, "path": $path, "domain": $domain, "secure": $secure, "httponly": $httponly];
+        if ($name === "" || strpbrk($name, "=,; \t\r\n") !== false) throw error("ValueError", "setcookie(): Argument #1 (\$name) cannot be empty or contain special characters");
+        $at = $o.expires ?? 0;
+        $h = $value === "" ? "Set-Cookie: $name=deleted; expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0" : "Set-Cookie: $name=$value";
+        if ($value !== "" && $at > 0) $h ~= "; expires=" ~ gmdate("D, d M Y H:i:s", $at) ~ " GMT; Max-Age=" ~ max(0, $at - time());
+        foreach (["path", "domain"] as $k) if ($o[$k] ?? "") $h ~= "; $k=" ~ $o[$k];
+        if ($o.secure ?? false) $h ~= "; secure";
+        if ($o.httponly ?? false) $h ~= "; HttpOnly";
+        if ($o.samesite ?? "") $h ~= "; SameSite=" ~ $o.samesite;
+        header($h, false);
+        return !headers_sent()
+    }),
+    PH(fn setcookie($name, $value = "", $expires_or_options = 0, $path = "", $domain = "", $secure = false, $httponly = false) =>
+        setrawcookie($name, rawurlencode($value), $expires_or_options, $path, $domain, $secure, $httponly)),
+    {"!_ws_accept(array $request): object", f__ws_accept}, {"!_ws_open(resource $stream): object", f__ws_open}, {"_ws_key(string $key): string", f__ws_key},
+    {"!WebSocket.send(object $this, string $data, bool $binary = false): bool", f_ws_send}, {"!WebSocket.recv(object $this, ?float $timeout = null): ?string", f_ws_recv},
+    {"!WebSocket.close(object $this, int $code = 1000, string $reason = \"\"): void", f_ws_close}, {"!WebSocket.binary(object $this): bool", f_ws_binary}, {"!WebSocket.closed(object $this): ?array", f_ws_closed},
+    PH(fn websocket($from, $headers = []) {
+        if (is_array($from)) return _ws_accept($from);
+        $u = parse_url($from); $host = $u.host ?? ""; $port = $u.port ?? 80;
+        if (($u.scheme ?? "") !== "ws") throw error("ValueError", "websocket(): expected ws://host/path");
+        $c = stream_socket_client("$host:$port", ref $code, ref $why, 30.0);
+        if (!$c) throw error("Error", "websocket(): unable to connect to $from ($why)");
+        $key = base64_encode(random_bytes(16));
+        $h = "GET " ~ ($u.path ?? "/") ~ (isset($u.query) ? "?" ~ $u.query : "") ~ " HTTP/1.1\r\nHost: $host" ~ (isset($u.port) ? ":$port" : "")
+            ~ "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n";
+        foreach ($headers as $x) $h ~= "$x\r\n";
+        stream_set_timeout($c, 30);
+        fwrite($c, "$h\r\n");
+        $first = rtrim((string)fgets($c)); $accept = "";
+        while (($l = rtrim((string)fgets($c))) !== "") if (stripos($l, "sec-websocket-accept:") === 0) $accept = trim(substr($l, 21));
+        if (!str_starts_with($first, "HTTP/1.1 101") || $accept !== _ws_key($key)) throw error("Error", "websocket(): $from answered $first");
+        return _ws_open($c)
+    }),
     // processes
     {"!_spawn(string|array $command, array $spec, ?string $cwd, ?array $env): array", f__spawn}, {"!proc_close(resource $process): int", f_proc_close}, {"!proc_terminate(resource $process, int $signal = 15): bool", f_proc_terminate},
     {"!proc_get_status(resource $process): array", f_proc_get_status}, {"escapeshellarg(path $arg): string", f_escapeshellarg},

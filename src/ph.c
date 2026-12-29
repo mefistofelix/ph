@@ -958,6 +958,7 @@ API int ph_concat(Vm *vm, Value *a, Value *b, Value *c) {
 }
 static void flush(Vm *vm) { Str *s = vm->screen->s; fwrite(s->s, 1, s->len, stdout); s->len = 0; }
 static void finish(Vm *vm) { flush(vm); fflush(stdout); }
+static struct Http *page_of(Echo *o) { for (; o; o = o->up) if (o->page) return o->page; return NULL; }
 static Echo *out_new(Vm *vm, Echo *up) { Echo *o = take(vm, (sizeof *o + 15) & ~(size_t)15); *o = (Echo){1, str_new(vm, "", 0), up}; return o; }
 static void out_drop(Vm *vm, Echo *o) { // a buffer left open goes in the one before it
     for (Echo *up; !--o->rc; o = up) {
@@ -973,7 +974,7 @@ API int ph_echo(Vm *vm, Value *c) {
     const char *s = text(c, buf, &n);
     Echo *o = vm->out;
     o->s = str_add(vm, o->s, s, n);
-    if (o->s->len > 1 << 16) flush(vm);
+    if (o == vm->screen && o->s->len > 1 << 16) flush(vm);
     return 0;
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
@@ -1588,8 +1589,9 @@ struct Task {
     Box *globals; Echo *out;
     Ccall *call;                      // of C, on another thread. Until it returns nothing can be thrown here
     struct Asked *asked;              // who called this function from another thread, and waits for its value
+    double until, timer;              // until when it waits, negative: no limit. When its timer rings, 0: it has none
 };
-struct Timer { double at; PhTicket who; };
+struct Timer { double at; u32 slot, id; }; // a task has one, that is not taken back when it stops waiting: if it rings too early it is set again
 enum { STACK = 65536 };               // of the first one, in values. The others begin small
 enum { FAILED = 1, WAITS };           // vm->failed: how a native function ended
 #define TASK_SIZE ((sizeof(Task) + 15) & ~(size_t)15)
@@ -1702,14 +1704,13 @@ static void hurt(Vm *vm, Task *t, Value err) { // an error from outside is throw
     wake(vm, t, err, true);
 }
 
-static void timer_add(Vm *vm, double at, PhTicket who) { // a heap: the first one comes first
+static void timer_add(Vm *vm, double at, Task *t) { // a heap: the first one comes first
     GROW(vm, vm->timers, vm->ntimers);
     u32 i = vm->ntimers++;
     for (; i && vm->timers[(i - 1) / 2].at > at; i = (i - 1) / 2) vm->timers[i] = vm->timers[(i - 1) / 2];
-    vm->timers[i] = (Timer){at, who};
+    vm->timers[i] = (Timer){t->timer = at, t->slot, t->id};
 }
-static PhTicket timer_take(Vm *vm) {
-    PhTicket who = vm->timers->who;
+static void timer_take(Vm *vm) {
     Timer x = vm->timers[--vm->ntimers];
     u32 i = 0;
     for (u32 k; (k = 2 * i + 1) < vm->ntimers; i = k) {
@@ -1718,13 +1719,28 @@ static PhTicket timer_take(Vm *vm) {
         vm->timers[i] = vm->timers[k];
     }
     vm->timers[i] = x;
-    return who;
+}
+static void timers_ring(Vm *vm) { // wakes who has waited enough
+    for (double now = vm->ntimers ? ph_now() : 0; vm->ntimers; ) {
+        Timer x = *vm->timers;
+        Task *t = vm->tasks[x.slot].t;
+        if (t && (t->id != x.id || t->timer != x.at)) t = NULL;
+        bool waits = t && t->waits && t->until >= 0;
+        if (waits && x.at > now) return;
+        timer_take(vm);
+        if (t) t->timer = 0;
+        if (!waits) continue;
+        if (t->until > now) timer_add(vm, t->until, t);
+        else if (t->on) hurt(vm, t, error_new(vm, "TimeoutError", "it took too long"));
+        else wake(vm, t, NIL, false);
+    }
 }
 static Value waits(Vm *vm, Task *on, double seconds) { // for on to end, or for some time; negative: no limit. A native function ends with this
     Task *t = vm->now;
     t->waits = true; t->on = on; t->next = NULL;
     if (on) { Task **w = &on->waiters; while (*w) w = &(*w)->next; *w = t; }
-    if (seconds >= 0) timer_add(vm, ph_now() + seconds, ticket(vm, t));
+    t->until = seconds >= 0 ? ph_now() + seconds : -1;
+    if (seconds >= 0 && (!t->timer || t->until < t->timer)) timer_add(vm, t->until, t);
     vm->failed = WAITS;
     return NIL;
 }
@@ -1791,6 +1807,14 @@ static void co_over(Vm *vm) { // the code of the one that runs has ended
     put_away(vm);
     if (!vm->unused && t->top - t->stack == 64) vm->unused = t->stack; else unmem(vm, t->stack);
     t->stack = NULL; vm->stack = vm->top = NULL;
+    struct Http *page = failed && error_is(&v, "Exit") ? page_of(t->out) : NULL;
+    if (page) { // in a request exit ends only that, also from a coroutine of it
+        Task *up = parent(vm, t);
+        if (up && !up->over && page_of(up->out) == page) hurt(vm, up, copy(v));
+        drop(vm, v);
+        v = NIL; failed = false;
+        kids_cancel(vm, t);
+    }
     out_drop(vm, t->out);
     box_drop(vm, t->globals);
     t->over = true;
@@ -2202,10 +2226,7 @@ static bool ph_run(Vm *vm) { // goes on with who can, never waits. False: no cor
     if (s->until >= 0 && s->until <= ph_now()) s->until = -1; // it rang
     for (int turn = 0;; turn++) {
         done_take(vm);
-        for (double now = vm->ntimers ? ph_now() : 0; vm->ntimers && (vm->timers->at <= now || !task_at(vm, vm->timers->who)); ) { // or of who does not wait any more
-            Task *t = task_at(vm, timer_take(vm));
-            if (t && t->on) hurt(vm, t, error_new(vm, "TimeoutError", "it took too long")); else if (t) wake(vm, t, NIL, false);
-        }
+        timers_ring(vm);
         if (s->gui.wait != os_wait) { // one of them may open a dialog, which is a loop inside this one: the others must go on
             if (s->gui.step) s->gui.step(s->gui.x);
             os_until(s, vm->ready ? 0 : vm->ntimers ? vm->timers->at : -1);
@@ -3451,6 +3472,8 @@ static Node *fold(Parser *p, Node *n) {
 }
 static Node *binary(Parser *p, int op, Node *a, Node *b) { Node *n = node(p, N_BIN, a, b); n->op = op; n->line = a->line; return fold(p, n); }
 
+static int digit16(char c);
+static u32 utf8_put(char *b, u32 c);
 static Node *quoted(Parser *p) { // the current token is the quote; reads up to the closing one and advances
     char q = *p->at;
     const char *s = p->pos, *stop = NULL, *after_stop = NULL;
@@ -3521,8 +3544,19 @@ static Node *quoted(Parser *p) { // the current token is the quote; reads up to 
                 case 'r': c = '\r'; s++; break;
                 case 't': c = '\t'; s++; break;
                 case 'e': c = 27; s++; break;
-                case '0': c = 0; s++; break;
+                case 'v': c = '\v'; s++; break;
+                case 'f': c = '\f'; s++; break;
                 case '$': case '{': c = e; s++; break;
+                case '0' ... '7': for (c = 0, e = 0; e < 3 && s[1] >= '0' && s[1] <= '7'; e++) c = (char)(c * 8 + *++s - '0'); break;
+                case 'x': if (digit16(s[2]) < 0) break; s += 2; c = (char)digit16(*s); if (digit16(s[1]) >= 0) c = (char)(c * 16 + digit16(*++s)); break;
+                case 'u': if (s[2] == '{') { // a character, by its number
+                    char *end, b[4];
+                    unsigned long code = strtoul(s + 3, &end, 16);
+                    if (end == s + 3 || *end != '}' || code > 0x10FFFF) fail(p, p->line, "wrong character number in \\u{...}");
+                    part = str_add(p->vm, part, b, utf8_put(b, (u32)code));
+                    s = end;
+                    continue;
+                }
             }
         }
         part = str_add(p->vm, part, &c, 1);
@@ -5745,6 +5779,7 @@ static void ph_start(Vm *vm, Fn *f) { wake(vm, co_new(vm, &(Clo){.fn = f}, STACK
 static Vm *ph_new(void) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
 #endif
     Vm *vm = calloc(1, sizeof *vm);
     vm->halt = (Ins){.fn = i_HALT, .op = O_HALT};

@@ -129,7 +129,7 @@ has no depth. What follows from it:
   native, and for `$this.f()` inside a method.
 
 **Also as in PHP [done]**: `fn f($a, $b = 1, ...$rest)`, `f(...$list)`, `f(b: 2)`, `match`, `switch`, `finally`, `break 2`, `const`, heredoc and nowdoc,
-`0b11`, `0o17`, `1_000`, `(int) $x`, `exit()`. A `ref` parameter may have a default: when it is not given it is a variable like the others.
+`0b11`, `0o17`, `1_000`, `(int) $x`, `exit()`, `"\x41\101\u{e8}"`. A `ref` parameter may have a default: when it is not given it is a variable like the others.
 Limits: `ref` does not go together with `...` in the same call, and a method takes neither `...` nor names yet.
 
 **Numbers as text [done]** are written as PHP does: the shortest digits that read back the same, `1.0E+25`, `1.0E-5`; in JSON `1.0e+25`.
@@ -569,6 +569,31 @@ by name and by number: `FETCH_ASSOC` takes a quarter less. `foreach` on a statem
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
+### HTTP server and WebSocket [done]
+
+    http_serve(8080, fn($req) { echo "hello ", $req.query.name ?? "you"; });
+
+**What the function writes is the answer.** `echo`, templates, `include`, `readfile`, output buffers, `header`, `http_response_code`, `setcookie`, `headers_sent` do what they do in PHP
+behind a web server, so a page of PHP is a function here. There is no object for the answer. How it works: the output of a coroutine is a buffer, its children write in the same one, and that
+buffer knows its request. `header()` finds it there, wherever it is called from, and `ob_start` changes nothing.
+
+- **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`. The names are built by the same code as `parse_str`.
+- **A coroutine for each connection** reads a request, runs the function in a coroutine of its own with a copy of the `$globals` of the server, sends, and reads the next one.
+- The answer goes when the function ends, with its length and in one write. `flush()` sends what there is, in pieces, and waits if who asked is slow; `readfile` does so for every megabyte.
+- An error is a 500, with nothing of what it had written, and its text goes to `stderr`, never to who asked. After a `flush()` the connection is cut, or half a page would look like a whole one.
+- **Who asked goes away: the coroutine is cancelled** at its next `flush()`. `finally` runs.
+- Limits: 64 KB for the head, `max_body` (8 MB) for the body, `timeout` (60 seconds) for a read. HTTP that two programs could understand in two ways is refused with 400: the strict mode of llhttp, a missing or double `Host`.
+
+Where it is different from PHP: `exit` ends the request, not the server; the files of a form are in memory, `["name", "type", "size", "data"]`, not on the disk, since `max_body` limits them already;
+a header that cannot be set any more gives nothing, and the reason is in `error_get_last()`.
+
+`$ws = websocket($req)` makes the request a WebSocket, `websocket("ws://host/path")` asks for one: the same value, with `send`, `recv` (null at the end), `binary`, `close`, `closed`. `recv` in a `while` instead of
+`on_message`, since a coroutine can wait. `send` waits only when a megabyte is still on its way. Dropping the value closes it.
+
+Not there yet: TLS (`https`, `wss`), HTTP/2, compressed answers, ranges of a file. A proxy in front does all of them today.
+
+Measured on one thread, client included on the same computer, both written in ph: 24,000 requests a second on one connection, 53,000 on fifty.
+
 ### The libraries of others
 
 Compiled from source into ph, static, bound in C and never through the FFI. Their build systems are never used: the files, the options, the address of the
@@ -579,8 +604,9 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | Dates | timelib, the one of PHP | done |
 | Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
 | Processes, sockets, files, DNS | libuv | done |
-| HTTP client | libcurl + nghttp2 | done; its WebSocket is to be bound |
-| HTTP server | llhttp + nghttp2 | |
+| HTTP client | libcurl + nghttp2 | done |
+| HTTP server | llhttp; nghttp2 for HTTP/2 | done for HTTP/1 |
+| WebSocket, server and client | our own, 100 lines on the streams | done, without TLS |
 | TLS | LibreSSL | done for curl; sockets and `openssl_*` not yet |
 | SQL | SQLite, turso | SQLite done |
 | HTML and its DOM, CSS selectors | Lexbor | |
@@ -617,8 +643,8 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client: **done**. Then HTTP server (`05`), WebSocket, YAML, HTML, turso, channels.
-5. Version table, watcher, reload (`05`).
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket: **done**. Then YAML, HTML, TLS for sockets, turso, channels.
+5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).
 8. Mobile, optional modules, snapshots.
