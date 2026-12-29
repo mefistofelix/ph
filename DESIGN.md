@@ -6,7 +6,8 @@ Status: **[done]** runs today, **[decided]** settled but not written, **[propose
 ## 1. Rules of the project
 
 - Simplicity and minimalism come first, in the code, the build and the number of files. Big files are fine.
-- A header only where two files share something. Today: `src/ph.h`, `src/ph.c`, `build.sh`, `test.sh`.
+- A header only where two files share something. The engine is `src/ph.h`, `src/ph.c`, `src/ir.h`, `src/micro.*`;
+  the library is `src/stdlib.c` (ours) and `src/stdlibx.c` (what needs the sources of others). They are included by `ph.c`: one program to compile.
 - One mechanism serves many features. A new mechanism must remove more than it adds.
 - Everything is in English. Dependencies are bleeding edge, but pinned.
 
@@ -127,7 +128,13 @@ has no depth. What follows from it:
 - it stays a normal call inside `try`, in a function with `ref` parameters, in the body of a file, when what is called is C or
   native, and for `$this.f()` inside a method.
 
-**Not written yet**: `match`, `finally`, named arguments. Errors are arrays with `type`, `message`, `file`, `line`.
+**Also as in PHP [done]**: `fn f($a, $b = 1, ...$rest)`, `f(...$list)`, `f(b: 2)`, `match`, `switch`, `finally`, `break 2`, `const`, heredoc and nowdoc,
+`0b11`, `0o17`, `1_000`, `(int) $x`, `exit()`. A `ref` parameter may have a default: when it is not given it is a variable like the others.
+Limits: `ref` does not go together with `...` in the same call, and a method takes neither `...` nor names yet.
+
+**Numbers as text [done]** are written as PHP does: the shortest digits that read back the same, `1.0E+25`, `1.0E-5`; in JSON `1.0e+25`.
+
+Errors are arrays with `type`, `message`, `file`, `line`.
 
 ### Types, memory, files [hypothesis; a first version runs in all three forms]
 
@@ -508,25 +515,65 @@ No global state except the JIT's code area, to be moved into a shared context be
 exchange messages through the serializer. The host keeps its own loop, if it
 has one, or gives us the main thread. See section 9.
 
-## 12. Batteries
+## 12. Library
 
-What counts is the feature, not the library.
+**Same names, same arguments, same results as PHP [done]** for numbers, texts, arrays, JSON, `serialize`, `sprintf`, output buffers, dates
+and regular expressions: who knows PHP has nothing to learn. A function is one line in a table, its PHP prototype and the C that does it:
 
-| Core | How |
-|---|---|
-| Regex | PCRE2 |
-| HTTP client, WebSocket | libcurl + nghttp2 |
-| HTTP server | llhttp + nghttp2 |
-| TLS | OpenSSL; evaluate mbedTLS for mobile |
-| Passwords, encryption | libsodium |
-| Compression | zlib, zstd, brotli |
-| Dates | timelib, if it works well outside PHP |
-| UTF-8, case, normalization | utf8proc or small tables, not ICU |
-| CSV, base64, URL, query strings | In ph where possible |
+    {"str_pad(string $string, int $length, string $pad_string = \" \", int $pad_type = STR_PAD_RIGHT): string", f_str_pad}
 
-Optional modules, linked only if used: Lexbor (HTML, CSS selectors; first candidate), libpq, libzip, libxml2, image
-codecs, ICU, ngtcp2 + nghttp3, libssh2, a webview. MySQL and Redis protocols can be written in ph.
+The prototype gives the conversions, the defaults, the names of the arguments and the texts of the errors, so the C receives values that are already right.
+A function exists for a VM from the first time a program names it: hundreds of lines cost nothing at start. What calls back into the program
+(`usort`, `array_map`, `preg_replace_callback`) is written in ph in the same table, so the callback may wait like any other code (section 2).
+
+Where ph is different, and why:
+- a wrong pattern of a regular expression is an error, not a warning and `false`: ph has no warnings;
+- `date("B")`, `idate("U")` and the like are right for dates after 2038 also where PHP for Windows has 32-bit numbers;
+- no classes, so no `DateTime`: the functions and the `DATE_*` constants;
+- not there yet: `compact`, `extract`, `array_multisort`, `array_diff_ukey`, `array_intersect_ukey`, `metaphone`, `strip_tags`, `htmlentities`,
+  `html_entity_decode`, `sscanf`; the functions on files come with the loop, since they must be able to wait.
+
+It is checked against the real PHP: random calls, with arguments of every type, run in both; `tests/library.ph`, `tests/regex.ph` and `tests/dates.ph` are
+calls on which the two agree.
+
+### The libraries of others
+
+Compiled from source into ph, static, bound in C and never through the FFI. Their build systems are never used: the files, the options, the address of the
+sources are in `Taskfile.yml`, a few lines each, and one archive is made for each target. What counts is the feature, not the library.
+
+| Core | How | |
+|---|---|---|
+| Dates | timelib, the one of PHP | done |
+| Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
+| Processes, files, DNS | libuv | |
+| HTTP client, WebSocket | libcurl + nghttp2 | |
+| HTTP server | llhttp + nghttp2 | |
+| TLS | LibreSSL | |
+| SQL | SQLite, turso | |
+| HTML and its DOM, CSS selectors | Lexbor | |
+| YAML | libyaml | |
+| JSONata | jsonata | |
+| Passwords, encryption | libsodium | |
+| Compression | zlib, zstd, brotli | |
+
+**Why PCRE2.** `preg_*` must give what PHP gives, and this is its engine; it is only C, it has its own JIT, and its tables of Unicode are also what
+`mb_strtoupper`, `mb_strtolower` and `mb_convert_case` need. RE2 is C++ and has neither backreferences nor lookaround. The one of QuickJS has the rules of JavaScript
+and no JIT. ICU would only add its data, tens of megabytes.
+
+**Why LibreSSL.** The same interface as OpenSSL, that curl and the others know, but its sources are ready to compile: OpenSSL makes a part of its own with Perl.
+
+Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, ngtcp2 + nghttp3, libssh2, a webview. MySQL and Redis protocols can be written in ph.
 Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are checked before anything goes in.
+
+### Building
+
+`Taskfile.yml`, run by [Task](https://taskfile.dev): one program without dependencies whose shell is its own, so the same lines work on every system.
+Compiler and sources are downloaded the first time they are needed, at a fixed version. Everything is compiled by zig, from any system to any other:
+`task TARGET=aarch64-macos`. The Rust libraries will use rustup in the same way, with zig as the linker.
+`build.sh` and `test.sh` do the same for this computer, and go away once the Taskfile has been run on every system.
+
+Compiled this way from Windows: Linux x86-64 (all the tests pass there too), Linux ARM64 and macOS ARM64 (never run yet). Android and iOS need the headers of
+their system, that zig does not have.
 
 ## 13. Roadmap
 
@@ -534,8 +581,8 @@ A step is finished when its examples run in all three forms.
 
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
-3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** Then libraries (libuv, curl), HTTP client and server (`05`), channels.
+3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`. **Done.**
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. Then libuv, curl and the others, HTTP client and server (`05`), channels.
 5. Version table, watcher, reload (`05`).
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

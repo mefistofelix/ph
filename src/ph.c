@@ -4834,7 +4834,7 @@ static Loop *loop_find(Fn *f, Ins *pc) {
     return NULL;
 }
 static bool calls(int op) { op = base_op[op]; return op == O_CALL || op == O_CALLR || op == O_METHOD; } // is there more to do when it returns?
-static void loops_find(Fn *f) { // from the end: the first jump back seen is the last of its loop
+[[maybe_unused]] static void loops_find(Fn *f) { // from the end: the first jump back seen is the last of its loop
     for (u32 i = f->ncode; i--;) {
         int a = (int16_t)f->code[i].a;
         if (!jumps(f->code[i].op) || a >= 0 || loop_find(f, f->code + i + a)) continue;
@@ -4897,7 +4897,7 @@ static bool *ir_alive(Fn *f, u32 ins) {
 static u64 ir_kind(Value *v) { // what a loop was compiled for: an array, packed or not, or an object of this type, this function, a number
     return v->t | (v->t == T_ARR ? (u64)(v->a->names ? 1 : v->a->h ? 2 : 0) << 4 | (u64)(uintptr_t)v->a->type << 8 : v->t == T_MEM ? (u64)(uintptr_t)v->m->type << 8 : v->t == T_FN ? (u64)(uintptr_t)v->f->fn << 8 : 0);
 }
-static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
+[[maybe_unused]] static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
     bool *alive = ir_alive(f, l->start);
     for (u32 i = 0; i < f->nregs; i++) if (alive[i] && v->kinds[i] != ANY && v->kinds[i] != VARIES && ir_kind(r + i) != v->kinds[i]) return false;
     return true;
@@ -4911,9 +4911,9 @@ static bool ir_fits(Fn *f, const Loop *l, const Version *v, Value *r) {
 #error "JIT is only available on x86-64"
 #endif
 static const u8 jit_elf[] = {
-#embed "../build/stencil.o"
+#embed "stencil.o"
 }, jit_micro_elf[] = {
-#embed "../build/micro.o"
+#embed "micro.o"
 };
 typedef struct { u8 id[16]; u16 type, mach; u32 ver; u64 entry, ph, sh; u32 flags; u16 ehs, phs, phn, shs, shn, strx; } Ehdr;
 typedef struct { u32 name, type; u64 flags, addr, off, size; u32 link, info; u64 align, ent; } Shdr;
@@ -5770,7 +5770,7 @@ void ph_begin(Vm *vm); // in the C written by aot_write
 
 #ifndef PH_HOST // who includes this file has its own
 int main(int argc, char **argv) {
-    bool use_jit = true, show = false, build = false, try = false;
+    [[maybe_unused]] bool use_jit = true, show = false, build = false, try = false;
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--nojit")) use_jit = false;
@@ -5799,7 +5799,7 @@ int main(int argc, char **argv) {
 #ifdef PH_AOT
     if (f) ph_begin(vm);
 #else
-    u32 nfns = vm->nfns, ntypes = vm->ntypes;
+    [[maybe_unused]] u32 nfns = vm->nfns, ntypes = vm->ntypes;
     if (f && build && !try) use_jit = false;
 #ifdef PH_JIT
     if (f && use_jit) {

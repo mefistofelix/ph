@@ -1,0 +1,177 @@
+# task                               -> out/ph for this computer
+# task TARGET=aarch64-linux-gnu.2.28 -> out/aarch64-linux-gnu.2.28/ph: any target of zig that has a libc there, from any system
+# task aot -- file.ph out/name       -> native executable of a program; with --run it is run once first, to see the types of its loops
+# task test, task test-aot           -> the tests; the second one makes them native executables too
+#
+# Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The compiler and the sources of the libraries come the
+# first time they are needed, in tools/ and deps/. The build system of a library is never used: its files and its options are written here.
+version: '3'
+set: [errexit, nounset, pipefail]
+
+vars:
+  ZIG_VERSION: 0.17.0-dev.2313+5b9147ed5
+  CPU: '{{if eq ARCH "amd64"}}x86_64{{else}}aarch64{{end}}'
+  SYSTEM: '{{if eq OS "darwin"}}macos{{else}}{{OS}}{{end}}'
+  ZIG: '{{.ZIG | default (printf "tools/zig-%s-%s-%s/zig%s" .CPU .SYSTEM .ZIG_VERSION exeExt)}}'
+  HOST: '{{.CPU}}-{{.SYSTEM}}{{if eq OS "windows"}}-gnu{{else if eq OS "linux"}}-gnu.2.28{{end}}'
+  TARGET: '{{.TARGET | default .HOST}}'
+  B: 'build/{{.TARGET}}' # what is made on the way, for each target
+  O: 'out{{if ne .TARGET .HOST}}/{{.TARGET}}{{end}}'
+  EXE: '{{if contains "windows" .TARGET}}.exe{{end}}'
+  WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
+  JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
+  C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
+  LIBS: -DPH_X -isystem deps/timelib -isystem deps/pcre2/src {{.B}}/timelib.a {{.B}}/pcre2.a -lm -lpthread
+
+tasks:
+  default:
+    desc: ph, for this computer or for TARGET
+    deps: [stencils, timelib, pcre2]
+    cmds:
+      - mkdir -p {{.O}}
+      - >-
+        "{{.ZIG}}" cc -target {{.TARGET}} {{.C}} -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+        {{.JIT}} -s src/ph.c {{.LIBS}} -o {{.O}}/ph{{.EXE}}
+
+  aot:
+    desc: 'native executable of a program: task aot -- file.ph out/name [--run]'
+    deps: [default]
+    cmds:
+      - task: native
+        vars: {FILE: '{{index .CLI_ARGS_LIST 0}}', NAME: '{{index .CLI_ARGS_LIST 1}}', RUN: '{{if gt (len .CLI_ARGS_LIST) 2}}--run{{end}}'}
+
+  native:
+    internal: true
+    cmds:
+      - out/ph{{exeExt}} build {{.RUN}} "{{.FILE}}" "{{.NAME}}.c"
+      - '"{{.ZIG}}" cc -target {{.TARGET}} {{.C}} -fno-vectorize -fno-slp-vectorize -DPH_AOT -ffp-contract=off -I. "{{.NAME}}.c" src/ph.c {{.LIBS}} -o "{{.NAME}}{{.EXE}}"'
+
+  # ---- the stencils: the same ph.c compiled on its own, always as ELF. The JIT copies them
+  stencils:
+    internal: true
+    if: '{{hasPrefix "x86_64" .TARGET}}'
+    deps:
+      - {task: stencil, vars: {TO: stencil.o, HOW: -c src/ph.c}}
+      - {task: stencil, vars: {TO: micro.o, HOW: -O1 -mcmodel=kernel -DPH_IR -c src/micro.c}}
+      - {task: stencil, vars: {TO: ir.txt, HOW: -fno-vectorize -fno-slp-vectorize -DPH_IR -S -emit-llvm src/ph.c}}
+    cmds:
+      - s=$(cat {{.B}}/ir.txt); echo "${s//$'\r'/}" > {{.B}}/ir.ll # the compiler ends its lines as the system does
+
+  stencil:
+    internal: true
+    label: '{{.TO}} for {{.TARGET}}'
+    deps: [zig]
+    sources: ['src/*', Taskfile.yml]
+    generates: ['{{.B}}/{{.TO}}']
+    cmds:
+      - mkdir -p {{.B}}
+      - >-
+        "{{.ZIG}}" cc -target x86_64-freestanding-none {{.C}} -DPH_STENCIL {{.WIN}} -g0 -ffreestanding -fno-pic -fno-pie -mcmodel=small -mno-red-zone
+        -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables {{.HOW}} -o {{.B}}/{{.TO}}
+
+  # ---- the libraries of others: their sources in deps/, an archive of each for each target
+  timelib: # dates. From PHP, that has the files made by re2c
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: timelib
+          FILES: deps/timelib/*.c
+          GET: >-
+            curl -fL --create-dirs "https://raw.githubusercontent.com/php/php-src/php-8.6.1/ext/date/lib/{LICENSE.rst,astro.c,astro.h,dow.c,duration.c,fallbackmap.h,interval.c,parse_date.c,parse_iso_intervals.c,parse_posix.c,parse_tz.c,timelib.c,timelib.h,timelib_private.h,timezonedb.h,timezonemap.h,tm2unixtime.c,unixtime2tm.c}" -o "deps/timelib/#1"
+
+  pcre2: # regular expressions, and the tables of Unicode
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: pcre2
+          FILES: deps/pcre2/src/pcre2_*.c
+          GET: >-
+            mkdir -p deps/pcre2 && curl -fL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz | tar -xz --strip-components=1 -C deps/pcre2
+            && cp deps/pcre2/src/pcre2.h.generic deps/pcre2/src/pcre2.h && cp deps/pcre2/src/pcre2_chartables.c.dist deps/pcre2/src/pcre2_chartables.c
+            && rm deps/pcre2/src/pcre2_dftables.c deps/pcre2/src/pcre2_fuzzsupport.c deps/pcre2/src/pcre2_jit_test.c
+          OPTIONS: >-
+            -Ideps/pcre2/src -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DPCRE2_EXPORT= -DHAVE_MEMMOVE=1 -DSUPPORT_PCRE2_8=1 -DSUPPORT_UNICODE=1 -DSUPPORT_JIT=1
+            -DHEAP_LIMIT=20000000 -DLINK_SIZE=2 -DMATCH_LIMIT=10000000 -DMATCH_LIMIT_DEPTH=10000000 -DMAX_NAME_COUNT=10000 -DMAX_NAME_SIZE=128
+            -DMAX_VARLOOKBEHIND=255 -DNEWLINE_DEFAULT=2 -DPARENS_NEST_LIMIT=250
+
+  lib:
+    internal: true
+    label: '{{.NAME}} for {{.TARGET}}'
+    deps: [zig]
+    status: ['test -f {{.B}}/{{.NAME}}.a']
+    cmds:
+      - test -d deps/{{.NAME}} || { {{.GET}}; }
+      - mkdir -p {{.B}}
+      - '"{{.ZIG}}" build-lib -target {{.TARGET}} -O ReleaseFast -lc -femit-bin={{.B}}/{{.NAME}}.a -cflags -w -fno-sanitize=all {{.OPTIONS}} -- {{.FILES}}'
+
+  zig: # the compiler. On Windows tar must be the one of the system: that of Git does not open a zip
+    internal: true
+    run: once
+    vars:
+      PACK: 'zig-{{.CPU}}-{{.SYSTEM}}-{{.ZIG_VERSION}}.{{if eq OS "windows"}}zip{{else}}tar.xz{{end}}'
+      TAR: '{{if eq OS "windows"}}{{env "SYSTEMROOT" | toSlash}}/System32/{{end}}tar'
+    status: ['test -f "{{.ZIG}}"']
+    cmds:
+      - mkdir -p tools
+      - curl -fL "https://ziglang.org/builds/{{.PACK}}" -o "tools/{{.PACK}}"
+      - '"{{.TAR}}" -xf "tools/{{.PACK}}" -C tools'
+      - rm "tools/{{.PACK}}"
+
+  # ---- the tests: tests/X.out is the expected output of tests/X.ph or examples/X.ph*
+  test:
+    desc: every test, in the interpreter and in the JIT
+    cmds: ['"{{.TASK_EXE}}" --concurrency {{numCPU}} checks']
+
+  test-aot:
+    desc: every test as a native executable too, built with and without --run
+    cmds: ['"{{.TASK_EXE}}" --concurrency {{numCPU}} checks AOT=1']
+
+  checks:
+    vars:
+      SO: '{{if eq OS "windows"}}dll{{else if eq OS "darwin"}}dylib{{else}}so{{end}}'
+      FILES:
+        sh: for f in tests/*.out; do n=${f#tests/}; n=${n%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
+    cmds:
+      - task: default
+      - '"{{.ZIG}}" cc -shared -fPIC -O1 tests/ffi.c -o build/ffi.{{.SO}} -lpthread' # the C library that tests/ffi.ph calls
+      - task: check-all
+        vars: {FILES: '{{.FILES}}', AOT: '{{.AOT}}'}
+
+  check-all:
+    internal: true
+    deps:
+      - check-host
+      - for: {var: FILES}
+        task: check
+        vars: {FILE: '{{.ITEM}}', AOT: '{{.AOT}}'}
+
+  check-host: # a program in C with ph inside
+    internal: true
+    cmds:
+      - '"{{.ZIG}}" cc -std=gnu23 -O1 -Isrc -fno-sanitize=all tests/host.c -o build/host{{exeExt}} -lm -lpthread'
+      - {task: same, vars: {RUN: 'build/host{{exeExt}}', OUT: tests/host.txt, GOT: build/host.got}}
+
+  check:
+    internal: true
+    vars: {NAME: '{{base .FILE | trimSuffix (ext .FILE)}}', OUT: 'tests/{{.NAME}}.out', GOT: 'build/{{.NAME}}'}
+    cmds:
+      - {task: same, vars: {RUN: 'out/ph{{exeExt}} --nojit {{.FILE}}', OUT: '{{.OUT}}', GOT: '{{.GOT}}.interpreter'}}
+      - {task: same, vars: {RUN: 'out/ph{{exeExt}} {{.FILE}}', OUT: '{{.OUT}}', GOT: '{{.GOT}}.jit'}}
+      - for: ['', '--run']
+        task: check-aot
+        vars: {FILE: '{{.FILE}}', RUN: '{{.ITEM}}', OUT: '{{.OUT}}', NAME: '{{.GOT}}{{.ITEM}}', AOT: '{{.AOT}}'}
+
+  check-aot:
+    internal: true
+    if: '{{ne .AOT ""}}'
+    cmds:
+      - {task: native, vars: {FILE: '{{.FILE}}', NAME: '{{.NAME}}', RUN: '{{.RUN}}'}}
+      - {task: same, vars: {RUN: '{{.NAME}}{{exeExt}}', OUT: '{{.OUT}}', GOT: '{{.NAME}}.aot'}}
+
+  same: # RUN writes what is in OUT, and ends well
+    internal: true
+    label: '{{.RUN}}'
+    cmds:
+      - '{{.RUN}} > {{.GOT}} 2>&1 && git --no-pager diff --no-index {{.OUT}} {{.GOT}}'

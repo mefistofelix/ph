@@ -131,10 +131,10 @@ Zig as a language stays an option for new parts, since the compiler is already h
 
 ## Bleeding edge
 
-- Zig master, pinned in `build.sh`. What matters is the clang inside it. Development builds may disappear from
+- Zig master, pinned in `Taskfile.yml`. What matters is the clang inside it. Development builds may disappear from
   ziglang.org, so the archive must be kept.
 - C23 with clang extensions; only clang is supported.
-- OpenSSL, libcurl and SQLite follow the latest release rather than master, for their security fixes.
+- LibreSSL, libcurl and SQLite follow the latest release rather than master, for their security fixes.
 
 ## Checks
 

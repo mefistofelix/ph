@@ -144,7 +144,7 @@ enum { C_INTS = 6 };
 enum { C_INTS = 8 };
 #endif
 // The last ones are those in registers. stack: the others, a bit each.
-#define C_CALL(R, stack, ...) ({ u64 unset; \
+#define C_CALL(R, stack, ...) ({ [[maybe_unused]] u64 unset; \
     !(stack) ? C_FN(R)(__VA_ARGS__ C_SHADE) : !((stack) >> C_FEW) ? C_FN(R)(__VA_ARGS__ C_SHADE, C_SOME) : C_FN(R)(__VA_ARGS__ C_SHADE, C_REST); })
 INL double single(double x) { float f = (float)x; double d; __builtin_memcpy(&d, &f, 4); return d; } // as C takes it, in the same register
 INL u32 c_next(u32 *n, bool real) { // the place in Regs of the next argument. n: how many are already among the integers, the doubles and on the stack

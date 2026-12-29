@@ -2,7 +2,7 @@
 // operation is first needed, and is used twice: to run the operation and see which ways it takes (ir_step), and to optimize
 // the loops that were seen (ir_compile). So an operation is still written once, as op_X.
 static const char ir_text[] = {
-#embed "../build/ir.ll" suffix(, 0)
+#embed "ir.ll" suffix(, 0)
 };
 // Values are 64 bits: integers extended with zeros, doubles as they are in memory.
 #define IR_PURE(X) X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR) X(SHL) X(SHR) X(SAR) X(SDIV) X(SREM) X(UDIV) X(UREM) X(EQ) X(LT) X(ULT) X(OVA) X(OVS) X(OVM) \
