@@ -67,7 +67,7 @@ tasks:
     sources: ['src/*', Taskfile.yml]
     generates: ['{{.B}}/{{.TO}}']
     cmds:
-      - mkdir -p {{.B}}
+      - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
         "{{.ZIG}}" cc -target x86_64-freestanding-none {{.C}} -DPH_STENCIL {{.WIN}} -g0 -ffreestanding -fno-pic -fno-pie -mcmodel=small -mno-red-zone
         -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables {{.HOW}} -o {{.B}}/{{.TO}}
@@ -120,7 +120,7 @@ tasks:
       - >-
         test -d deps/{{.NAME}} || { "{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" deps/{{.NAME}} > /dev/null
         && {{.THEN | default "true"}}; } || { rm -rf deps/{{.NAME}}; false; }
-      - mkdir -p {{.B}}
+      - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - '"{{.ZIG}}" build-lib -target {{.TARGET}} -O ReleaseFast -lc -femit-bin={{.B}}/{{.NAME}}.a -cflags -w -fno-sanitize=all {{.OPTIONS}} -- {{.FILES}}'
 
   zig: # the compiler
