@@ -144,8 +144,8 @@ Zig as a language stays an option for new parts, since the compiler is already h
 
 ## Bleeding edge
 
-- Zig master, pinned in `Taskfile.yml`. What matters is the clang inside it. Development builds may disappear from
-  ziglang.org, so the archive must be kept.
+- The last release of zig, pinned in `Taskfile.yml`, and not a development build: those disappear from ziglang.org after some
+  weeks. What matters is the clang inside it, and it is the same.
 - C23 with clang extensions; only clang is supported.
 - LibreSSL, libcurl and SQLite follow the latest release rather than master, for their security fixes.
 
