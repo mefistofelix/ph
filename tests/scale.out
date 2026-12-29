@@ -1,0 +1,8 @@
+/compute two threads
+1
+/wait one thread
+1
+/turn one thread
+1
+http_serve(): a stream cannot leave its thread, so there can be only one
+over

@@ -12,7 +12,7 @@
 #include "llhttp.h"
 #include "yaml.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; struct Http *talks; void *look, *peer; }; // what each thread has. eyes, talks: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; struct Http *talks; void *look, *peer; _Atomic u64 pages; u32 turn, shed; PhTicket rests; }; // what each thread has. eyes, talks: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -820,11 +820,13 @@ typedef struct Stream {
 // Sockets by themselves, without libuv: see Door
 #ifdef _WIN32
 #include <winternl.h>
+#include <afunix.h>
 #define NO_SOCKET INVALID_SOCKET
 #define SOCK_WRONG uv_translate_sys_error(WSAGetLastError())
 #define sock_close closesocket
 static void sock_mine(uv_os_sock_t s) { SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0); ioctlsocket(s, FIONBIO, &(u_long){1}); } // it never waits, and children do not get it
 #define sock_again(s) // here SO_REUSEADDR would let others take the port
+#define sock_limit(s, t) setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char *)&(DWORD){(DWORD)(t * 1000) + 1}, sizeof(DWORD))
 #define uv_os_poll WSAPoll
 static int sock_lend(uv_os_sock_t s) { HANDLE h, me = GetCurrentProcess(); return DuplicateHandle(me, (HANDLE)s, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS) ? _open_osfhandle((intptr_t)h, 0) : -1; } // as a number for a child
 static uv_os_sock_t sock_given(int fd) { return (uv_os_sock_t)_get_osfhandle(fd); }
@@ -847,8 +849,19 @@ static uv_os_sock_t sock_accept(uv_os_sock_t s) { // accept() here looks if some
     WSASetLastError(e == WSA_OPERATION_ABORTED ? WSAEWOULDBLOCK : e);
     return INVALID_SOCKET;
 }
+static bool sock_file(const char *path) { // the file of a Unix socket: for libuv it is an error
+    WCHAR w[1024];
+    WIN32_FIND_DATAW d;
+    if (strpbrk(path, "*?") || !MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024)) return false;
+    HANDLE h = FindFirstFileW(w, &d);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && d.dwReserved0 == 0x80000023; // IO_REPARSE_TAG_AF_UNIX
+}
 #else
 #include <poll.h>
+#include <sys/un.h>
+#define sock_file(path) false
 #define NO_SOCKET (-1)
 #define SOCK_WRONG uv_translate_sys_error(errno)
 #define sock_close close
@@ -857,6 +870,7 @@ static void sock_mine(int s) { fcntl(s, F_SETFD, FD_CLOEXEC); fcntl(s, F_SETFL, 
 static int sock_lend(int s) { return dup(s); }
 static int sock_given(int fd) { return fd; }
 #define sock_accept(s) accept(s, NULL, NULL)
+#define sock_limit(s, t) setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &(struct timeval){(time_t)t, (int)((t - (double)(time_t)t) * 1e6) + 1}, sizeof(struct timeval))
 #define sock_again(s) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) // after a restart
 #endif
 
@@ -907,6 +921,7 @@ static int fs_stat(const char *path, uv_stat_t *s, bool link) {
     int e = link ? uv_fs_lstat(NULL, &r, path, NULL) : uv_fs_stat(NULL, &r, path, NULL);
     *s = r.statbuf;
     uv_fs_req_cleanup(&r);
+    if (e && sock_file(path)) { *s = (uv_stat_t){.st_mode = 0140000}; e = 0; }
     return e;
 }
 static uv_stat_t fs_of(int fd) { uv_fs_t r; uv_fs_fstat(NULL, &r, fd, NULL); uv_fs_req_cleanup(&r); return r.statbuf; }
@@ -934,7 +949,7 @@ STD(filetype) {
     uv_stat_t s;
     if (fs_stat(v->s->s, &s, true)) return io_wrong(th, 0, "filetype(): Lstat failed for %s", v->s->s);
     u64 k = s.st_mode & S_IFMT;
-    return str_lit(th, k == S_IFREG ? "file" : k == S_IFDIR ? "dir" : k == S_IFLNK ? "link" : k == S_IFCHR ? "char" : k == S_IFIFO ? "fifo" : "unknown");
+    return str_lit(th, k == S_IFREG ? "file" : k == S_IFDIR ? "dir" : k == S_IFLNK ? "link" : k == S_IFCHR ? "char" : k == S_IFIFO ? "fifo" : k == 0140000 ? "socket" : "unknown");
 }
 STD(unlink) { int e = FS(unlink(NULL, &r, v->s->s, NULL)); return e ? io_wrong(th, e, "unlink(%s)", v->s->s) : YES; }
 STD(rmdir) { int e = FS(rmdir(NULL, &r, v->s->s, NULL)); return e ? io_wrong(th, e, "rmdir(%s)", v->s->s) : YES; }
@@ -1244,6 +1259,7 @@ static void stream_end(Th *th, void *p) {
     stream_free(s);
 }
 static const char *stream_cross(Th *th, void *p) { return ((Stream *)p)->kind == S_DOOR ? NULL : "a stream"; }
+static const char *sock_kind(Stream *s);
 static Stream *stream_new(Th *th, int kind) {
     Stream *s = take(th, sizeof *s);
     *s = (Stream){.th = th, .kind = kind, .fd = -1, .open = true, .timeout = -1, .left = 1, .read = true, .write = true, .mode = "r+"};
@@ -1532,7 +1548,7 @@ STD(stream_get_meta_data) {
     STREAM(s, 0);
     Arr *a = arr_new(th);
     arr_put(th, a, "timed_out", BOOL(0)); arr_put(th, a, "blocked", BOOL(1)); arr_put(th, a, "eof", BOOL(s->eof && s->at == s->len));
-    arr_put(th, a, "stream_type", str_lit(th, s->kind == S_MEMORY ? "MEMORY" : s->kind == S_FILE ? "STDIO" : s->kind == S_DOOR || s->h.type == UV_TCP ? "tcp_socket" : s->h.type == UV_TTY ? "tty" : "pipe"));
+    arr_put(th, a, "stream_type", str_lit(th, s->kind == S_MEMORY ? "MEMORY" : s->kind == S_FILE ? "STDIO" : s->kind == S_DOOR || s->h.type == UV_TCP ? sock_kind(s) : s->h.type == UV_TTY ? "tty" : "pipe"));
     arr_put(th, a, "mode", str_lit(th, s->mode)); arr_put(th, a, "unread_bytes", INT((i64)(s->len - s->at))); arr_put(th, a, "seekable", BOOL(s->kind < S_UV && s->pos >= 0));
     return ARR(a);
 }
@@ -1582,7 +1598,17 @@ STD(_resolve) { // the addresses of a name
     *d = (Dns){{.work = dns_ask, .after = dns_over}, copy(v[0]), v[1].i == 4 ? AF_INET : AF_UNSPEC, 0, NULL};
     return ph_job(th, &d->j);
 }
-static bool address(const char *host, i64 port, struct sockaddr_storage *to) { return uv_ip4_addr(host, (int)port, (struct sockaddr_in *)to) && uv_ip6_addr(host, (int)port, (struct sockaddr_in6 *)to); }
+static int address(const char *host, i64 port, struct sockaddr_storage *to) { // how long it is, or 0. Without a port it is a path
+    if (port >= 0) return !uv_ip4_addr(host, (int)port, (struct sockaddr_in *)to) ? sizeof(struct sockaddr_in) : !uv_ip6_addr(host, (int)port, (struct sockaddr_in6 *)to) ? sizeof(struct sockaddr_in6) : 0;
+    struct sockaddr_un *u = (struct sockaddr_un *)to;
+    size_t n = strlen(host) + 1;
+    if (n > sizeof u->sun_path) return 0;
+    u->sun_family = AF_UNIX;
+    memcpy(u->sun_path, host, n);
+    return (int)(offsetof(struct sockaddr_un, sun_path) + n);
+}
+static bool is_pipe(Value *v) { return v[1].i < 0 && !strncmp(v->s->s, "\\\\", 2); } // \\.\pipe\name, of Windows
+static Value sock_stream(Th *th, uv_os_sock_t got, const char *who);
 typedef struct { uv_connect_t r; Th *th; PhTicket who; Stream *s; } Connect;
 static void uv_connected(uv_connect_t *r, int e) {
     Connect *c = (Connect *)r;
@@ -1590,9 +1616,29 @@ static void uv_connected(uv_connect_t *r, int e) {
     ends(c->th, c->who, e ? uv_wrong(c->th, e) : stream_value(c->th, c->s));
     give(c->th, c, sizeof *c);
 }
-STD(_connect) { // to an address, or, without a port, to a pipe
+typedef struct { PhJob j; struct sockaddr_storage to; int size, e; double limit; uv_os_sock_t fd; } Near;
+static void near_ask(PhJob *j) { // it waits if too many are in line there, and each system tells it in its own way: so on another thread, as for names
+    Near *n = (Near *)j;
+    if ((n->fd = socket(AF_UNIX, SOCK_STREAM, 0)) == NO_SOCKET) { n->e = SOCK_WRONG; return; }
+    if (n->limit >= 0) sock_limit(n->fd, n->limit);
+    if (connect(n->fd, (struct sockaddr *)&n->to, n->size)) { n->e = SOCK_WRONG; sock_close(n->fd); }
+}
+static Value near_over(Th *th, PhJob *j) {
+    Near *n = (Near *)j;
+    Value r = n->e ? uv_wrong(th, n->e == UV_EAGAIN ? UV_ETIMEDOUT : n->e) : sock_stream(th, n->fd, "stream_socket_client(): Unable to connect");
+    give(th, n, sizeof *n);
+    return r;
+}
+STD(_connect) { // to an address, or, without a port, to a path
     struct sockaddr_storage to;
-    if (v[1].i >= 0 && address(v->s->s, v[1].i, &to)) return uv_wrong(th, UV_EINVAL);
+    int size = is_pipe(v) ? 0 : address(v->s->s, v[1].i, &to);
+    if (!size && !is_pipe(v)) return uv_wrong(th, v[1].i < 0 ? UV_ENAMETOOLONG : UV_EINVAL);
+    if (size && v[1].i < 0) {
+        uv(th); // Windows wants its sockets ready
+        Near *n = take(th, sizeof *n);
+        *n = (Near){{.work = near_ask, .after = near_over}, to, size, 0, v[2].t == T_FLT ? v[2].d : -1, 0};
+        return ph_job(th, &n->j);
+    }
     Connect *c = take(th, sizeof *c);
     *c = (Connect){.th = th, .s = stream_uv(th, v[1].i >= 0 ? UV_TCP : UV_NAMED_PIPE)};
     int e = 0;
@@ -1603,7 +1649,7 @@ STD(_connect) { // to an address, or, without a port, to a pipe
 }
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
-typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; } Door; // eyes: that still look at the socket. gone: no value stands for it
+typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; _Atomic u32 turn, parts; } Door; // turn, parts: see _http_share. eyes: that still look at the socket. gone: no value stands for it
 #ifdef _WIN32
 typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
 #else
@@ -1698,14 +1744,15 @@ static void doors_leave(Th *th) { // this thread stops
     }
     done_take(th);
 }
-static Value door_next(Th *th, uv_os_sock_t got) {
+static Value sock_stream(Th *th, uv_os_sock_t got, const char *who) { // a connection that is open already
     sock_mine(got);
     Stream *c = stream_uv(th, UV_TCP);
     int e = uv_tcp_open(&c->tcp, got);
-    if (e) { sock_close(got); stream_end(th, c); return io_wrong(th, e, "stream_socket_accept(): Accept failed"); }
+    if (e) { sock_close(got); stream_end(th, c); return io_wrong(th, e, "%s", who); }
     uv_tcp_nodelay(&c->tcp, 1);
     return stream_value(th, c);
 }
+static Value door_next(Th *th, uv_os_sock_t got) { return sock_stream(th, got, "stream_socket_accept(): Accept failed"); }
 static void door_came(Eye *e, int bad) { // somebody is there, unless another thread was faster
     Th *th = e->j.th;
     if (!task_at(th, e->j.who)) return;
@@ -1780,13 +1827,14 @@ static void uv_asked(uv_stream_t *h, int e) { Stream *s = h->data; if (e) return
 STD(_listen) {
     struct sockaddr_storage at;
     uv(th);
-    if (v[1].i >= 0) {
-        if (address(v->s->s, v[1].i, &at)) return uv_wrong(th, UV_EINVAL);
+    if (!is_pipe(v)) {
+        int size = address(v->s->s, v[1].i, &at);
+        if (!size) return uv_wrong(th, v[1].i < 0 ? UV_ENAMETOOLONG : UV_EINVAL);
         uv_os_sock_t fd = socket(at.ss_family, SOCK_STREAM, 0);
         if (fd == NO_SOCKET) return uv_wrong(th, SOCK_WRONG);
         sock_again(fd);
         if (at.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&(int){0}, sizeof(int)); // [::] is for both
-        if (!bind(fd, (struct sockaddr *)&at, at.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) && !listen(fd, 511)) return door_value(th, fd);
+        if (!bind(fd, (struct sockaddr *)&at, size) && !listen(fd, 511)) return door_value(th, fd);
         int no = SOCK_WRONG;
         sock_close(fd);
         return uv_wrong(th, no);
@@ -1833,12 +1881,19 @@ STD(_select) { // $streams, $timeout: until one of them may be ready
     }
     return NIL;
 }
+static const char *sock_kind(Stream *s) {
+    struct sockaddr_storage a = {0}; int size = sizeof a;
+    if (s->kind == S_DOOR) getsockname(s->door->fd, (struct sockaddr *)&a, (void *)&size); else uv_tcp_getsockname(&s->tcp, (struct sockaddr *)&a, &size);
+    return a.ss_family == AF_UNIX ? "unix_socket" : "tcp_socket";
+}
 STD(stream_socket_get_name) {
     STREAM(s, 0);
     struct sockaddr_storage a; char b[1100], ip[80]; int size = sizeof a; size_t k = sizeof b;
     if (s->kind < S_UV || (s->kind == S_DOOR && v[1].i)) return NO;
     if (s->kind == S_UV && s->h.type != UV_TCP) return (v[1].i ? uv_pipe_getpeername : uv_pipe_getsockname)(&s->pipe, b, &k) ? NO : TXT(b, k);
-    if ((s->kind == S_DOOR ? getsockname(s->door->fd, (struct sockaddr *)&a, (void *)&size) : (v[1].i ? uv_tcp_getpeername : uv_tcp_getsockname)(&s->tcp, (struct sockaddr *)&a, &size)) || uv_ip_name((struct sockaddr *)&a, ip, sizeof ip)) return NO;
+    if ((s->kind == S_DOOR ? getsockname(s->door->fd, (struct sockaddr *)&a, (void *)&size) : (v[1].i ? uv_tcp_getpeername : uv_tcp_getsockname)(&s->tcp, (struct sockaddr *)&a, &size))) return NO;
+    if (a.ss_family == AF_UNIX) { size_t at = offsetof(struct sockaddr_un, sun_path), n = (size_t)size > at ? (size_t)size - at : 0; char *p = ((struct sockaddr_un *)&a)->sun_path; return TXT(p, n && *p ? strnlen(p, n) : n > 1 && p[1] ? n : 0); }
+    if (uv_ip_name((struct sockaddr *)&a, ip, sizeof ip)) return NO;
     snprintf(b, sizeof b, a.ss_family == AF_INET6 ? "[%s]:%d" : "%s:%d", ip, ntohs(a.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port));
     return str_lit(th, b);
 }
@@ -2041,8 +2096,54 @@ STD(_http_next) { // $stream, $max_body, $timeout, the socket it came from
     http_begin(th, h);
     return stream_read(th, v, UINT64_MAX, REQUEST);
 }
+// ---- How many threads: the rule is in ph, _http_scale(). Here is what it needs
+STD(_http_many) { // can it go to other threads? How many processors there are
+    const char *no = cross(th, v);
+    if (no) RAISE("TypeError", "http_serve(): %s cannot leave its thread, so there can be only one", no);
+    return INT(uv_available_parallelism());
+}
+STD(_http_load) { // of the threads that serve $socket: how many, the pages they made, the seconds that their loops did something. And if there is memory for more
+    STREAM(s, 0);
+    Door *d = s->door;
+    i64 threads = 0, pages = 0;
+    double busy = 0, now = ph_now();
+    pthread_mutex_lock(&d->lock);
+    for (Eye *e = d->all; e; e = e->in_door) {
+        double since = atomic_load_explicit(&e->j.th->asleep, memory_order_relaxed);
+        threads++;
+        pages += (i64)atomic_load_explicit(&stdx_of(e->j.th)->pages, memory_order_relaxed);
+        busy += now - atomic_load_explicit(&e->j.th->slept, memory_order_relaxed) - (since ? now - since : 0);
+    }
+    pthread_mutex_unlock(&d->lock);
+    u64 all = uv_get_total_memory(), ours = uv_get_constrained_memory();
+    if (ours && ours < all) all = ours;
+    Arr *a = arr_new(th);
+    arr_push(th, a, INT(threads)); arr_push(th, a, INT(pages)); arr_push(th, a, FLT(busy)); arr_push(th, a, FLT(now)); arr_push(th, a, BOOL(uv_get_available_memory() > all / 10));
+    return ARR(a);
+}
+STD(_http_rest) { stdx_of(th)->rests = ph_waits(th, -1); return NIL; } // until this thread is asked for a page
+STD(_http_share) { // a thread came: the connections that others keep open would never go there. Each closes one in $parts, after an answer, and who had it opens a new one
+    STREAM(s, 0);
+    s->door->parts = (u32)v[1].i;
+    s->door->turn++;
+    return NIL;
+}
+STD(_http_leave) { // this thread serves $socket no more, or it was closed: it ends what it has begun
+    Door *d = ((Stream *)THING(*v))->door;
+    pthread_mutex_lock(&d->lock);
+    Eye **at = &d->all, *e;
+    while ((e = *at) && e->j.th != th) at = &e->in_door;
+    if (e) *at = e->in_door;
+    pthread_mutex_unlock(&d->lock);
+    if (!e) return NIL; // it was closed, and somebody told us
+    PhTicket who = e->j.who;
+    ends(th, who, eye_shut(th, &e->j));
+    return NIL;
+}
 STD(_http_run) { // $stream, $function, $request. In a coroutine with its own $globals, that begin as ours
     STREAM(s, 0);
+    struct Stdx *x = stdx_of(th);
+    if (task_at(th, x->rests)) { ends(th, x->rests, NIL); x->rests = (PhTicket){0}; }
     if (v[1].t != T_FN || v[1].f->fn->native) RAISE("TypeError", "http_serve(): expected a function");
     Task *up = th->now;
     Box *own = take(th, sizeof *own);
@@ -2104,6 +2205,14 @@ STD(_http_end) { // the request is over: what is left goes
     STREAM(s, 0);
     Http *h = s->http;
     Value x = NIL;
+    struct Stdx *u = stdx_of(th);
+    atomic_store_explicit(&u->pages, u->pages + 1, memory_order_relaxed);
+    if (h->door && h->door->turn != u->turn) {
+        u->turn = h->door->turn; u->shed = 0;
+        for (Http *o = u->talks; o; o = o->next) u->shed += o->door == h->door;
+        u->shed /= h->door->parts;
+    }
+    if (u->shed && h->keep && s->at == s->len) { u->shed--; h->keep = false; }
     if (h->up) h->keep = false; else x = http_answer(th, h, true);
     http_over(th, h);
     return x;
@@ -3320,7 +3429,8 @@ static const Std stdx_fns[] = {
     PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
     // HTTP server and WebSocket
     {"!_http_next(resource $stream, int $max, float $timeout, object $from): ?array", f__http_next}, {"!_http_run(resource $stream, mixed $function, array $request): mixed", f__http_run}, {"!_http_end(resource $stream): mixed", f__http_end},
-    {"!_http_wrong(resource $stream, mixed $error): void", f__http_wrong}, {"!_http_lingers(resource $stream): bool", f__http_lingers},
+    {"!_http_wrong(resource $stream, mixed $error): void", f__http_wrong}, {"!_http_lingers(resource $stream): bool", f__http_lingers}, {"!_http_many(mixed $what): int", f__http_many}, {"!_http_load(resource $socket): array", f__http_load},
+    {"!_http_rest(): mixed", f__http_rest}, {"!_http_share(resource $socket, int $parts): void", f__http_share}, {"!_http_leave(object $socket): void", f__http_leave},
     {"!header(string $header, bool $replace = true, int $response_code = 0): void", f_header}, {"!header_remove(?string $name = null): void", f_header_remove}, {"!headers_list(): array", f_headers_list},
     {"!headers_sent(): bool", f_headers_sent}, {"!http_response_code(int $response_code = 0): int|false", f_http_response_code},
     PH(fn _http_talk($c, $fn, $max, $timeout, $from) {
@@ -3336,11 +3446,45 @@ static const Std stdx_fns[] = {
     PH(fn http_serve($where, $fn, $options = []) {
         $s = is_object($where) ? $where : stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why);
         if (!$s) throw error("Error", "http_serve(): unable to listen on $where ($why)");
-        while (is_resource($s)) {
+        $most = $options.threads ?? 0; if ($most > 1) _http_many([$fn, $options, $globals]); // if one asks for them, it must be possible
+        if ($most === 1) return _http_loop($s, $fn, $options, null);
+        $t = runco _http_scale($s, $fn, $options, $most ?: PHP_INT_MAX);
+        _http_loop($s, $fn, $options, null);
+        $t.cancel(); try { $t.wait(); } catch (Error $e) { if ($e.message !== "the task was cancelled") throw $e; }
+    }),
+    PH(fn _http_loop($s, $fn, $options, $stop) {
+        if ($stop) runco fn() { $stop.recv(); _http_leave($s); };
+        while (is_resource($s) && !($stop && $stop.closed())) {
             $c = stream_socket_accept($s);
-            if ($c) runco _http_talk($c, $fn, $options.max_body ?? 8388608, (float)($options.timeout ?? 60), $s); else if (is_resource($s)) sleep(0.1);
+            if ($c) runco _http_talk($c, $fn, $options.max_body ?? 8388608, (float)($options.timeout ?? 60), $s); else if (is_resource($s) && !$stop) sleep(0.1);
             $c = null
         }
+    }),
+    // How many threads. One more is worth it only if the loops compute nearly all the time: requests that wait cost nothing, however many. Then it is a trial: $can is how many
+    // pages there would be in a second if no loop ever slept, and if that does not grow the new ones go away, and the next trial is later. It goes by 1, 2, 4... while it is worth it
+    PH(fn _http_scale($s, $fn, $options, $most) {
+        $every = (float)($options.every ?? 0.5); $more = []; $was = $calm = $hold = $new = 0; $pause = 4;
+        try {
+            while (true) {
+                if (!$more) _http_rest();
+                $a = _http_load($s); do { sleep($every); $b = _http_load($s); } while ($was && $b[1] - $a[1] < 20 && $b[3] - $a[3] < $every * 8);
+                $n = count($more) + 1; if ($a[0] !== $n || $b[0] !== $n) continue;
+                $busy = ($b[2] - $a[2]) / ($b[3] - $a[3]) / $n; $can = ($b[1] - $a[1]) / ($b[3] - $a[3]) / max($busy, 0.001); $less = 0;
+                if ($was) {
+                    if ($can < $was * (1 + 0.3 * $new / ($n - $new))) { $less = $new; $new = 0; $hold = $pause; $pause = min($pause * 2, 256); } else $pause = 4;
+                    $was = 0;
+                }
+                else if ($busy > 0.8 && $n < $most && $b[4] && $hold-- <= 0) {
+                    try { $most = min($most, $options.threads ?? _http_many([$fn, $options, $globals])); } catch (TypeError $e) { return; } // it has something that stays here
+                    $new = min($new * 2 ?: 1, $most - $n); $was = $can; $calm = 0;
+                    for ($i = 0; $i < $new; $i++) { $stop = channel(); $more[] = [$stop, runco runth _http_loop($s, $fn, $options, $stop) with $globals]; }
+                    if ($new) { _http_share($s, intdiv($n + $new, $new)); sleep($every); } else $was = 0;
+                }
+                else if ($n > 1 && $busy * $n / ($n - 1) < 0.5) { if (++$calm > 4) { $less = 1; $calm = $new = 0; } }
+                else $calm = 0;
+                for (; $less; $less--) { $last = array_pop(ref $more); $last[0].close(); $last[1].wait(); }
+            }
+        } finally { foreach ($more as $m) $m[0].close(); foreach ($more as $m) $m[1].wait(); }
     }),
     PH(fn setrawcookie($name, $value = "", $expires_or_options = 0, $path = "", $domain = "", $secure = false, $httponly = false) {
         $o = is_array($expires_or_options) ? array_change_key_case($expires_or_options) : ["expires": $expires_or_options, "path": $path, "domain": $domain, "secure": $secure, "httponly": $httponly];

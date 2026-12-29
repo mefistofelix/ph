@@ -2522,7 +2522,13 @@ static void ph_loop(Th *th) { // until no coroutine is left
     Sys *s = th->sys;
     while (ph_run(th)) {
         if (!th->ready && !th->ntimers && !th->outside && !s->nlib && s->gui.wait == os_wait && !backs_left(th, false) && !atomic_load(&s->in)) stuck(th);
-        else s->gui.wait(s->gui.x, s->fd, s->nfd);
+        else {
+            double from = ph_now();
+            atomic_store_explicit(&th->asleep, from, memory_order_relaxed);
+            s->gui.wait(s->gui.x, s->fd, s->nfd);
+            atomic_store_explicit(&th->slept, th->slept + ph_now() - from, memory_order_relaxed);
+            atomic_store_explicit(&th->asleep, 0, memory_order_relaxed);
+        }
     }
 }
 
@@ -6271,7 +6277,7 @@ int main(int argc, char **argv) {
 #ifdef PH_AOT
     i = 0;
 #endif
-    for (int k = i + 1; k < argc; k++) arr_push(th, args, str_lit(th, argv[k]));
+    for (int k = i + 1 + build; k < argc; k++) arr_push(th, args, str_lit(th, argv[k])); // of build, the first is what to write
     th->vm->argv = ARR(args);
 #ifdef PH_AOT
     if (f) ph_begin(th);

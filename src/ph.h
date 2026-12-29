@@ -203,6 +203,7 @@ struct Th {
     struct Std *std;        // see stdlib.c
     Sys *sys;
     char *_Atomic here;     // the thread it runs on
+    _Atomic double slept, asleep; // its loop: for how long, and since when, or 0
     Value *unused; u32 nunused; // stacks for the next coroutines, each has in its first value where the one after it is
     Str *sheet;             // a big empty buffer: a page gives it back, the next one that grows takes it
     Value kept;             // the arguments of loop.add

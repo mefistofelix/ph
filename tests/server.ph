@@ -29,7 +29,7 @@ $server = runco http_serve($s, fn($req) {
         case "/upper": $w = websocket($req); while (($m = $w.recv()) !== null) $w.send(strtoupper($m), $w.binary()); note($log, $w.closed()); break;
         default: http_response_code(404); echo "no ", $req.method, " ", $req.path;
     }
-}, ["max_body": 200000, "timeout": 5]);
+}, ["max_body": 200000, "timeout": 5, "threads": 1]);
 
 fn raw($text, $wait = true) { // what comes back, until the server closes
     $c = stream_socket_client("tcp://{$globals.at}"); fwrite($c, str_replace("\n", "\r\n", $text));
