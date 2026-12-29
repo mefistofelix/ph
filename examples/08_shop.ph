@@ -21,12 +21,12 @@ fn Cart.text() {
     return $s
 }
 
-state $orders = []                                        // shared by the functions of this file
+$globals.orders = []                                      // all the functions see it
 fn checkout(ref $cart) {
     if ($cart.is_empty()) throw error("CartError", "the cart is empty")
-    $orders[] = $cart
+    $globals.orders[] = $cart
     $cart = Cart([])                                      // the caller gets an empty cart back
-    return count($orders)
+    return count($globals.orders)
 }
 
 $book: Product = ["id": "b1", "name": "Book", "price": 12.5]
@@ -46,4 +46,4 @@ echo "order ", checkout(ref $cart), ", now ", $cart.size(), " items\n"
 try { checkout(ref $cart) } catch (CartError $e) { echo $e.message, "; still a ", type($cart), "\n" }
 try { $saved.add($pen, 0) } catch (CartError $e) { echo $e.message, "; still ", $saved.size(), " items\n" }
 echo $cart is Printable ? "printable" : "-", " ", $book is Cart ? "cart" : "not a cart", "\n"
-echo json_encode($orders[0].lines["p1"]), "\n"
+echo json_encode($globals.orders[0].lines["p1"]), "\n"

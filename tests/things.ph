@@ -30,7 +30,7 @@ $db = PDO("sqlite::memory:"); $a = [$db, 1];
 echo json_encode($a), "\n"; var_dump($a); print_r($a); echo serialize([1]), count($a, 1), "\n";
 echo in_array($db, $a) ? "in" : "out", " ", array_search(1, $a), "\n"; $b = $a; echo $a == $b ? "eq" : "ne", "\n"; sort(ref $a); echo count($a), "\n";
 fn f($x) { $x[] = 5; return $x; } echo count(f($a)), "\n"; echo $a[0] === $db || $a[1] === $db ? "same" : "other", "\n";
-state $keep = null; $keep = $db; $globals.globals_test = $db; fn g() { return $globals.globals_test.query("select 7").fetchColumn(); } echo g(), "\n";
+$globals.keep = null; $globals.keep = $db; $globals.globals_test = $db; fn g() { return $globals.globals_test.query("select 7").fetchColumn(); } echo g(), "\n";
 runco g() with $globals; echo "end\n";
 fn h($f) { try { echo json_encode($f()), "\n"; } catch (Error $e) { echo $e.type, ": ", $e.message, "\n"; } }
 h(fn() => count($db)); h(fn() => strlen($db)); h(fn() => array_keys($db)); h(fn() => [gettype($db), get_debug_type($db), is_object($db), is_array($db)]); h(fn() => serialize([$db])); h(fn() => array_unique([$db, $db]).length ?? count(array_unique([$db, $db])));

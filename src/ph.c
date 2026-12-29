@@ -4097,23 +4097,7 @@ static Node *statement(Parser *p) {
         return NULL;
     }
     if (is(p, "require") && !ahead(p, '(')) { top_level(p, "require"); next(p); n = include(p, false); end_statement(p); return n; }
-    if (is(p, "state") && ahead(p, '$')) {
-        top_level(p, "state");
-        next(p);
-        if (local_find(p->scope, p->at, p->len) >= 0) fail(p, p->tline, "$%.*s is already used: declare the state before", (int)p->len, p->at);
-        char *name = alloc(p, p->len + 2);
-        name[0] = '$';
-        memcpy(name + 1, p->at, p->len);
-        if (names_get(p->unit->names, name)) fail(p, p->tline, "%s already exists", name);
-        GROW(p->vm, p->vm->state, p->vm->nstate);
-        p->vm->state[p->vm->nstate] = NIL;
-        arr_put(p->vm, writable(p->vm, &p->unit->names->names), name, INT(p->vm->nstate++));
-        n->kind = S_EXPR;
-        n->a = node(p, N_ASSIGN, variable(p), NULL);
-        n->a->b = eat(p, '=') ? expr(p, 0) : literal(p, NIL);
-        end_statement(p);
-        return n;
-    }
+    if (is(p, "state") && ahead(p, '$')) fail(p, p->tline, "state is disabled for now: use $globals"); // it will be designed again, with threads in mind
     if (p->tok == T_VAR && ahead(p, ':')) { // $x: T = value
         Node *v = variable(p);
         expect(p, ':');

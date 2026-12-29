@@ -55,9 +55,9 @@ $t = runco fn() { while (true) sleep(0); }; for ($i = 0; $i < 3; $i++) sleep(0);
 $keep = null; echo suspend(fn($done) { $done("first"); $done("second"); $keep = $done; }), "\n";
 $late = []; $x = suspend(fn($done) { runco fn() { sleep(0.001); $done(1); sleep(0.001); $done(2); }; }); sleep(0.01); echo $x, "\n";
 // Something that wants to be called now and then
-$calls = [0]; state $seen = 0;
-loop.add(["step": fn() { $seen++; return $seen < 5 ? 0.001 : null; }]);
-while ($seen < 5) sleep(0.001); echo "called ", $seen >= 5 ? "enough" : $seen, "\n";
+$calls = [0]; $globals.seen = 0;
+loop.add(["step": fn() { $globals.seen++; return $globals.seen < 5 ? 0.001 : null; }]);
+while ($globals.seen < 5) sleep(0.001); echo "called ", $globals.seen >= 5 ? "enough" : $globals.seen, "\n";
 foreach ([fn() => loop.add(5), fn() => loop.add(["step": 3]), fn() { $t = runco same(1) with 5; }, fn() => sleep("x"), fn() { $g = fn() => 1; $g.wait(); }] as $f) try { $f(); } catch (Error $e) { echo $e.type, ": ", $e.message, "\n"; }
 // the last one to end has globals of its own, and what is called from outside has those of the program
 loop.add(["step": fn() { if ($globals.left) { $globals.left = false; echo "step ", $globals.name, "\n" } return -1 }])

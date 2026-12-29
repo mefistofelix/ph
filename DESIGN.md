@@ -171,7 +171,8 @@ $v: Vec2 = ["x": 3, "y": 4]
    `add(ref $list, 5)`. The value moves into the function and back when it ends, also after an error. No value can hold a
    reference, so there are no cycles and no cycle collector, and every value can be saved as it is.
 7. `$this` is an implicit `ref`. A method that does not write it leaves shared arrays alone.
-8. `state $x = 0` at file level is shared by all the functions of the file; `persist` will be the same, on disk.
+8. What functions share is in `$globals`. `state $x = 0`, a variable of the file, is disabled: its design will be done again now that
+   there are threads, and so `persist`, the same on disk.
 9. A name belongs to the file that defines it. `as` only chooses what the file that requires it calls it, so a type is
    the same type for everybody. Without `as` the names enter the file directly; a clash is an error.
 10. `require` runs a file once, at file level; `include` runs it every time and gives it a copy of the variables of the
@@ -221,7 +222,7 @@ $x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls
 ```
 
 - **`$globals`** belongs to the coroutine, not to the process: `$globals.user`. Without `with` a child has the same as who made it, and what one writes the other sees. `with` gives it a copy of an
-  array, usually `$globals` itself: a server does so for each request. `state` is for what all share.
+  array, usually `$globals` itself: a server does so for each request.
 - **Children end before their parent does.** A task ends when its body and its children have. If the body fails, the children are cancelled. An error that nobody waited for goes to the parent, at its
   next wait or at its end: never lost. `detached` has no parent: its error is printed, and the exit code of the process is 1.
 - `catch (Error $e)` does not catch `Cancelled`, or a coroutine could not be stopped; `catch (Cancelled $e)` does, to clean up. Who waits for a cancelled task gets an `Error`.
@@ -659,7 +660,7 @@ A step is finished when its examples run in all three forms.
 
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
-3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`. **Done.**
+3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
 4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML: **done**. Then HTML, TLS for sockets, turso, channels.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.

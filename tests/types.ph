@@ -38,14 +38,14 @@ foreach ([fn() => $f($n), fn() => strlen(ref $n), fn() => $n.nothing(), fn() => 
 fn deep($n, ref $sum) { $sum += $n; if ($n) deep($n - 1, ref $sum); return $n }
 $sum = 0; deep(20000, ref $sum); echo $sum, "\n"
 
-// state
-state $count = 10
-state $log = []
-fn hit($who) { $log[$who][] = ++$count; return $count }
+// what the functions share
+$globals.count = 10
+$globals.log = []
+fn hit($who) { $globals.log[$who][] = ++$globals.count; return $globals.count }
 hit("x"); hit("y"); hit("x")
-$snapshot = $log; $log.x[0] = 0
-echo $count, " ", json_encode($log), json_encode($snapshot), " ", (fn() => $count + 1)(), "\n"
-push(ref $log.y, 9); echo json_encode($log), "\n"
+$snapshot = $globals.log; $globals.log.x[0] = 0
+echo $globals.count, " ", json_encode($globals.log), json_encode($snapshot), " ", (fn() => $globals.count + 1)(), "\n"
+push(ref $globals.log.y, 9); echo json_encode($globals.log), "\n"
 
 // layouts
 memdef In { short a, b; }
