@@ -547,7 +547,9 @@ A socket that listens belongs to the program, not to a thread: any number of thr
 - `proc_open` gives it to a child, as any number; the child opens `php://fd/3`, or `php://handle/N` with the native number (that is how ooth gives it, in `OOTH_LISTEN_HANDLE`). A connection does not go to another process.
 - `stream_select` says that somebody is waiting, without accepting: so a parent can start its first worker only when it is needed.
 - **`fclose` on it, from any thread, is the soft stop**: all of them stop to accept, pages in progress end, connections that rest are closed. WebSockets are not: the program knows when.
-- `$argv` and `PHP_BINARY` are there, so a program can be its own worker. `examples/11_workers.ph` is a parent and its workers; the same workers were run under ooth.
+- `$argv` and `PHP_BINARY` are there, so a program can be its own worker. `examples/11_workers.ph` is a parent and its workers, all in ph; the same workers were run under ooth. `http_serve` does the part of the worker by itself, see section 12.
+- **Unix sockets are the same thing on every system**, Windows too: `unix://path`, one listens, many threads and processes take. libuv has them on Windows only as named pipes (issue 2537, open since 2019), but it takes one that is open already as if it were TCP:
+  so we make and connect them, and it does the rest. `connect` goes on a thread of the pool, since each system has its own way to say that the line is full. A path that begins with `\\` is still a named pipe.
 
 | Choice | Why | Instead of |
 |---|---|---|
@@ -571,7 +573,7 @@ Where ph is different, and why:
 - `date("B")`, `idate("U")` and the like are right for dates after 2038 also where PHP for Windows has 32-bit numbers;
 - no classes, so no `DateTime`: the functions and the `DATE_*` constants;
 - not there yet: `compact`, `extract`, `array_multisort`, `array_diff_ukey`, `array_intersect_ukey`, `metaphone`, `strip_tags`, `htmlentities`,
-  `html_entity_decode`, `sscanf`; `flock`, `opendir`, `parse_ini_file`, `stream_select`; `curl_multi_*` and `curl_share_*`, that coroutines make useless;
+  `html_entity_decode`, `sscanf`; `flock`, `opendir`, `parse_ini_file`; `curl_multi_*` and `curl_share_*`, that coroutines make useless;
 - `mb_strtoupper` and the like take the tables of PCRE2: they differ from PHP for a few letters (`mb_ucfirst` of digraphs and ligatures, lower case of `İ`,
   the final sigma in titles).
 
@@ -622,7 +624,8 @@ behind a web server, so a page of PHP is a function here. There is no object for
 buffer knows its request. `header()` finds it there, wherever it is called from, and `ob_start` changes nothing.
 
 - **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`. The names are built by the same code as `parse_str`.
-- **A coroutine for each connection** reads a request, runs the function in a coroutine of its own with a copy of the `$globals` of the server, sends, and reads the next one.
+- **A coroutine for each request**, with a copy of the `$globals` of the server. A connection has none: it is a struct that is always at one of four points (a request comes, the function runs, the answer goes, all has gone) and goes on when
+  the loop says so. One that waits takes 2.5 KB: what it reads goes in a buffer that all share, and it has its own only if something is left there.
 - The answer goes when the function ends, with its length and in one write, and at once if the function never waited: so one big buffer, that the next page takes, is enough for all. With 64 requests at once a page of 100 KB went from
   10,000 to 23,000 a second: the time was in new memory, that the system has to clear, and not in the copies. `flush()` sends what there is, in pieces, and waits if who asked is slow; `readfile` does so for every megabyte.
 - An error is a 500, with nothing of what it had written, and its text goes to `stderr`, never to who asked. After a `flush()` the connection is cut, or half a page would look like a whole one.
@@ -649,7 +652,39 @@ Measured with one thread, 64 connections and the client on the same computer (20
 | making a coroutine and waiting for it | 120 ns | 620 ns | 80 ns | 500 ns |
 | going from one to another | 20 ns | 110 ns | 20 ns | 90 ns |
 
-Of a small page 70% is the system call that sends it: with one thread there is not much left to gain. TrueAsync goes on with more workers (4: 109,000 on Windows, 356,000 on Linux), ph does not have them yet.
+Of a small page 70% is the system call that sends it: with one thread there is not much left to gain. TrueAsync goes on with more workers (4: 109,000 on Windows, 356,000 on Linux).
+
+ph with more threads, on Windows, `hello`, 128 connections, the client on 8 of the 16 processors (2026-12-29):
+
+| Threads | 1 | 2 | 3 | 4 | 6 | 8 | left to itself |
+|---|---|---|---|---|---|---|---|
+| Requests a second | 45,700 | 74,300 | 99,900 | 117,400 | 151,000 | 171,600 | it stops at 8 or 9: 157,000, with the time to get there |
+
+**`http_serve` does it all, or a part.** What the first argument is says how much:
+
+| `http_serve(...)` | |
+|---|---|
+| `8080`, `"127.0.0.1:8080"`, `"unix:///run/a.sock"` | it listens there, unless a parent has given a socket: then it takes that one. So the same program works alone and under a parent, without a line about it |
+| a socket that listens | it takes its connections, until somebody closes it. Many threads and processes can do it with the same one |
+| a connection | it serves that one, and returns when it is over: `while ($c = stream_socket_accept($s)) runco http_serve($c, $page)` is a server written in ph |
+
+- **A parent** is found as ooth says it (`OOTH_LISTEN_HANDLE`) or as systemd does (`LISTEN_FDS`: number 3). With `report`, that is there by itself under ooth, stdout says who is ready and when each page starts and ends, and a line
+  `event=stop` on stdin, or its end, is the soft stop. A worker for ooth is one line.
+- **`concurrency`**, that ooth gives, is how many pages at once are enough for a process: one that has them waits 2 ms before it accepts, so that who has less to do goes first. It is not a limit: if nobody takes the connection, it does.
+- **Threads: as many as they are worth**, at most `threads`, by default one for each processor. It starts with one. Requests that wait cost nothing, however many: only when the loops compute for more than 80% of the time others are added, on trial.
+  They stay if there are more pages in a second (at least 30% of what they could add), or as many but each sooner by 30% and a millisecond. If not they go away, and the next trial is later, from 4 to 256 windows, unless the pages grow
+  meanwhile. They go 1, 2, 4, 8 while it is worth it, and away one at a time when the others would be busy for less than half of the time. No thread is added with less than a tenth of the memory left. So it stops by itself where pages fight for a
+  lock, wait for a database, or the processors are over. A window is `every`, 0.5 seconds.
+- A connection stays on the thread that accepted it. When a thread is added, each of the others closes some of those that are kept open, after an answer: who had them opens a new one, that goes to who is free.
+- **`$globals` are copied to a thread when it is added**: what changes later in the main program is seen only by the pages of that thread. What all must see goes through a channel.
+- A function that captured something that cannot leave its thread, a database that is open or a file, is served by one thread, in silence; with `threads` above 1 it is an error at the start.
+
+| Choice | Why | Instead of |
+|---|---|---|
+| The connection is a state machine in C | About 4% more pages, since most of the time is in the system, and no stack for who waits | A coroutine that reads, calls and writes, in ph. It was so before |
+| One buffer to read, that all share | It was 128 KB for each connection, also for one that says nothing | One for each |
+| One hook in a task, `tell` | C knows that a coroutine has ended, or that who waits for C was cancelled and it has to end first. The same for a page, for `http_serve`, for a function on another thread | A coroutine for each thing that C follows |
+| The gain is measured, not guessed | Neither the processor nor the line say whether one more thread helps: with 16 threads on this computer there were fewer pages than with 8 | One for each processor from the start |
 
 ### The libraries of others
 

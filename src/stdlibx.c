@@ -1664,7 +1664,7 @@ STD(_connect) { // to an address, or, without a port, to a path
 }
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
-typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; _Atomic bool told; _Atomic u32 turn, parts; _Atomic u64 ids; } Door; // turn, parts: see site_tick. told, ids: see http_say. eyes: that still look at the socket. gone: no value stands for it
+typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; _Atomic bool told; _Atomic u32 turn, parts, open; _Atomic u64 ids; } Door; // turn, parts: see site_tick. open: pages that are being made. told, ids: see http_say. eyes: that still look at the socket. gone: no value stands for it
 #ifdef _WIN32
 typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
 #else
@@ -1725,6 +1725,7 @@ static void look_end(Eye *e) { uv_close((uv_handle_t *)&e->p, handle_free); }
 static void looks_over(struct Stdx *x) {}
 #endif
 static void site_over(Th *th, struct Site *w), site_came(Th *th, struct Site *w, Value c);
+static bool site_full(struct Site *w);
 static Value eye_shut(Th *th, PhJob *j) { // it is not in the list of the door any more
     Eye *e = (Eye *)((char *)j - offsetof(Eye, j)), **at = &stdx_of(th)->eyes;
     while (*at != e) at = &(*at)->next;
@@ -1788,6 +1789,7 @@ static void door_came(Eye *e, int bad) { // somebody is there, unless another th
     Th *th = e->j.th;
     if (!e->site && !task_at(th, e->j.who)) return;
     if (e->only) { ends(th, e->j.who, NIL); return; }
+    if (e->site && site_full(e->site)) { look_rest(e); return; }
     uv_os_sock_t got = bad ? NO_SOCKET : sock_accept(e->d->fd);
     int no = bad ? bad : got == NO_SOCKET ? SOCK_WRONG : 0;
     if (no == UV_EAGAIN || no == UV_EINTR || no == UV_ECONNABORTED || no == UV_ECONNRESET) { look_at(th, e); return; }
@@ -2161,7 +2163,8 @@ typedef struct Site {
     Door *door; Stream *pipe; Eye *eye;       // where the connections come from. eye: until it takes them
     Http *all; u32 n; PhTicket who;           // the connections. who: called us, and waits
     bool over, now; u32 needs;                // over: no other connection will come. now: they do not even end what they have begun. needs: who else has this struct
-    uv_timer_t *again, *tick;                 // again: when no connection could be accepted. tick: of site_tick
+    uv_timer_t *again, *tick;                 // again: to look at the socket later. tick: of site_tick
+    u32 enough; bool gave;                    // see site_full
     u32 turn, shed;                           // shed: how many connections have to go to others
     double every, was, late, flat; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
 } Site;
@@ -2203,7 +2206,11 @@ static void http_end(Th *th, Http *h) {
     drop(th, MEM(h->of));
     site_less(th, w);
 }
-static void http_shut(Stream *s) { Http *h = s->http; if (h && h->at == PAGE) s->broken = true; else if (h && !h->up) http_end(s->th, h); } // somebody closed it
+static void http_shut(Stream *s) { // somebody closed it
+    Http *h = s->http;
+    if (s->site) site_over(s->th, s->site);
+    if (h && h->at == PAGE) s->broken = true; else if (h && !h->up) http_end(s->th, h);
+}
 static void http_leave(Th *th, Http *h) { // no other request. To close at once would throw away what is still going
     Stream *s = h->s;
     uv_shutdown_t *r = NULL;
@@ -2246,6 +2253,7 @@ static void http_told(Th *th, Task *t) { // the page is ready
             h->status = 500;
         }
     }
+    if (w->door) w->door->open--;
     if (w->door && w->door->told) http_say(h, "end");
     if (w->eye) { atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed); atomic_store_explicit(&w->eye->spent, w->eye->spent + ph_now() - h->began, memory_order_relaxed); }
     if (w->door && w->door->turn != w->turn) { w->turn = w->door->turn; w->shed = w->n / w->door->parts; }
@@ -2273,6 +2281,7 @@ static void http_go(Th *th, Http *h) { // is the request here?
     t->tell = http_told; t->x = h;
     h->at = PAGE;
     h->began = ph_now();
+    if (w->door) w->door->open++;
     if (w->door && w->door->told) { h->id = ++w->door->ids; http_say(h, "start"); }
     *th->last = t;
     th->last = &t->next;
@@ -2288,10 +2297,15 @@ static void http_came(Stream *s) { // something came, or has gone
 
 // ---- its socket
 static void site_again(uv_timer_t *t) { Site *w = t->data; if (w->eye) look_at(w->th, w->eye); }
+static void site_later(Site *w, double s) { if (!w->again) w->again = timer_new(w->th, w); uv_timer_start(w->again, site_again, ms(s), 0); }
+static bool site_full(Site *w) { // this process makes as many pages as its parent counts on: if another one has less to do it can take who comes. If it is still there after a moment it is ours
+    w->gave = w->enough && !w->gave && w->door->open >= w->enough;
+    if (w->gave) site_later(w, 0.002);
+    return w->gave;
+}
 static void site_came(Th *th, Site *w, Value c) {
     if (c.t != T_MEM) { // too many are open, or it had already gone
-        if (!w->again) w->again = timer_new(th, w);
-        uv_timer_start(w->again, site_again, 100, 0);
+        site_later(w, 0.1);
         return;
     }
     Stream *s = THING(c);
@@ -2405,8 +2419,8 @@ STD(_http_serve) { // $socket, $function, $options, is it a thread that helps an
     if (task_at(th, s->reader) || s->http || s->site) RAISE("Error", "another coroutine is using this stream");
     double threads = option(v + 2, "threads", 0);
     Site *w = take(th, sizeof *w);
-    *w = (Site){.th = th, .who = nobody, .of = copy(v[0]), .fn = copy(v[1]), .options = copy(v[2]), .globals = th->now->globals, .most = (size_t)option(v + 2, "max_body", 8388608), .wait = option(v + 2, "timeout", 60),
-        .needs = 1, .every = option(v + 2, "every", 0.5), .pause = 4, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
+    *w = (Site){.th = th, .who = nobody, .of = copy(v[0]), .fn = copy(v[1]), .options = copy(v[2]), .globals = co_globals(th), .most = (size_t)option(v + 2, "max_body", 8388608), .wait = option(v + 2, "timeout", 60),
+        .needs = 1, .every = option(v + 2, "every", 0.5), .enough = (u32)option(v + 2, "concurrency", 0), .pause = 4, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
     w->globals->rc++;
     const char *no = NULL;
     if (s->kind == S_DOOR) {
@@ -3644,7 +3658,7 @@ static const Std stdx_fns[] = {
     PH(fn http_serve($where, $fn, $options = []) {
         $s = $where;
         if (!is_object($where)) {
-            if (($n = getenv("OOTH_LISTEN_HANDLE")) !== false) { putenv("OOTH_LISTEN_HANDLE"); $where = "php://handle/$n"; $s = fopen($where, "r+"); if (!isset($options.report)) $options.report = true; }
+            if (($n = getenv("OOTH_LISTEN_HANDLE")) !== false) { putenv("OOTH_LISTEN_HANDLE"); $where = "php://handle/$n"; $s = fopen($where, "r+"); $options = ["report": true, "concurrency": (int)getenv("OOTH_CONCURRENCY"), ...$options]; }
             else if (getenv("LISTEN_FDS") && in_array(getenv("LISTEN_PID"), [false, (string)getmypid()])) { putenv("LISTEN_FDS"); $where = "php://fd/3"; $s = fopen($where, "r+"); }
             else $s = stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why);
         }

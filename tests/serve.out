@@ -22,6 +22,8 @@ closed
 the task was cancelled
 the page ended
 ["","",true]
+-- processes that have enough let the others go first
+6 pages, shared
 -- who says nothing, and who does not read
 "" in time
 cut
@@ -29,3 +31,4 @@ cut
 another coroutine is using this stream
 http_serve(): expected a socket
 nobody
+20 over

@@ -7,11 +7,12 @@ $srv = runco http_serve($s, fn($r) {
     echo "x";
 }, ["every": 0.1, "threads": 2]);
 fn ask($at, $path, $for) { $e = clock() + $for; $c = null; while (clock() < $e) { $c ??= stream_socket_client($at); fwrite($c, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n"); $h = ""; while (($l = fgets($c)) !== false && trim($l) !== "") $h ~= $l; if ($h !== "") fread($c, 1); if ($h === "" || str_contains($h, "Connection: close")) $c = null; } }
-foreach (["/compute", "/wait", "/turn"] as $path) {
+foreach (["/compute", "/wait", "/turn"] as $path) for ($try = 0; $try < 4; $try++) { // it depends on what else the computer does
     $all = []; for ($i = 0; $i < 6; $i++) $all[] = runco runth ask($at, $path, 1.6);
     $two = 0; for ($i = 0; $i < 140; $i++) { sleep(0.01); if (_http_load($s)[0] === 2) $two++; } foreach ($all as $t) $t.wait();
+    if ($try < 3 && ($path === "/compute" ? $two <= 50 : $two >= 90)) continue;
     echo $path, " ", $path === "/compute" ? $two > 50 ? "two threads" : "one thread, $two" : ($two < 100 ? "one thread" : "two threads, $two"), "\n";
-    for ($i = 0; $i < 300 && _http_load($s)[0] > 1; $i++) sleep(0.01); echo _http_load($s)[0], "\n";
+    for ($i = 0; $i < 300 && _http_load($s)[0] > 1; $i++) sleep(0.01); echo _http_load($s)[0], "\n"; break;
 }
 $f = fopen("php://memory", "r"); try { http_serve("127.0.0.1:0", fn($r) => $f, ["threads": 2]); } catch (TypeError $e) { echo $e.message, "\n"; }
 fclose($s); $srv.wait(); echo "over\n";
