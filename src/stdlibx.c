@@ -807,7 +807,8 @@ typedef struct Stream {
     char *b; size_t at, len, room;           // what was read and nobody has taken yet. Of a memory stream, all of it
     i64 pos;                                 // of a file: where what was read ends. Negative: it has no places
     enum { LINE, SOME, ALL, READY, REQUEST, MESSAGE } how; u64 want; size_t take; // what the reader wants: a line, anything there is, all that it said, a request of HTTP, a message of a WebSocket. take: what it gets
-    bool open, eof, read, write, append, busy, on, broken; // busy: a thread is using it. on: libuv is reading. broken: nothing can be written any more
+    _Atomic bool open;                       // of a door: who closes it can be another thread
+    bool eof, read, write, append, busy, on, broken; // busy: a thread is using it. on: libuv is reading. broken: nothing can be written any more
     int wrong; u32 waiting;                  // waiting: connections that nobody has accepted
     PhTicket reader; double timeout;
     u32 left;                                // who needs this struct: the value, libuv
@@ -1228,8 +1229,7 @@ static void stream_closed(uv_handle_t *h) { stream_free(h->data); }
 static void door_shut(struct Door *d);
 static void door_end(struct Door *d);
 static void stream_shut(Stream *s) {
-    if (!s->open) return;
-    s->open = false;
+    if (!atomic_exchange(&s->open, false)) return;
     if (s->kind == S_DOOR) { door_shut(s->door); return; }
     if (s->kind == S_UV) uv_close(&s->h, stream_closed); else if (s->kind == S_FILE && s->fd > 2) FS(close(NULL, &r, s->fd, NULL));
     Task *t = task_at(s->th, s->reader);

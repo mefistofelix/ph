@@ -5537,7 +5537,9 @@ static CC int ir_left(Th *th, Value *r, Ins *exit) { // the code of a loop leave
 }
 static Op ir_head(Th *th, Value **r, Ins **pc, Fn *f, Loop *l) { // the version for this data, or a new one if it comes often
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (v->made && ir_fits(f, l, v, *r)) return (*pc)->fn = v->made;
-    if (++l->heat < 50 || !ir_alone()) return l->normal;
+    u32 heat = __atomic_load_n(&l->heat, __ATOMIC_RELAXED) + 1; // other threads count too: if one is lost it does not matter
+    __atomic_store_n(&l->heat, heat, __ATOMIC_RELAXED);
+    if (heat < 50 || !ir_alone()) return l->normal;
     l->heat = 0;
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (!v->made) { // it still waits: with what was seen so far
         ir_forget();
