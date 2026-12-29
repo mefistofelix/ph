@@ -297,7 +297,7 @@ resources (sockets, C pointers) must be reopened. Same serializer, same tables.
 | Need | Choice | Why |
 |---|---|---|
 | Event loop | **One of ours, small, always there**: anything else that has a loop is added to it | The same from the terminal and with a GUI, on every system |
-| Sockets, timers, processes, pipes, console, DNS, files, directories | A library over **libuv** [proposed] | The de facto standard, solved on all five systems; about 200 KB, only where it is linked |
+| Sockets, processes, pipes, console, DNS, files, directories | The functions of PHP over **libuv** [done]: section 12 | The de facto standard, solved on all five systems; about 200 KB, only where it is linked |
 | C calls that block | A pool of ours, that starts when it is first used | The one of libuv has 4 threads for the whole process: a slow call would stop files and DNS |
 | `io_uring`, `IoRing` | **No** | A second I/O path to maintain; only with a measured gain |
 | Executable memory | `VirtualAlloc`/`VirtualProtect`, `mmap`/`mprotect` | Direct: a few lines |
@@ -517,8 +517,8 @@ has one, or gives us the main thread. See section 9.
 
 ## 12. Library
 
-**Same names, same arguments, same results as PHP [done]** for numbers, texts, arrays, JSON, `serialize`, `sprintf`, output buffers, dates
-and regular expressions: who knows PHP has nothing to learn. A function is one line in a table, its PHP prototype and the C that does it:
+**Same names, same arguments, same results as PHP [done]** for numbers, texts, arrays, JSON, `serialize`, `sprintf`, output buffers, dates,
+regular expressions, files, sockets, processes, databases and HTTP: who knows PHP has nothing to learn. A function is one line in a table, its PHP prototype and the C that does it:
 
     {"str_pad(string $string, int $length, string $pad_string = \" \", int $pad_type = STR_PAD_RIGHT): string", f_str_pad}
 
@@ -531,10 +531,43 @@ Where ph is different, and why:
 - `date("B")`, `idate("U")` and the like are right for dates after 2038 also where PHP for Windows has 32-bit numbers;
 - no classes, so no `DateTime`: the functions and the `DATE_*` constants;
 - not there yet: `compact`, `extract`, `array_multisort`, `array_diff_ukey`, `array_intersect_ukey`, `metaphone`, `strip_tags`, `htmlentities`,
-  `html_entity_decode`, `sscanf`; the functions on files come with the loop, since they must be able to wait.
+  `html_entity_decode`, `sscanf`; `flock`, `opendir`, `parse_ini_file`, `stream_select`; `curl_multi_*` and `curl_share_*`, that coroutines make useless;
+- `mb_strtoupper` and the like take the tables of PCRE2: they differ from PHP for a few letters (`mb_ucfirst` of digraphs and ligatures, lower case of `İ`,
+  the final sigma in titles).
 
-It is checked against the real PHP: random calls, with arguments of every type, run in both; `tests/library.ph`, `tests/regex.ph` and `tests/dates.ph` are
-calls on which the two agree.
+It is checked against the real PHP: random calls, with arguments of every type, run in both; `tests/library.ph`, `tests/regex.ph`, `tests/dates.ph`, `tests/pdo.ph`,
+`tests/files.ph` and `tests/curl.ph` are calls on which the two agree.
+
+### Things of C [done]
+
+A database, an open file, a transfer are a value too: a pointer with a type, that is shared and never copied, is equal only to itself, has no fields, and closes when
+nobody has it any more. `PDO(...)` without `new`: ph has no classes, and a function is enough. The methods are lines of the same table, `"PDO.exec(object $this, ...)"`.
+`gettype` says `object` for all of them, also where PHP still says `resource`; `get_debug_type` says which one. `STDIN`, `STDOUT` and `STDERR` are the numbers 0, 1 and 2.
+
+### What waits, and where [done]
+
+Nothing here stops the other coroutines, except what is written in this table. Who calls sees a function that returns when it has finished, as in PHP.
+
+| | Where the work is | |
+|---|---|---|
+| Content of a file | another thread, or here if nobody else is alive | a file cannot tell when it is ready |
+| Names: `is_file`, `rename`, `scandir` | here, at once | microseconds, against the 20 of a thread |
+| Sockets, pipes, console, processes, DNS | the loop of libuv | |
+| HTTP | curl, with its sockets and its timer in the loop of libuv | one group for each VM, so connections are kept from a request to the next |
+| SQLite | here, at once | a statement is mostly shorter than the way to a thread and back. A long one stops the others: `runth` is for that, once things of C can go there |
+
+**The world gives `false`, the program throws.** A file that is not there, a refused connection, a page that answers 404 give `false`, as in PHP, and since ph has no
+warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, a stream that another coroutine is using are errors. A read that takes longer than
+`stream_set_timeout` is an error too, while PHP returns what it has: half an answer looks like a whole one.
+
+**Functions called by a library run in who is waiting.** curl never calls ph: what it brings for `CURLOPT_WRITEFUNCTION`, `CURLOPT_FILE` and the like is put in a list, and
+`curl_exec`, that is written in ph, empties it. So those functions can wait, throw and use anything, and the transfer stops by itself while they are slow. The names of the
+`CURLOPT_*` and what each one wants are asked to curl, so a new version brings its own.
+
+**Databases.** `PDO` with SQLite. `execute` binds each value with its own type, while PHP makes them all texts. The default of `fetch` is `FETCH_BOTH`, as in PHP: every column twice,
+by name and by number, and it costs: `FETCH_ASSOC` is about half. `foreach` on a statement takes all the rows first; `fetch` takes one at a time.
+
+**Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
 ### The libraries of others
 
@@ -545,22 +578,23 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 |---|---|---|
 | Dates | timelib, the one of PHP | done |
 | Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
-| Processes, files, DNS | libuv | |
-| HTTP client, WebSocket | libcurl + nghttp2 | |
+| Processes, sockets, files, DNS | libuv | done |
+| HTTP client | libcurl + nghttp2 | done; its WebSocket is to be bound |
 | HTTP server | llhttp + nghttp2 | |
-| TLS | LibreSSL | |
-| SQL | SQLite, turso | |
+| TLS | LibreSSL | done for curl; sockets and `openssl_*` not yet |
+| SQL | SQLite, turso | SQLite done |
 | HTML and its DOM, CSS selectors | Lexbor | |
 | YAML | libyaml | |
 | JSONata | jsonata | |
 | Passwords, encryption | libsodium | |
-| Compression | zlib, zstd, brotli | |
+| Compression | zlib, zstd, brotli | zlib done |
 
 **Why PCRE2.** `preg_*` must give what PHP gives, and this is its engine; it is only C, it has its own JIT, and its tables of Unicode are also what
 `mb_strtoupper`, `mb_strtolower` and `mb_convert_case` need. RE2 is C++ and has neither backreferences nor lookaround. The one of QuickJS has the rules of JavaScript
 and no JIT. ICU would only add its data, tens of megabytes.
 
 **Why LibreSSL.** The same interface as OpenSSL, that curl and the others know, but its sources are ready to compile: OpenSSL makes a part of its own with Perl.
+On x86-64 it has AES in assembler; on ARM64 it does not, and there TLS is slower.
 
 Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, ngtcp2 + nghttp3, libssh2, a webview. MySQL and Redis protocols can be written in ph.
 Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are checked before anything goes in.
@@ -583,7 +617,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. Then libuv, curl and the others, HTTP client and server (`05`), channels.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client: **done**. Then HTTP server (`05`), WebSocket, YAML, HTML, turso, channels.
 5. Version table, watcher, reload (`05`).
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

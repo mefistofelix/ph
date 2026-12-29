@@ -188,7 +188,7 @@ tasks:
           NAME: curl
           FILES: deps/curl/lib/*.c deps/curl/lib/*/*.c
           URL: https://curl.se/download/curl-8.22.0.tar.gz
-          THEN: rm deps/curl/lib/dllmain.c && touch deps/curl/lib/curl_config.h
+          THEN: rm deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h
           OPTIONS: >-
             -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/libressl/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
             -DHAVE_LIBZ -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
