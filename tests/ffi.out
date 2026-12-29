@@ -17,7 +17,6 @@ move(): argument 1 must be passed with ref: C may write there
 double cannot be made from string
 1e+30 does not fit in int
 tiny(): argument 1 is not ref
-with_callback(): argument 1: C cannot call ph functions yet
 char[16] cannot be made from int
 array has no method absent
 tiny() is only described: lib("name", File).tiny() calls it

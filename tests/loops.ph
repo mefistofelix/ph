@@ -35,7 +35,7 @@ fn wild($n) { $k = 0; for ($i = 0; $i < $n; $i++) { for ($j = 0; $j < 3; $j++) $
 fn mandel($n) { $t = 0; for ($y = 0; $y < $n; $y++) for ($x = 0; $x < $n; $x++) { $cr = 2.0 * $x / $n - 1.5; $ci = 2.0 * $y / $n - 1; $r = 0.0; $i = 0.0; $k = 0; while ($k < 50 && $r * $r + $i * $i < 4) { $q = $r * $r - $i * $i + $cr; $i = 2 * $r * $i + $ci; $r = $q; $k++ } $t += $k } return $t }
 foreach ([0, 1, 49, 50, 51, 52, 60, 1000] as $n) {
     echo "n=", $n, "\n"
-    foreach ([counter($n), overflow($max - 500, $n), overflow($max - 55, $n), overflow(-3.5, $n), overmul($n > 300 ? 300 : $n), lcg($n), grow($n), nested($n > 120 ? 120 : $n), find($n * 7919 + 1), both($n), div0($n), fdiv0($n), shift($n), order($n), same($n), fsame($n), change($n), swap($n + 1), many($n), bits($n), squares($n), pick($n + 1), bigk($n + 1), down($n + 1), reset($n + 1), wild($n), mandel($n > 40 ? 40 : $n)] as $i => $v) echo $i, " ", json($v), "\n"
+    foreach ([counter($n), overflow($max - 500, $n), overflow($max - 55, $n), overflow(-3.5, $n), overmul($n > 300 ? 300 : $n), lcg($n), grow($n), nested($n > 120 ? 120 : $n), find($n * 7919 + 1), both($n), div0($n), fdiv0($n), shift($n), order($n), same($n), fsame($n), change($n), swap($n + 1), many($n), bits($n), squares($n), pick($n + 1), bigk($n + 1), down($n + 1), reset($n + 1), wild($n), mandel($n > 40 ? 40 : $n)] as $i: $v) echo $i, " ", json($v), "\n"
     if ($n > 0) echo json(text($n)), "\n"
     foreach ([1, 2.5, 3, 3.0, $nan, $inf, -0.0, $max] as $x) echo json([forder($x, $n)]), " "
     echo "\n"

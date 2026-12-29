@@ -70,6 +70,7 @@ typedef struct Ctype {
     u32 shape;           // see Mem
     u32 n; struct Ctype *of; Field *f; // n elements, or n fields
     Type *type;          // of a struct or an array read as a value
+    struct Csig *sig;    // of a function: how C calls it
 } Ctype;
 struct Type {
     const char *name;
@@ -88,8 +89,8 @@ typedef struct Ins { Op fn; u16 op, a, b, c; } Ins;
 typedef Value (*Native)(Vm *, int n, Value *args);
 typedef struct { u16 from, to; } Cap;
 typedef struct { u32 start, end, target, reg; } Try;
-typedef struct { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // more: ... at the end. easy: see c_easy
-typedef struct Cfn { void *at; Csig *sig; } Cfn;
+typedef struct Csig { Ctype *ret, **arg; u32 n; bool more, easy, text; } Csig; // more: ... at the end. easy: see c_easy
+typedef struct Cfn { void *at; Csig *sig; bool apart; struct Clo *twin; } Cfn; // apart: it runs on another thread. twin: the same function, that does
 typedef struct Fn {
     const char *name, *file;
     Native native; u32 gives; bool pure; // gives: a type, T_UNDEF if it depends. pure: it touches nothing else, see native_dry
@@ -164,11 +165,12 @@ struct Vm {
     i64 slot[SLOTS + 1];    // of the values of a loop that have no register
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
     struct { u8 *p; Ctype *t; } at; // the field behind cell
-    Value *state;           // the state variables of all files
     Regs regs;              // arguments of the C function being called
     bool raised;            // an error is crossing a call with ref arguments: they go back first, see LAND
+    // Up to here it is put back when C calls ph and returns: see inside
+    u32 nstate;
+    Value *state;           // the state variables of all files
     // from here on private to ph.c
-        u32 nstate;
     Type **types; u32 ntypes;
     Found found[32]; // the last methods called
     struct Unit **units; u32 nunits;
@@ -186,6 +188,8 @@ struct Vm {
     Box *home, *globals;    // $globals of the program, and those of who runs, which are in state[0]
     Fn *task, *done;        // of the functions that stand for a task, and for the end of a promise
     Sys *sys;
+    char *here;             // the thread it runs on
+    Value *unused;          // a stack for the next coroutine
     Value kept;             // the arguments of loop.add
     Fn **fns; u32 nfns;
     Value words;            // the literal strings, as keys

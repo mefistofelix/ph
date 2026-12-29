@@ -9,7 +9,7 @@ fn inner($n) { $a = [[1, 2], [3, 4]]; $b = $a; for ($i = 0; $i < $n; $i++) $b[$i
 echo json(inner(3000)), "\n"
 fn alias($n, $p, $q) { $a = [[0, 0], [0, 0]]; $t = 0; for ($i = 0; $i < $n; $i++) { $a[$p][$i & 1] = $i; $t += $a[$q][0] } return [$a, $t] }
 echo json(alias(300, 1, 1)), json(alias(300, 0, 1)), "\n"
-fn named($n, $k) { $a = ["x" => 1, "y" => 0.5]; $t = 0; for ($i = 0; $i < $n; $i++) { $a[$k] += 1; $t += $a["x"] } return [$a, $t] }
+fn named($n, $k) { $a = ["x": 1, "y": 0.5]; $t = 0; for ($i = 0; $i < $n; $i++) { $a[$k] += 1; $t += $a["x"] } return [$a, $t] }
 echo json(named(300, "x")), json(named(300, "y")), json(named(300, "z")), json(named(300, 4)), "\n"
 
 memdef Dot { uint8_t c; float x; int v[4]; }
@@ -20,5 +20,5 @@ fn many($n) { $d: Point = null; for ($i = 0; $i < 4; $i++) $ps[$i] = $d; $old = 
 echo json(many(400)), "\n"
 fn past($n) { $d: Point = null; $t = 0; try { for ($i = 0; $i < $n; $i++) $t += $d.v[$i ~/ 50] + 1 } catch (Error $e) { echo $e.message } return $t }
 echo json(past(400)), "\n"
-fn self() { $l = [1]; $l[] = $l; $l[0] = $l; $m = ["a" => ["b" => 1]]; $m["a"]["b"] = $m; $x = $m["c"] = $m; $l[5] ??= $l; return [$l, $m, $x] } // a copy, never itself
+fn self() { $l = [1]; $l[] = $l; $l[0] = $l; $m = ["a": ["b": 1]]; $m["a"]["b"] = $m; $x = $m["c"] = $m; $l[5] ??= $l; return [$l, $m, $x] } // a copy, never itself
 echo json(self()), "\n"

@@ -12,10 +12,10 @@ foreach ([[1, 1.0], [1, 1.5], [2, 1.5], [$big, 9007199254740992.0], [0, -0.0], [
 
 // Elements fetched for a condition: owned strings and arrays must be released, and stay usable in the array.
 $s = "str" ~ 1
-$a = [1, 2.5, $s, "", "0", [1, [2]], [], null, true, false, fn($q) => $q ~ $s, "k" => ["n" => ["deep" ~ 1]]]
+$a = [1, 2.5, $s, "", "0", [1, [2]], [], null, true, false, fn($q) => $q ~ $s, "k": ["n": ["deep" ~ 1]]]
 for ($round = 0; $round < 3; $round++) {
     $c = 0
-    foreach ($a as $k => $v) {
+    foreach ($a as $k: $v) {
         if ($a[$k]) $c += 1; if (!$a[$k]) $c += 10; if ($a[$k] == $v) $c += 100
         if ($a[$k] === $a[$k]) $c += 1000; if ($a[$k] !== $v || $a[$k] != $a[$k]) $c += 100000
         if ($a[$k] == $s ~ "") $c += 10000; if ("str" ~ 1 == $a[$k]) $c += 10000
@@ -29,7 +29,7 @@ if ($t = $s ~ "x") echo $t, " "; if (($u = $a["k"]) == $a["k"]) echo count($u), 
 if ([$p, $q] = [$s ~ "1", $s ~ "2"]) echo $p, $q, " "
 echo ($a[2] ?: "no"), " ", ($a[3] ?: $s ~ "!"), " ", ($a["zz"] ?: $a["k"]["n"][0]), " ", json($a[5] ?: 0), " ", ($a[2] && $a[5] ? "both" : "no"), "\n"
 fn make($n) { return "m" ~ $n }
-fn find($list, $x) { foreach ($list as $k => $v) if (make($v) == $x) return make($k) ~ "!"; return null }
+fn find($list, $x) { foreach ($list as $k: $v) if (make($v) == $x) return make($k) ~ "!"; return null }
 echo find([1, 2, 3], "m2"), " ", find([1], "z") ?? "none", " "
 do { $n++ } while (make($n) != "m5" && make($n) < "m9"); echo $n, "\n"
 echo json($a[5]), json($a["k"]), $a[2], $a[10]("z"), "\n"

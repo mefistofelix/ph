@@ -1409,8 +1409,8 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     if (frees) for (int j = 0; j < s->nm; j++) if (s->m[j].cls == C_ROOM || (N(s->m[j].base).op == IR_VM && s->m[j].off >= (int)offsetof(Vm, live))) { if (s->m[j].dirty) ir_put(s->m + j); ir_unfact(s, j--); } // the free blocks are its business too
     int args[DIRECT];
     const Inst *by = c ? ir_straight(x, args) : NULL;
-    if (c) { // of what is ours it looks only at the arguments
-        for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op == IR_VM && f->off >= (int)offsetof(Vm, regs) && f->off < (int)(offsetof(Vm, regs) + sizeof(Regs))) ir_put(f); }
+    if (c) { // it may call ph: what others look at is written now, and what they can change is forgotten. The frame is only ours, and what comes before nstate is put back
+        for (u32 j = 0; j < s->nm; j++) { Fact *f = s->m + j; if (f->dirty && N(f->base).op != IR_R && (N(f->base).op != IR_VM || f->off >= (int)offsetof(Vm, regs))) ir_put(f); }
     } else ir_flush(frees); // what is freed releases what it holds
     if (!by) by = i; else x = args;
     int out = i->out >= 0 ? ir_node(IR_OUT, by->flag & REAL, (int)g.spot->id, (int)n, 8, i->bits, 0) : 0;
@@ -1419,7 +1419,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
     if (!mild && !c && !s->cold) s->cold = ir_inner(g.at) && ir_spared(g.at);
     for (int j = 0; j < s->nm; j++) {
         Fact *f = s->m + j;
-        bool keep = c ? (f->cls != C_ELEM && f->cls != C_STR) || (N(ir_root(f->base)).op == IR_OUT && N(ir_root(f->base)).cls == C_ARRV) : // the elements of arrays are not given to it
+        bool keep = c ? (f->cls > C_RC && f->cls != C_STR && f->cls != C_ROOM) || (f->cls < C_RC && N(ir_root(f->base)).op == IR_OUT && N(ir_root(f->base)).cls == C_ARRV) : // an array that we have is copied by who writes in it
                      mild && f->cls != C_RC && f->cls != C_CHAIN && f->cls != C_STR;
         if (ir_own(f->base) && !frees && !named && !c) {
             keep = mild && N(f->base).op == IR_R;
@@ -1429,7 +1429,7 @@ static void ir_call(const Inst *i, const int *x, u32 n) {
                 if (!strcmp(i->fn, "ph_clear")) len = ir_isk(x[2]) ? (int)N(x[2]).k * 16 : 1 << 20;
                 if (b == f->base && f->off + f->size > o && f->off < o + len) keep = false;
             }
-        } else if (ir_own(f->base)) keep = true;
+        } else if (ir_own(f->base)) keep = !c || N(f->base).op == IR_R || f->off < (int)offsetof(Vm, nstate);
         if (!keep) ir_unfact(s, j--);
     }
     if (!strcmp(i->fn, "ph_clear") && ir_isk(x[2]) && N(x[2]).k <= 32) for (int k = 0, b, o; k < (int)N(x[2]).k; k++) { ir_split(x[1], &b, &o); if (N(b).op == IR_R) ir_learn(s, b, o + k * 16 + 8, 4, C_TAG, ir_num(T_NULL), false); }

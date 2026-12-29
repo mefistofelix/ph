@@ -14,7 +14,7 @@ foreach ([fn() => f("abc"), fn() => f([1]), fn() => f(1e30), fn() => str([1]), f
 try { $a = "no" } catch (Error $e) { echo $e.message, " ", $a, "\n" }
 fn swap(ref $x: Int, $y) { $x = $y; return $x }
 $z = "5"; echo swap(ref $z, 6.7), json($z), "\n"
-$k: Str = ""; $v: Float = 0; foreach ([1 => 2, 3 => 4] as $k => $v) echo json([$k, $v]); echo "\n"
+$k: Str = ""; $v: Float = 0; foreach ([1: 2, 3: 4] as $k: $v) echo json([$k, $v]); echo "\n"
 // in loops
 fn half($x: Float): Float => $x / 2
 fn whole($x: Int): Int => $x / 2
@@ -34,8 +34,8 @@ fn is($a, $b) => $a == $b
 fn sum($l, $n) { $s = 0; for ($i = 0; $i < $n; $i++) $s += $l[$i % 3].x * 2; return $s }
 fn words($n: Int): Int { $w = ["a", "b", "c"]; $s: Str = "b"; $c: Int = 0; $i: Int = 0; for (; $i < $n; $i++) { if (is($s, "b")) $c++; $s = $w[$i % 3] } return $c }
 fn fields($n: Int): Float { $l: P[10]; $t: Float = 0; $i: Int = 0; for (; $i < $n; $i++) { $l[$i % 10].x = $i; $l[$i % 10].y = $i * 1.5; $t += $l[$i % 7].x + $l[$i % 7].y } return $t }
-$ps: P[3]; $qs: Q[3]; for ($i = 0; $i < 3; $i++) { $ps[$i].x = $i + 0.5; $qs[$i].x = $i; $rs[] = ["x" => $i]; $ts[] = ["z" => 0, "x" => $i * 1.5] }
-for ($r = 0; $r < 60; $r++) foreach ([$ps, $qs, $rs, $ts, [["x" => "1"], ["x" => 2], ["x" => 3.5]]] as $k => $l) $sums[$k] += sum($l, 200)
+$ps: P[3]; $qs: Q[3]; for ($i = 0; $i < 3; $i++) { $ps[$i].x = $i + 0.5; $qs[$i].x = $i; $rs[] = ["x": $i]; $ts[] = ["z": 0, "x": $i * 1.5] }
+for ($r = 0; $r < 60; $r++) foreach ([$ps, $qs, $rs, $ts, [["x": "1"], ["x": 2], ["x": 3.5]]] as $k: $l) $sums[$k] += sum($l, 200)
 echo json($sums), " ", words(1000), " ", fields(1000), "\n"
 fn nested($n: Int) { $s: Float = 0; for ($i = 0; $i < $n; $i++) { if ($i % 3) { $x: Int = $i * 1.0; $s += $x } $k: Int = $i; unset($k); $s += $k + 0.5 } return [$s, $k] } // without a value it is 0
 echo json(nested(500)), "\n"

@@ -31,14 +31,14 @@ typedef Node
 fn Node.last($n) { if ($n == 0) return $this.name; return walk($this, $n - 1) }
 fn walk($o, $n) => $o.last($n)
 fn Node.slow($n) { if ($n == 0) return $this.name; return $this.slow($n - 1) }
-$node: Node = ["name" => "leaf"]
+$node: Node = ["name": "leaf"]
 echo $node.last(9000000), " ", $node.slow(1000), "\n"
 
 // not in place: there is something left to do
 fn plus($n) => $n == 0 ? 0 : 1 + plus($n - 1)
 fn conv($n): Str => add($n, 0)
 fn safe($n) { try { return bad($n) } catch (Error $e) { return "caught " ~ $e["message"] } }
-fn bad($n) { if ($n == 0) throw ["type" => "Error", "message" => "bottom"]; return bad($n - 1) }
+fn bad($n) { if ($n == 0) throw ["type": "Error", "message": "bottom"]; return bad($n - 1) }
 fn grow(ref $l, $n) { $l[] = $n; return count($l) }
 fn refs($n) { $l = [1]; return grow(ref $l, $n) }
 echo plus(10000), " ", json(conv(10)), " ", safe(1000000), " ", refs(3), "\n"

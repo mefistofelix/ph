@@ -12,8 +12,8 @@ try { forever(0) } catch (Error $e) { echo $e["message"], "\n" }
 $add = fn($a, $b = 2) { return $a + $b + $i }
 $i = 5
 echo $add(1), " ", $add(1, 1), " ", $add(1, 1, "ignored" ~ $i), "\n"
-fn early($a) { foreach ($a as $k => $v) { $t = "x" ~ $v; if ($v == 2) return $t ~ $k } return null }
-echo early(["p" => 1, "q" => 2]), " ", early([]) ?? "none", "\n"
+fn early($a) { foreach ($a as $k: $v) { $t = "x" ~ $v; if ($v == 2) return $t ~ $k } return null }
+echo early(["p": 1, "q": 2]), " ", early([]) ?? "none", "\n"
 try { $n = 5; $n(1) } catch (Error $e) { echo $e["message"], "\n" }
 echo -9223372036854775807 - 1, " ", 0, " ", -10, " ", strlen("a" ~ 1234567890123456789), "\n"
 for ($i = 0; $i < 40; $i++) { $s ~= "x"; $t = $s ~ "yz"; $h[$s] = strlen($t); $h[$t] = $i }

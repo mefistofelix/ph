@@ -1,7 +1,7 @@
 // Equality of strings: every pair, as a value and as a jump, from variables, constants and temporaries.
 $all = ["", "0", "1", "10", "1e1", "10.0", " 10", "010", "+10", "-0", "0.0", ".5", "0.5", "abc", "abd", "abcd", "b", "ABC", "1x", "x1", ":", "9", "INF", "é", "a\0b", "a\0c", "a", "long string number one", "long string number two"]
 $n = 0; $eq = 0; $id = 0; $bad = 0
-foreach ($all as $i => $a) foreach ($all as $j => $b) {
+foreach ($all as $i: $a) foreach ($all as $j: $b) {
     $w = "" ~ $b // same text, another block
     foreach ([$b, $w] as $c) {
         $v = [$a == $c, $a != $c, $a === $c, $a !== $c]
@@ -36,4 +36,4 @@ fn at($n, $i) { $s = ""; for ($j = 0; $j < $n; $j++) $s ~= $j == $i ? "X" : "a";
 fn equal_in_loop($a, $b, $n) { $c = 0; for ($i = 0; $i < $n; $i++) if ($a == $b) $c++; else $c += 1000; return $c }
 $bad = 0; for ($n = 0; $n < 40; $n++) { $a = at($n, -1); for ($i = -1; $i < $n; $i++) { $b = at($n, $i); if (($a == $b) !== ($i < 0) || ($a != $b) !== ($i >= 0) || ($a === $b) !== ($i < 0)) $bad++ } }
 echo $bad, " ", equal_in_loop(at(30, -1), at(30, -1), 200), " ", equal_in_loop(at(30, -1), at(30, 29), 200), " ", equal_in_loop("10", "1e1", 200), " ", equal_in_loop("10", 10, 200), "\n"
-echo "10" == "10.0" ? "y" : "n", "10" == 10.0 ? "y" : "n", "0" == "" ? "y" : "n", ["10"] == ["1e1"] ? "y" : "n", ["10"] == [10] ? "y" : "n", ["a" => [1, "b"], "c" => 2] == ["c" => "2", "a" => [1.0, "b"]] ? "y" : "n", ["a" => 1] == ["b" => 1] ? "y" : "n", [null] == [""] ? "y" : "n", "\n"
+echo "10" == "10.0" ? "y" : "n", "10" == 10.0 ? "y" : "n", "0" == "" ? "y" : "n", ["10"] == ["1e1"] ? "y" : "n", ["10"] == [10] ? "y" : "n", ["a": [1, "b"], "c": 2] == ["c": "2", "a": [1.0, "b"]] ? "y" : "n", ["a": 1] == ["b": 1] ? "y" : "n", [null] == [""] ? "y" : "n", "\n"

@@ -1,38 +1,32 @@
-// ph inside another program, with the four kinds of library: calls back from its own thread, has a descriptor, wants to be called now and then, opens a loop of its own
+// ph inside another program, with the four kinds of library: blocks, has a descriptor, wants to be called now and then, opens a loop of its own
 #define PH_HOST
 #include "../src/ph.c"
 #ifdef _WIN32
-#define THREAD(name) static DWORD WINAPI name(void *x)
-static void start(LPTHREAD_START_ROUTINE f, void *x) { CloseHandle(CreateThread(0, 0, f, x, 0, 0)); }
-static void nap(int ms) { Sleep((DWORD)ms); }
 static PhFd fd_new(void) { return CreateEventA(0, 0, 0, 0); }
 static void fd_ring(PhFd f) { SetEvent(f); }
 static void fd_read(PhFd f) {}
 #else
-#include <pthread.h>
-#define THREAD(name) static void *name(void *x)
-static void start(void *(*f)(void *), void *x) { pthread_t t; pthread_create(&t, 0, f, x); pthread_detach(t); }
-static void nap(int ms) { usleep((useconds_t)ms * 1000); }
 static int ends[2];
 static PhFd fd_new(void) { (void)!pipe(ends); return ends[0]; }
 static void fd_ring(PhFd f) { (void)!write(ends[1], "x", 1); }
 static void fd_read(PhFd f) { char c; (void)!read(f, &c, 1); }
 #endif
+static void nap(int ms) { nanosleep(&(struct timespec){.tv_nsec = ms * 1000000}, NULL); }
 static Vm *vm;
 typedef struct { PhTicket who; int ms; } Job;
 
-// 1. Calls back from a thread of its own
-THREAD(job) { Job j = *(Job *)x; free(x); if (j.ms > 0) nap(j.ms); char s[40]; int n = snprintf(s, sizeof s, "after %d", j.ms); ph_done(vm, j.who, j.ms < 0 ? (PhValue){PH_ERROR, .s = "bad time", .len = 8} : (PhValue){PH_TEXT, .s = s, .len = (size_t)n}); return 0; }
-static Value later(Vm *vm, int n, Value *v) { Job *j = malloc(sizeof *j); *j = (Job){ph_ticket(vm), (int)v[0].i}; start(job, j); return NIL; }
+// 1. Blocks, so it goes on another thread
+static void job(void *x) { Job j = *(Job *)x; free(x); if (j.ms > 0) nap(j.ms); char s[40]; int n = snprintf(s, sizeof s, "after %d", j.ms); ph_done(vm, j.who, j.ms < 0 ? (PhValue){PH_ERROR, .s = "bad time", .len = 8} : (PhValue){PH_TEXT, .s = s, .len = (size_t)n}); }
+static Value later(Vm *vm, int n, Value *v) { Job *j = malloc(sizeof *j); *j = (Job){ph_ticket(vm), (int)v[0].i}; ph_work(vm, job, j); return NIL; }
 
 // 2. Has a descriptor: the step looks at what is ready
 static PhFd fd; static PhTicket reader; static atomic_bool arrived;
-THREAD(sender) { nap(20); arrived = true; fd_ring(fd); return 0; }
+static void *sender(void *x) { nap(20); arrived = true; fd_ring(fd); return NULL; } // a thread of the library
 static double fd_step(void *x) {
     if (atomic_exchange(&arrived, false)) { fd_read(fd); ph_done(vm, reader, (PhValue){PH_INT, .i = 7}); }
     return -1;
 }
-static Value fd_wait(Vm *vm, int n, Value *v) { reader = ph_ticket(vm); start(sender, NULL); return NIL; }
+static Value fd_wait(Vm *vm, int n, Value *v) { reader = ph_ticket(vm); pthread_t t; pthread_create(&t, NULL, sender, NULL); pthread_detach(t); return NIL; }
 
 // 3. Wants to be called every 5 ms
 static PhTicket player; static int beats;
@@ -61,12 +55,12 @@ static Value click(Vm *vm, int n, Value *v) {
 static const char program[] =
     "echo click(fn($x) => $x + 1, fn($x) { sleep(0.001); echo \"clicked \", $x, \"\\n\"; return 5; }), \" \"; sleep(0.05);\n"
     "try { click(fn($x) { throw error(\"Bad\", \"in a click\"); }, fn() => null); sleep(0.001); } catch (Bad $e) { echo $e.message, \"\\n\"; }\n"
-    "$a = spawn fn() => later(40);\n$b = spawn fn() => fd_wait();\n$c = spawn fn() => play();\n"
-    "$d = spawn fn() { try { return later(-1); } catch (Error $e) { return $e.message; } };\n"
+    "$a = runco fn() => later(40);\n$b = runco fn() => fd_wait();\n$c = runco fn() => play();\n"
+    "$d = runco fn() { try { return later(-1); } catch (Error $e) { return $e.message; } };\n"
     "$s = $a.wait() ~ \",\" ~ $b.wait() ~ \",\" ~ $c.wait() ~ \",\" ~ $d.wait();\n"
-    "$n = 0; spawn fn() { sleep(0.01); echo \"in \"; sleep(0.01); echo later(5), \" \"; close_dialog(); };\n"
+    "$n = 0; runco fn() { sleep(0.01); echo \"in \"; sleep(0.01); echo later(5), \" \"; close_dialog(); };\n"
     "dialog(); echo \"closed \", $s, \"\\n\";\n"
-    "$all = []; for ($i = 0; $i < 200; $i++) $all[] = spawn fn() => later($i % 10); foreach ($all as $t) $n += strlen($t.wait()); echo $n, \"\\n\";\n";
+    "$all = []; for ($i = 0; $i < 200; $i++) $all[] = runco fn() => later($i % 10); foreach ($all as $t) $n += strlen($t.wait()); echo $n, \"\\n\";\n";
 int main(void) {
     FILE *f = fopen("build/host.ph", "wb"); fwrite(program, 1, sizeof program - 1, f); fclose(f);
     vm = ph_new();

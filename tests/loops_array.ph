@@ -9,10 +9,10 @@ fn flags($n) { $a = []; for ($i = 0; $i < $n; $i++) $a[] = true; for ($i = 0; $i
 fn matrix($n) { $m = []; for ($i = 0; $i < $n; $i++) for ($j = 0; $j < $n; $j++) $m[$i][$j] = $i * $j + 1; return $m }
 fn mul($a, $b, $n) { $c = []; for ($i = 0; $i < $n; $i++) for ($j = 0; $j < $n; $j++) { $s = 0; for ($k = 0; $k < $n; $k++) $s += $a[$i][$k] * $b[$k][$j]; $c[$i][$j] = $s } return $c }
 fn each($a) { $s = 0; $k = 0; foreach ($a as $v) { if ($v == 13) continue; $s += $v; $k++ } return [$s, $k] }
-fn keyed($a) { $s = 0; foreach ($a as $k => $v) $s += $k * $v; return [$s, $k, $v] }
-fn first($a, $x) { foreach ($a as $k => $v) if ($v > $x) return $k; return -1 }
+fn keyed($a) { $s = 0; foreach ($a as $k: $v) $s += $k * $v; return [$s, $k, $v] }
+fn first($a, $x) { foreach ($a as $k: $v) if ($v > $x) return $k; return -1 }
 fn shared($a, $n) { $b = $a; for ($i = 0; $i < $n; $i++) $b[$i] = -1; return [total($a, $n), total($b, $n)] }
-fn during($a) { $n = 0; foreach ($a as $k => $v) { $a[$k] = $v + 1; $n += $v } return [$n, total($a, 100)] }
+fn during($a) { $n = 0; foreach ($a as $k: $v) { $a[$k] = $v + 1; $n += $v } return [$n, total($a, 100)] }
 fn owned($n) { $a = []; for ($i = 0; $i < $n; $i++) $a[] = "s" ~ $i; for ($i = 0; $i < $n; $i++) $a[$i] = $i; return total($a, $n) }
 fn typed($a, $n) { $t = 0; for ($i = 0; $i < $n; $i++) { $x = $a[$i]; if ($x) $t++ } return [$t, $x] }
 fn copyout($a, $n) { $b = []; for ($i = 0; $i < $n; $i++) $b[$n - 1 - $i] = $a[$i]; for ($i = 0; $i < $n; $i++) $b[$i] = $a[$i]; return $b }
@@ -22,8 +22,8 @@ fn sort3($a, $n) { for ($i = 1; $i < $n; $i++) { $x = $a[$i]; for ($j = $i - 1; 
 $ints = squares(400); $flts = indexed(400); $s = 0
 $mix = []; for ($i = 0; $i < 400; $i++) $mix[] = $i % 7 == 3 ? $i * 0.25 : $i
 $odd = $ints; $odd[390] = "12"; $odd[391] = null; $odd[392] = true; $txt = $ints; $txt[200] = "abc" ~ $s
-$holes = $ints; unset($holes[250]); unset($holes[60]); $hash = ["a" => 1, "b" => 2.5]; for ($i = 0; $i < 300; $i++) $hash["k" ~ $i] = $i
-foreach ([$ints, $flts, $mix, $holes, $hash, backward(300), $odd] as $i => $a) {
+$holes = $ints; unset($holes[250]); unset($holes[60]); $hash = ["a": 1, "b": 2.5]; for ($i = 0; $i < 300; $i++) $hash["k" ~ $i] = $i
+foreach ([$ints, $flts, $mix, $holes, $hash, backward(300), $odd] as $i: $a) {
     echo $i, " ", json([total($a, 395), total($a, 600)]), " ", json(each($a)), " ", first($a, 1000), " ", json(typed($a, 380)), "\n"
     if ($i != 4) echo json(keyed($a)), " ", json(during($a)), " ", json(shared($a, 390)), " ", total(add($a, 380), 380), " ", total(copyout($a, 200), 200), "\n"
 }
@@ -35,8 +35,8 @@ $r = []; $x = 7; for ($i = 0; $i < 300; $i++) { $x = ($x * 1103 + 12345) % 65536
 $r[5] = 0.5; $r[100] = -3.25; echo total(sort3($r, 300), 300), " ", json([total("0123456789", 60), total(null, 60)]), "\n"
 // Between two indexes, keys that are not literals, returns with open loops, rows shared and changed.
 fn between($m, $n) { $s = 0; for ($i = 0; $i < $n; $i++) for ($j = 0; $j < 5; $j++) $s += $m[$i][$j + 1] - $m[($i + 3) % $n][$j * 2 % 7]; return $s }
-fn table($n) { $p = ["x" => 1, "y" => 2.5, "z" => "k" ~ $n]; for ($i = 0; $i < $n; $i++) { $p["x"] = $p["x"] + $i; $p["y"] += 0.5; $p["new"] = $i; if ($i == 150) $p["x"] = "7" } return $p }
-fn inside($a, $x) { foreach ($a as $k => $v) foreach ($a as $j => $w) if ($v ~ $w == $x) return [$k, $j]; return null }
+fn table($n) { $p = ["x": 1, "y": 2.5, "z": "k" ~ $n]; for ($i = 0; $i < $n; $i++) { $p["x"] = $p["x"] + $i; $p["y"] += 0.5; $p["new"] = $i; if ($i == 150) $p["x"] = "7" } return $p }
+fn inside($a, $x) { foreach ($a as $k: $v) foreach ($a as $j: $w) if ($v ~ $w == $x) return [$k, $j]; return null }
 fn words($n) { $c = []; $w = ["a", "bb", "abcdefgh", "abcdefghi", "abcdefghj", "10", "1e1"]; $s = 0; for ($i = 0; $i < $n; $i++) { $k = $w[$i % 7]; $c[$k] += 1; if ($k == "abcdefghi") $s++; if ($k === "10") $s += 10; if ($k == "1e1") $s += 100 } return [$c, $s] }
 fn compare($s, $n) { $r = 0; for ($i = 0; $i < $n; $i++) { if ($s == "abc") $r += 1; if ($s != "abd") $r += 2; if ($s === "10") $r += 4; if ($s == "1e1") $r += 8; if ($s !== "abcdefghij") $r += 16 } return $r }
 fn deep($n, $a) { if ($n == 0) throw error("Deep", "x" ~ $a[0]); foreach ($a as $v) { $t = "t" ~ $n ~ $v; deep($n - 1, [$t]) } return 1 }
@@ -46,7 +46,7 @@ echo json([between($wide, 90), table(100), table(300), inside(["a", "b", "c", "d
 foreach (["abc", "ab" ~ "d", "10", "1" ~ "0", "", "abcdefghij", "abcdefghi" ~ "j", "abcdefghik", 10] as $s) echo compare($s, 200), " "
 try { deep(40, ["q"]) } catch (Deep $e) { echo $e["message"], "\n" }
 echo json(many(100)), count(many(50000)), "\n"
-$h = []; for ($i = 0; $i < 3000; $i++) { $h[$i * 4096] = $i; $h[-$i * 65536] = $i; $h["k" ~ $i] = $i } for ($i = 0; $i < 3000; $i += 2) unset($h[$i * 4096]); $s = 0; foreach ($h as $k => $v) $s += $v; echo count($h), " ", $s, " ", $h[4096], json($h[8192]), "\n"
+$h = []; for ($i = 0; $i < 3000; $i++) { $h[$i * 4096] = $i; $h[-$i * 65536] = $i; $h["k" ~ $i] = $i } for ($i = 0; $i < 3000; $i += 2) unset($h[$i * 4096]); $s = 0; foreach ($h as $k: $v) $s += $v; echo count($h), " ", $s, " ", $h[4096], json($h[8192]), "\n"
 // The second index is computed where the first one was; the inner array is sometimes missing, or not numbers.
 fn again($m, $n) { $s = 0; for ($i = 0; $i < $n; $i++) $s += $m[$i % 32][$i % 3]; return $s }
 fn thrice($m, $n) { $s = 0; for ($i = 0; $i < $n; $i++) { $j = $i % 4; $s += $m[$j][$i % 3 + 1][$i & 1] + $m[$i & 3][$j][1] } return $s }

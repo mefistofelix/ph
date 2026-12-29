@@ -3,7 +3,7 @@ memdef In { double x; int y; }
 memdef Rec { int a; In in; float w[3]; }
 fn records($n, $other = false) {
     $l = []
-    for ($i = 0; $i < $n; $i++) $l[] = $other && $i % 2 ? ["v" => $i, "pos" => ["y" => 1, "x" => 2], "x" => 1] : ["x" => $i, "v" => 1.5, "pos" => ["x" => 0, "y" => $i]]
+    for ($i = 0; $i < $n; $i++) $l[] = $other && $i % 2 ? ["v": $i, "pos": ["y": 1, "x": 2], "x": 1] : ["x": $i, "v": 1.5, "pos": ["x": 0, "y": $i]]
     return $l
 }
 fn deep($l, $n) { for ($r = 0; $r < 100; $r++) for ($i = 0; $i < $n; $i++) { $l[$i].pos.x += $l[$i].v; $l[$i].pos.y -= $l[$i].x; $l[$i].x = $l[$i].pos.x } return $l }

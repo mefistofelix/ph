@@ -85,6 +85,25 @@ API int many(int n, ...);
 API int with_callback(Callback f, void *data);
 API int absent(int x);
 
+// for back.ph: C calls ph
+typedef struct { int kind; Point at; const char *name; } Event;
+typedef struct Handlers { void (*event)(void *data, const Event *e); int (*ask)(int x); void *data; } Handlers;
+typedef int Compare(const void *a, const void *b);
+API void sort(void *base, size_t n, size_t size, Compare *f);
+API double apply(double (*f)(int8_t a, double b, float c, const char *d, bool e, int64_t f, uint8_t g, double h, int i, float j, double k, short l), int n);
+API Point turn(Point (*f)(Point p, Vec v, Rgba c, Mixed m), Point p);
+API Big grow(Big (*f)(Big b, int n), Big b);
+API float halve(float (*f)(float x), float x);
+API void on_event(const Handlers *h); // keeps them
+API int emit(int kind);              // calls them
+API void any_way(void (*f)(Unknown *x, int n)); // we cannot tell how it is called
+API void later(int ms, int value, void (*done)(int value));                // from a thread of its own
+API void say_later(int ms, const char *text, void (*done)(const char *text)); // the same, and waits: the text is gone when it returns
+API void survey(int n, int (*ask)(int i), void (*done)(long long total));
+API int slow(int ms, int x);
+API int slow_out(int ms, int *out, char *text);
+API int slow_ask(int (*ask)(int x), int x);
+
 #ifdef __cplusplus
 }
 #endif

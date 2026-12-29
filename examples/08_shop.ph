@@ -12,7 +12,7 @@ fn Cart.add($product, $qty = 1) {                         // writes $this: the c
     if ($qty < 1) throw error("CartError", "quantity must be positive")
     $id = $product.id
     if (isset($this.lines[$id])) $this.lines[$id].qty += $qty
-    else $this.lines[$id] = ["product" => $product, "qty" => $qty]
+    else $this.lines[$id] = ["product": $product, "qty": $qty]
 }
 fn Cart.total() => array_reduce($this.lines ?? [], fn($sum, $l) => $sum + $l.product.price * $l.qty, 0)
 fn Cart.text() {
@@ -29,8 +29,8 @@ fn checkout(ref $cart) {
     return count($orders)
 }
 
-$book: Product = ["id" => "b1", "name" => "Book", "price" => 12.5]
-$pen: Product = ["id" => "p1", "name" => "Pen", "price" => 2]
+$book: Product = ["id": "b1", "name": "Book", "price": 12.5]
+$pen: Product = ["id": "p1", "name": "Pen", "price": 2]
 
 $cart: Cart = []
 $cart.add($book)

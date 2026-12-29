@@ -3,7 +3,7 @@ fn card($user) { ?>
   <li><?= html($user["name"]) ?></li>
 <? }
 
-$users = [["name" => "Ada"], ["name" => "<Bob>"]];
+$users = [["name": "Ada"], ["name": "<Bob>"]];
 ob_start();
 foreach ($users as $u) card($u);
 $list = ob_get_clean();

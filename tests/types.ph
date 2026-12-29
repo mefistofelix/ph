@@ -8,7 +8,7 @@ typedef A: B, C
 fn B.who() => "B"
 fn C.who() => "C"
 fn C.only() => "only C, " ~ $this.who()
-$a: A = ["n" => 1]
+$a: A = ["n": 1]
 echo $a.who(), " ", $a.only(), " ", $a is C ? "is C" : "not C", " ", $a is Array ? "array" : "-", " ", B.who($a), "\n"
 
 // a method that writes gives the value back, everywhere it can be stored
@@ -16,13 +16,13 @@ fn A.inc($by = 1) { $this.n += $by; return $this.n }
 fn A.fail_after() { $this.n = 100; throw error("Oops", "after") }
 fn A.both(ref $other) { $this.n++; $other.n++; return $this.n + $other.n }
 $copy = $a
-$list = ["k" => [$a, $a]]; $shared = $list
+$list = ["k": [$a, $a]]; $shared = $list
 $list.k[1].inc(5); $a.inc(); $a.inc(10)
 echo $a.n, $copy.n, " ", json($list), json($shared), "\n"
 try { $list.k[0].fail_after() } catch (Oops $e) { echo $e.message, " ", json($list), "\n" }
 $b = $a
 echo $a.both(ref $list.k[0]), " ", $a.n, " ", $list.k[0].n, " ", $b.n, "\n"
-echo A(["n" => 7]).inc(), " ", type($list.k[1]), "\n"
+echo A(["n": 7]).inc(), " ", type($list.k[1]), "\n"
 
 // ref: nested calls, errors, wrong use, dynamic functions
 fn push(ref $l, $x) { $l[] = $x; return count($l) }
@@ -50,7 +50,7 @@ push(ref $log.y, 9); echo json($log), "\n"
 // layouts
 memdef In { short a, b; }
 memdef Out { char c; In in[2]; any v; double d; union { uint32_t u; uint8_t bytes[4]; }; int (*cb)(void *, int); }
-$o: Out = ["in" => [[1, 2], ["b" => 4]], "v" => ["list" => [1]], "d" => "2.5"]
+$o: Out = ["in": [[1, 2], ["b": 4]], "v": ["list": [1]], "d": "2.5"]
 $p = $o
 $o.v.list[] = 2; $o.in[1].a = -7; $o.u = 0x01020304; $o.in[0].b += 40; $o.v.list[0] ~= "!"
 echo json($o), "\n", json($p), "\n"
@@ -59,12 +59,12 @@ unset($o.v, $o.in[0].a); echo json($o.v), json($o.in), "\n"
 $in = $o.in[1]; $in.b = 9; echo $o.in[1].b, $in.b, " ", type($in), "\n"
 $in.extra.deep = 1; $keep = $in; $in.extra.deep = 2; echo json($keep), json($in), "\n"
 try { $o.in[0] = $in } catch (Error $e) { echo $e.message, "\n" }
-$x: In = [5, 6]; $x = ["b" => 1]; echo json($x)
-foreach (["text", ["a" => 40000], [1, 2, "q" => 1]] as $bad) try { $x = $bad } catch (Error $e) { echo " ", $e.message }
+$x: In = [5, 6]; $x = ["b": 1]; echo json($x)
+foreach (["text", ["a": 40000], [1, 2, "q": 1]] as $bad) try { $x = $bad } catch (Error $e) { echo " ", $e.message }
 echo " ", json($x), "\n"
-foreach ($x as $k => $v) echo $k, "=", $v, " "
+foreach ($x as $k: $v) echo $k, "=", $v, " "
 fn area($s: In) => $s.a * $s.b
 fn grow(ref $s: In) { $s.a++; $s.b++ }
-$plain = ["b" => 3, "a" => 2]; echo area($plain), area([4, 5]); grow(ref $x); echo json($x), "\n"
+$plain = ["b": 3, "a": 2]; echo area($plain), area([4, 5]); grow(ref $x); echo json($x), "\n"
 memdef Plain { double x; }
 $lay: Plain = [1]; ob_start(); try { $lay.nope() } catch (Error $e) { $m = $e.message } ob_get_clean(); echo $m, "\n"

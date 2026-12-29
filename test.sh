@@ -10,7 +10,7 @@ check() { # expected, command...
 }
 zig=${ZIG:-$(echo tools/zig-*/zig)}
 case "$(uname -s)" in MINGW*|MSYS*) so=dll ;; Darwin) so=dylib ;; *) so=so ;; esac
-"$zig" cc -shared -fPIC -O1 tests/ffi.c -o build/ffi.$so # the C library that tests/ffi.ph calls
+"$zig" cc -shared -fPIC -O1 tests/ffi.c -o build/ffi.$so -lpthread # the C library that tests/ffi.ph calls
 native() { ./build.sh "$2" "build/$3$4" $4 > "build/$3$4.log" 2>&1 && check "$1" "build/$3$4" || { cat "build/$3$4.log"; touch build/failed; }; }
 slot() { while (( $(jobs -rp | wc -l) >= 8 )); do wait -n; done; }
 rm -f build/failed

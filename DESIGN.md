@@ -112,9 +112,10 @@ overflows becomes a float. Two rules are ours:
 **Arrays [done]**: one type, list and hash together, ordered, copy-on-write. Missing paths read as `null`; missing
 levels appear when written. Writing into a scalar is an error. A variable that is never assigned is a parse error.
 
-**Syntax [done unless noted]**: `$x`, `.`, `~`, `??`, `foreach … as`, `fn` for every function, `=>` bodies, destructuring,
+**Syntax [done unless noted]**: `$x`, `.`, `~`, `??`, `["x": 1, "y": 2]`, `foreach ($a as $k: $v)`, `fn` for every function, `=>` bodies, destructuring,
 `<? ?>` and `<?= ?>`, optional `;`. Closures copy the outer variables they use. Differences from PHP to know about:
 
+- a key is followed by `:`, in an array and in `foreach`. `=>` is only for the body of a function, so `["f": fn($x) => $x + 1]` has one meaning for each sign;
 - in a string, `$x` inserts only the variable; paths need braces: `"{$x["a"]}"`;
 - named functions are declared at file level;
 - `foreach` always sees the array as it was at the start.
@@ -148,7 +149,7 @@ There are no classes. Four words, each with one job; none requires the others.
 memdef XY { double x, y; }        // as in C, a layout comes before the layouts and the typedefs that use it
 typedef Vec2 = XY: Printable
 fn Vec2.len() => ($this.x ** 2 + $this.y ** 2) ** 0.5
-$v: Vec2 = ["x" => 3, "y" => 4]
+$v: Vec2 = ["x": 3, "y": 4]
 ```
 
 1. `.` reads fields and calls methods: `$u.name` is `$u["name"]`. `~` concatenates.
@@ -200,12 +201,14 @@ progress.
 What waits suspends only its coroutine; there is no `async`/`await`. Coroutines switch only where one waits, so code between two waits is atomic. Everything runs on one thread.
 
 ```php
-$t = spawn load($url)                   // runs until it waits, then who made it goes on. $t is a task
+$t = runco load($url)                   // runs until it waits, then who made it goes on. $t is a task
 $t.wait()                               // its value, or its error; $t.wait(5) throws TimeoutError after 5 seconds. $t() is $t.wait()
 $t.cancel()                             // throws Cancelled where it waits
-spawn fn() { ... }                      // also a function on the spot
-spawn load($url) with $globals          // with globals of its own
-spawn detached log($text)               // nobody waits for it
+runco fn() { ... }                      // also a function on the spot
+runco load($url) with $globals          // with globals of its own
+runco detached log($text)               // nobody waits for it
+$n = runth $c.compress($data)           // a C function, on another thread: only this coroutine waits. Gives its value
+$t = runco runth $c.compress($data)     // both: a task, while we go on
 sleep(0.1)
 $x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls $done(value)
 ```
@@ -222,9 +225,12 @@ $x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls
 **How it is made.** A task is something that will end with a value. A coroutine is a task with a stack; a promise, what `suspend` waits for, is a task without one. No C function of ph calls ph code
 (section 2), so to change coroutine it is enough to change the stack, the registers and the instruction: `call` already allows it, for errors and for a stack that grows. It is the same
 in the three forms, and compiled code did not change. No Boost, no assembly, nothing for each system. A coroutine takes 6 KB, and its stack grows. Making one and waiting for its value takes
-about 250 ns, a turn of `sleep(0)` through the loop 280 ns.
+about 220 ns, a turn of `sleep(0)` through the loop 280 ns.
 
-**A callback is a coroutine.** When C calls ph (`ph_callback`), the function runs at once on a stack of its own. If it waits, C gets null and it goes on later.
+**A callback is a coroutine.** When C calls ph (section 10, or `ph_callback` from C), the function runs at once on a stack of its own. If it waits, C gets null and it goes on later.
+
+**`runco` and `runth`** are the same kind of word, before a call, and say where it runs: in a coroutine, on a thread. `runco` gives a task, because its purpose is to go on meanwhile; `runth` gives the value,
+like any function that waits, so `ref` arguments work. It is only for functions of C: ph code never leaves the main thread. A list of threads (at most 64) starts when it is needed, and `ph_work` gives it to libraries.
 
 Left for later: channels, `parallel`.
 
@@ -306,7 +312,7 @@ bool ph_add(ph, (PhLoop){.fd, .step, .wait, .x});           // something else th
 | `step` | goes on without waiting, and says after how many seconds it wants to be called again | libuv, curl, a game, a library that wants to be called now and then |
 | `wait` | sleeps in the loop of a GUI, for its events and for our descriptors | a GUI. `ph_new` puts the one of the terminal, and a GUI takes its place |
 
-In ph it is `loop.add(["fd" => $fd, "step" => fn() => ..., "wait" => fn($fds) => ...])`: a window of Windows was driven this way, with nothing written in C.
+In ph it is `loop.add(["fd": $fd, "step": fn() => ..., "wait": fn($fds) => ...])`: a window of Windows was driven this way, with nothing written in C.
 From the terminal and with a GUI, on every system, the program is the same and the loop is the same: only the function in `wait` changes. ph does not know libuv, that is added like the others.
 
 | | What wakes us | `wait` of the terminal | `wait` of a GUI |
@@ -340,7 +346,7 @@ Things to know about the systems:
 | On Windows sockets are watched with AFD (it is inside `uv_poll`) | It says "ready", also for a socket that belongs to another library | `ProcessSocketNotifications`: only sockets, only recent Windows. For any other handle, the handle itself is waited on |
 | One queue for all, with `ph_done` | A program uses many libraries at once, each with its own way: who takes from the queue does not know who rang | `uv_async_send` alone: it carries no value, and joins calls (of 100,000 the loop saw 4,297 on Windows, 124 on Linux). A handle for each wait: 340 µs with 50,000 waiting on Linux, against 44 |
 | Descriptors **and** callbacks | With a descriptor the kernel wakes us, with no thread; a callback is the general case, because most libraries show no descriptor. Both end in the queue | Only one of the two |
-| A synchronous call stops everybody | `MessageBox`, a file dialog, any C function that returns only when it is over: one uses the asynchronous form, or `blocking` | A trick for each kind of dialog |
+| A synchronous call stops everybody | `MessageBox`, a file dialog, any C function that returns only when it is over: one uses the asynchronous form, or `runth` | A trick for each kind of dialog |
 
 **In reserve: a macro on the one place where libuv waits.** libuv sleeps in a single call on each system, so when it is compiled that call can be given another name, and it is our function that waits,
 for libuv and for all the rest:
@@ -381,21 +387,21 @@ with each new version.
 |---|---|---|
 | has a loop, and shows its descriptor | the kernel | libuv, any epoll or kqueue |
 | has no loop: it says which sockets to look at, and when to call it | the kernel: its sockets go in `uv_poll` | curl (`curl_multi_socket_action`), libpq, c-ares |
-| has threads of its own, or blocks | `ph_done`, from its callback or at the end of a `blocking` call | tokio, Turso, audio |
+| has threads of its own, or blocks | `ph_done`, from its callback or at the end of a `runth` | tokio, Turso, audio |
 | never tells | `ph_done`, from a thread of the pool that calls it every few ms | few, and old |
 
-**A callback of ours, given to any library [proposed].** The function that C receives is always the same, and does one of three things:
+**A function of ph, given to any library [done, section 10].** It depends on who calls it:
 
 | Who calls it | What it does |
 |---|---|
-| the main thread, during a call of ours (`qsort`) | runs the ph function at once; it cannot suspend |
-| another thread, and nobody wants a result | copies the arguments, `ph_done`, returns. No ph code on that thread |
-| another thread, and the library wants a result, or passes a pointer that is only good now | the same, then that thread waits for the answer of the main one |
+| the main thread, during a call of ours (`qsort`) | it runs at once. If it waits, C gets null and it goes on later |
+| another thread, and nobody wants a result | its arguments go in the queue of `ph_done`, and that thread goes on. No ph code runs there |
+| another thread, and the library wants a result, or passes a pointer that is only good now | the same, then that thread waits for the main one |
 
-**Threads only for what blocks**: a call with `blocking`, a library that never tells, and the ones of libuv for files and DNS. They start when they are first used, and never run ph code. A library that
+**Threads only for what blocks**: a call with `runth`, a library that never tells, and the ones of libuv for files and DNS. They start when they are first used, and never run ph code. A library that
 wants all its calls from the same thread gets one for itself.
 
-**It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `blocking`.
+**It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `runth`.
 
 ### Rules
 
@@ -454,8 +460,46 @@ if ($s.sqlite3_step($q) == Sql.SQLITE_ROW) echo $s.sqlite3_column_text($q, 1)
   types are built in. A declaration it cannot read is skipped, and using what it defines is an error: never a wrong layout.
 - An executable contains the headers it read, and reads them again for the machine it runs on.
 
-Not written yet: C calling ph (callbacks), bit fields, `long double`, reading a struct at an address, structs by value on
-ARM64, `blocking` calls on a thread pool.
+### C calls ph [done]
+
+```php
+$c.qsort(ref $list, 5, 4, fn($a, $b) => cget($a, "int") - cget($b, "int"))   // a function where C wants one
+$c.on_event(["event": fn($data, $e) { ... }, "data": null])                  // or in a struct
+$x = suspend(fn($done) => $c.fetch($url, $done))                             // $done too
+cget($at, C.Event); cput($at, [1, 2], C.Point); cstr($at, $length)           // what is at an address
+```
+
+1. **C may always call back**: nothing to declare on the call. A compiled loop writes what others can see before each call to C, and forgets afterwards what they can change.
+2. **Nothing to close.** A function is good until the program ends, and giving the same one again (same code, same captured values) takes no more room. One that holds the `$done` of a `suspend` goes when
+   that has been called. At most 1024 different ones at once, then an error that says so: a function that captures something new each time, given for ever, gets there. What changes goes in `$globals`: it runs
+   with those of who gave it, and when that coroutine is over its place is taken by the next one that gives the same function, so a server does not run out.
+3. **From another thread** it goes to the main one, and runs there in its turn. That thread waits only if C wants a result, or gives an address, that may be good only until the function returns.
+4. An error goes to the coroutine that called C, as soon as C returns, and C gets zero. If nobody did it is printed.
+
+Arguments and results convert as in calls, structs by value too. `const char *` becomes text, any other pointer an address. A function with fewer parameters than C gives is fine; one with more is an error.
+
+| | Declares it | Ends | Other threads |
+|---|---|---|---|
+| **ph** | no | by itself, or with the program | by itself |
+| LuaJIT | compiled calls that call back crash, unless the JIT is off there | `cb:free()`; 500 to 1000 | no |
+| Deno | no, any more | `close()` | the thread waits |
+| Bun | `threadsafe: true` | `close()` | the result is not guaranteed |
+| Node (`node:ffi`, experimental) | no | by hand | no |
+| PHP | no | leaks until the request ends | no |
+
+**How it is made.** 1024 small pieces of code are in the executable, each knows only its number: 16 bytes each, no code is made while running (iOS forbids it). They end in the only assembly of ph, 15 lines for
+x86-64 and 10 for ARM64, which puts the registers in memory in the order of `Regs`; the rest is in C and uses the same rules as a call (`c_next`, `c_places`). When C calls back from a compiled loop, that one
+still needs what it left at the beginning of `Vm`: `inside` puts it away, `outside` back. A loop that calls C pays 0.1 to 0.5 ns more per call; a callback takes about 180 ns, almost all to make its coroutine;
+a call with `runth` 9 µs.
+
+Once C has a function of ph, a program in which all wait gets no error any more: C could still call it.
+
+**Tried**: `tests/back.ph`, in the three forms, on Windows and Linux: 12 mixed arguments, structs by value of every kind, functions kept by C, called from its threads, in compiled loops that they change under their feet.
+935 random loops give the same results as the interpreter; with the rule of before, 5 of 120 did not. On ARM64 it is only compiled.
+
+**The libraries of the language are not used through FFI**: libuv, curl, Turso are compiled in, and bound in C with `ph_def`, `ph_ticket`, `ph_done`, `ph_callback`, `ph_work`. FFI is for those that a program adds.
+
+Not written yet: bit fields, `long double`, structs by value on ARM64.
 
 ## 11. Embedding and threads
 
@@ -491,9 +535,9 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`.
-4. Async (`04`): coroutines, `spawn`, `$globals`, `suspend`, the loop. **Done.** Then callbacks from C, `blocking`, libraries (libuv, curl), HTTP client and server (`05`), channels.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** Then libraries (libuv, curl), HTTP client and server (`05`), channels.
 5. Version table, watcher, reload (`05`).
-6. FFI (`06`, first version done): callbacks. Embedding.
+6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).
 8. Mobile, optional modules, snapshots.
 

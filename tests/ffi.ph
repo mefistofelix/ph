@@ -8,7 +8,7 @@ echo $c.flip(false) === true ? "true" : "?", " ", $c.next_color(C.RED), " ", $c.
 
 // structs by value, given as layouts or as arrays
 $p: C.Point = [1, 2]
-echo json($c.middle($p, ["x" => 3, "y" => 6])), json($c.scale(["x" => 1.5, "y" => -2], 2)), json($c.invert([1, 2, 3, 4])), json($c.mixed([7, 1.5, 2.25], 3)), json($c.big([[1, 2, 3, 4, 5]], 10)), $c.tight([1, 1000]), "\n"
+echo json($c.middle($p, ["x": 3, "y": 6])), json($c.scale(["x": 1.5, "y": -2], 2)), json($c.invert([1, 2, 3, 4])), json($c.mixed([7, 1.5, 2.25], 3)), json($c.big([[1, 2, 3, 4, 5]], 10)), $c.tight([1, 1000]), "\n"
 
 // pointers: const ones are only read, the others want ref
 typedef Spot = C.Point
@@ -29,7 +29,7 @@ echo $c.greet("you"), " ", $c.greet(null) === null ? "null" : "?", "\n"
 $room: C.Node = null
 $c.fill(ref $room.name, 16); echo $room.name, " ", strlen($room.name), "\n"
 try { $c.fill(ref $nothing, 9) } catch (Error $e) { echo $e.message, "\n" }
-$node: C.Node = ["value" => 5, "name" => "four"]
+$node: C.Node = ["value": 5, "name": "four"]
 echo $c.length($node), " ", json($node), "\n"
 $h = $c.hidden_new(42); $c.hidden_out(43, ref $other)
 echo $c.hidden_get($h), " ", $c.hidden_get($other), "\n"
@@ -40,7 +40,7 @@ for ($i = 0; $i < 1000; $i++) $t += $c.tiny($i) + $c.middle([$i, 0], [0, $i]).x
 echo $t, "\n"
 
 foreach ([fn() => $c.tiny(), fn() => $c.move($p, 1, 2), fn() => $c.move(null, "x", 2), fn() => $c.tiny(1e30), fn() => $c.tiny(ref $i),
-          fn() => $c.with_callback(fn() => 1, null), fn() => $c.length([1, 2, 3]), fn() => $c.absent(1), fn() => C.tiny(1), fn() => $c.scale("x", 1),
+          fn() => $c.length([1, 2, 3]), fn() => $c.absent(1), fn() => C.tiny(1), fn() => $c.scale("x", 1),
           fn() => lib("nowhere", C), fn() => lib("build/ffi", "int nothing(void);"), fn() => lib("build/ffi", "int f(Unknown *);"), fn() => $c.greet(1.5)] as $f)
     try { $f(); echo "no error\n" } catch (Error $e) { echo $e.message, "\n" }
 $i = 7

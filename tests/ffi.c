@@ -4,7 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 #define FFI_LIB
+typedef struct Unknown Unknown;
 #include "ffi.h"
 struct Hidden { int v; };
 int sum_ints(int8_t a, uint8_t b, int16_t c, uint16_t d, int e, unsigned f, long long g, int h) { return (int)(a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8); }
@@ -36,3 +39,30 @@ int8_t tiny(int x) { return (int8_t)x; }
 int tight(Tight t) { return t.c + t.i; }
 int many(int n, ...) { va_list a; va_start(a, n); double t = 0; for (int i = 0; i < n; i++) t += i & 1 ? va_arg(a, double) : va_arg(a, int); va_end(a); return (int)t; }
 int with_callback(Callback f, void *data) { return f(data, 1); }
+
+void sort(void *base, size_t n, size_t size, Compare *f) { qsort(base, n, size, f); }
+double apply(double (*f)(int8_t, double, float, const char *, bool, int64_t, uint8_t, double, int, float, double, short), int n) { double t = 0; for (int i = 0; i < n; i++) t += f((int8_t)-i, i / 2.0, 1.5f, "text", i & 1, -(1ll << 40), 200, 0.25, 7, 0.5f, 2.5, -3); return t; }
+Point turn(Point (*f)(Point, Vec, Rgba, Mixed), Point p) { return f(p, (Vec){1.5f, 2.5f}, (Rgba){1, 2, 3, 4}, (Mixed){7, 0.5f, 8.25}); }
+Big grow(Big (*f)(Big, int), Big b) { return f(b, 3); }
+float halve(float (*f)(float), float x) { return f(x); }
+static Handlers handlers;
+void on_event(const Handlers *h) { handlers = *h; }
+int emit(int kind) { Event e = {kind, {kind, kind / 2.0}, "event"}; if (handlers.event) handlers.event(handlers.data, &e); return handlers.ask ? handlers.ask(kind) : -1; }
+void any_way(void (*f)(Unknown *, int)) { f(NULL, 1); }
+typedef struct { int ms, n; char text[40]; void (*done)(int); void (*say)(const char *); int (*ask)(int); void (*total)(long long); } Job;
+static void *job(void *x) {
+    Job j = *(Job *)x;
+    free(x);
+    usleep((useconds_t)j.ms * 1000);
+    if (j.done) j.done(j.n);
+    if (j.say) { j.say(j.text); memset(j.text, '?', sizeof j.text); }
+    if (j.ask) { long long t = 0; for (int i = 0; i < j.n; i++) t += j.ask(i); j.total(t); }
+    return NULL;
+}
+static void start(Job j) { Job *x = malloc(sizeof j); *x = j; pthread_t t; pthread_create(&t, NULL, job, x); pthread_detach(t); }
+void later(int ms, int value, void (*done)(int)) { start((Job){.ms = ms, .n = value, .done = done}); }
+void say_later(int ms, const char *text, void (*done)(const char *)) { Job j = {.ms = ms, .say = done}; snprintf(j.text, sizeof j.text, "%s", text); start(j); }
+void survey(int n, int (*ask)(int), void (*done)(long long)) { start((Job){.n = n, .ask = ask, .total = done}); }
+int slow(int ms, int x) { usleep((useconds_t)ms * 1000); return x * 2; }
+int slow_out(int ms, int *out, char *text) { usleep((useconds_t)ms * 1000); *out = ms; strcpy(text, "out"); return 1; }
+int slow_ask(int (*ask)(int), int x) { return ask(x) + ask(x + 1); }

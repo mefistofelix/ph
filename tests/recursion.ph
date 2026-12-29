@@ -5,7 +5,7 @@ fn ack($m, $n) { if ($m == 0) return $n + 1; if ($n == 0) return ack($m - 1, 1);
 fn fact($n) { return $n < 2 ? 1 : $n * fact($n - 1) } // becomes a float at 21
 fn sum($n) { if ($n == 0) return 0; return $n + sum($n - 1) }
 fn deep($n, $at) { if ($n == $at) throw new_error($n); if ($n == 0) return 0; return 1 + deep($n - 1, $at) }
-fn new_error($n) => ["type" => "Error", "message" => "at " ~ $n]
+fn new_error($n) => ["type": "Error", "message": "at " ~ $n]
 fn say($n) { if ($n == 3) echo "[three]"; if ($n <= 0) return 0; return say($n - 1) + say($n - 3) + 1 }
 fn turns($n) { if ($n == 0) return 1; if ($n == 5) return 0.5; return turns($n - 1) * 2 } // int or float
 fn tree($d) { $s = 1; for ($i = 0; $i < 3; $i++) if ($d > 0) $s += tree($d - 1); return $s }

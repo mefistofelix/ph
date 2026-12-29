@@ -7,11 +7,11 @@ echo deep(100000), "\n"
 // arithmetic
 echo 9223372036854775807 + 1, " ", 7 / 2, " ", 6 / 2, " ", 7 % 3, " ", -7 % 3, " ", 2 ** 10, " ", 2 ** -1, " ", -2 ** 2, "\n"
 echo 0.1 + 0.2, " ", 1.0, " ", 1e100, " ", 0xff, " ", 1_000, " ", 5 & 3, " ", 5 | 3, " ", 1 << 4, "\n"
-echo 1 <=> 2, " ", "a" <=> "b", " ", [1, 2] == [1, 2] ? "eq" : "ne", " ", [1, 2] === [2 => 1] ? "eq" : "ne", "\n"
+echo 1 <=> 2, " ", "a" <=> "b", " ", [1, 2] == [1, 2] ? "eq" : "ne", " ", [1, 2] === [2: 1] ? "eq" : "ne", "\n"
 echo "10" == "1e1" ? "y" : "n", "abc" == 0 ? "y" : "n", null == false ? "y" : "n", "" == null ? "y" : "n", null === false ? "y" : "n", "\n"
 
 // nested copy-on-write
-$a = ["x" => ["y" => [1, 2]]]
+$a = ["x": ["y": [1, 2]]]
 $b = $a
 $b["x"]["y"][] = 3
 $c = $b["x"]
@@ -24,7 +24,7 @@ unset($m["a"]["b"], $m["zz"]["q"])
 echo json($m), " ", isset($m["a"]["s"]) ? 1 : 0, isset($m["a"]["b"]["c"]) ? 1 : 0, empty($m["q"]) ? 1 : 0, "\n"
 
 // order, keys, deletions
-$k = ["1" => "a", "01" => "b", 1.7 => "c", true => "d", null => "e", -5 => "f"]
+$k = ["1": "a", "01": "b", 1.7: "c", true: "d", null: "e", -5: "f"]
 $k[] = "g"
 echo json($k), "\n"
 $l = [1, 2, 3, 4]; unset($l[1]); $l[] = 5; $l[1] = "x"
@@ -37,10 +37,10 @@ echo count($big), " ", $sum, " ", $big["k990"], " ", $big["k991"] ?? "-", "\n"
 
 // foreach sees the initial version
 $f = [1, 2, 3]
-foreach ($f as $i => $v) { $f[] = $v * 10; if ($v == 2) continue; echo $i, "=", $v, " " }
+foreach ($f as $i: $v) { $f[] = $v * 10; if ($v == 2) continue; echo $i, "=", $v, " " }
 echo json($f), "\n"
-foreach (["p" => [1, [2, 3]], "q" => [4, [5, 6]]] as $n => [$x, [$y, $z]]) { if ($n == "z") break; echo $n, $x + $y + $z, " " }
-["b" => $x, "a" => $y] = ["a" => 1, "b" => 2]; [$x, $y] = [$y, $x]
+foreach (["p": [1, [2, 3]], "q": [4, [5, 6]]] as $n: [$x, [$y, $z]]) { if ($n == "z") break; echo $n, $x + $y + $z, " " }
+["b": $x, "a": $y] = ["a": 1, "b": 2]; [$x, $y] = [$y, $x]
 echo $x, $y, "\n"
 
 // closures: copied by value
@@ -52,7 +52,7 @@ echo $add(1), " ", $count(), " ", $count(1), " ", $count(1, 1), " ", (fn($a) => 
 echo json(array_map(fn($x) => $x * $x, [1, 2, 3])), json(array_filter([1, 2, 3, 4], fn($x) => $x % 2 == 0)), array_reduce([1, 2, 3], fn($a, $b) => $a + $b), "\n"
 
 // errors
-fn risky($n) { foreach ([1, 2, 3] as $v) { $tmp = ["a" => "t{$v}"]; if ($v == $n) throw error("Mine", "case {$tmp["a"]}") } return "ok" }
+fn risky($n) { foreach ([1, 2, 3] as $v) { $tmp = ["a": "t{$v}"]; if ($v == $n) throw error("Mine", "case {$tmp["a"]}") } return "ok" }
 foreach ([2, 9] as $n) {
     try { echo risky($n), "\n" } catch (TypeError $e) { echo "no" } catch (Mine $e) { echo $e["message"], " line ", $e["line"], "\n" }
 }

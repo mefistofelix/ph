@@ -7,8 +7,8 @@ typedef Post                                         // not Blog.Post: the two d
 fn Blog.Post.link() => "/post/{$this.id}"            // a method added from outside
 fn Post.title() => "mine"
 
-Blog.publish(["id" => 1, "title" => "First <post>", "at" => [45.0, 9.0]])
-Blog.publish(["id" => 2, "title" => "Second", "at" => ["lat" => 41.9, "lon" => 12.5]])
+Blog.publish(["id": 1, "title": "First <post>", "at": [45.0, 9.0]])
+Blog.publish(["id": 2, "title": "Second", "at": ["lat": 41.9, "lon": 12.5]])
 
 $title = "Posts"
 include "10_site/page.phtml"

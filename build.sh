@@ -22,7 +22,7 @@ common="-std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame
 warn="-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers"
 if [[ $# -ge 2 ]]; then
   "out/ph$exe" build ${3:-} "$1" "$2.c"
-  "$ZIG" cc $common -fno-vectorize -fno-slp-vectorize ${CFLAGS:-} -DPH_AOT -ffp-contract=off -I. "$2.c" src/ph.c -o "$2$exe" -lm
+  "$ZIG" cc $common -fno-vectorize -fno-slp-vectorize ${CFLAGS:-} -DPH_AOT -ffp-contract=off -I. "$2.c" src/ph.c -o "$2$exe" -lm -lpthread
   exit
 fi
 jit=; win=; [[ $os == windows ]] && win=-DPH_WIN
@@ -37,4 +37,4 @@ if [[ $arch == x86_64 ]]; then # the stencils: the same ph.c compiled on its own
   wait $first $!
   jit=-DPH_JIT
 fi
-"$ZIG" cc $common $warn ${CFLAGS:-} $jit src/ph.c -o "out/ph$exe" -lm
+"$ZIG" cc $common $warn ${CFLAGS:-} $jit src/ph.c -o "out/ph$exe" -lm -lpthread

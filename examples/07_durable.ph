@@ -3,8 +3,8 @@ durable fn checkout($order) {
     $payment = step "payment" {
         // key stable across attempts: avoids charging twice
         http.post("https://pay.example.com/charge", json: [
-            "amount" => $order["total"],
-            "idempotency_key" => step_key(),
+            "amount": $order["total"],
+            "idempotency_key": step_key(),
         ]).json();
     };
     step "receipt" { mail.send($order["email"], "Receipt {$payment["id"]}"); };
@@ -13,4 +13,4 @@ durable fn checkout($order) {
 }
 
 // The id makes starting idempotent as well: two calls, one job.
-start checkout(["id" => 42, "total" => 1990, "email" => "a@example.com"], id: "order-42");
+start checkout(["id": 42, "total": 1990, "email": "a@example.com"], id: "order-42");
