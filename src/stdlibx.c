@@ -10,6 +10,7 @@
 #include "curl/curl.h"
 #include "zlib.h"
 #include "llhttp.h"
+#include "yaml.h"
 
 struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; }; // what each VM has
 static struct Stdx *stdx_of(Vm *vm) { struct Std *s = std_of(vm); if (!s->x) s->x = keep(vm, sizeof *s->x); return s->x; }
@@ -1953,6 +1954,226 @@ STD(ws_close) { WS; ws_bye(vm, w, (int)v[1].i, v[2].s->s, v[2].s->len); return N
 STD(ws_binary) { WS; return BOOL(w->binary); }
 STD(ws_closed) { WS; if (!w->over) return NIL; Arr *a = arr_new(vm); arr_push(vm, a, INT(w->code)); arr_push(vm, a, copy(w->reason)); return ARR(a); }
 
+// ---- YAML, by libyaml: the rules of the extension of PHP, that are those of YAML 1.1
+
+typedef struct Yaml { Vm *vm; yaml_parser_t p; yaml_event_t e; Arr *names; int depth; bool wrong; } Yaml; // names: the anchors
+
+static bool yaml_is(const char *s, size_t n, const char *words) { // words: " one two "
+    for (const char *w = words; w[1]; w = strchr(w + 1, ' ')) if (!strncmp(w + 1, s, n) && w[n + 1] == ' ') return !memchr(s, ' ', n);
+    return false;
+}
+static Value yaml_number(const char *s, const char *e) { // undef: it is not one
+    const Value no = {.t = T_UNDEF};
+    bool neg = *s == '-', dot = false, sixty = false;
+    const char *p = s + (neg || *s == '+');
+    size_t n = (size_t)(e - p);
+    if (n == 4 && yaml_is(p, 4, " .inf .Inf .INF ")) return FLT(neg ? -INFINITY : INFINITY);
+    if (n == 4 && p == s && yaml_is(p, 4, " .nan .NaN .NAN ")) return FLT(NAN);
+    int base = n < 2 || *p != '0' ? 10 : p[1] == 'b' ? 2 : p[1] == 'x' ? 16 : is_digit(p[1]) || p[1] == '_' ? 8 : 10;
+    char b[400];
+    if (!n || n >= sizeof b) return no;
+    if (base != 10) {
+        double d = 0; u64 i = 0; bool any = false;
+        for (p += base == 8 ? 1 : 2; p < e; p++) {
+            int k = *p == '_' ? 0 : *p >= 'A' && *p <= 'F' && base < 16 ? -1 : digit16(*p);
+            if (k < 0 || k >= base) return no;
+            if (*p != '_') { any = true; d = d * base + k; i = i * (u64)base + (u64)k; }
+        }
+        return !any ? no : i >> 63 || d >= 0x1p64 ? FLT(neg ? -d : d) : INT(neg ? -(i64)i : (i64)i);
+    }
+    double whole = 0;
+    size_t k = 1;
+    bool digit = false, apart = false;
+    b[0] = neg ? '-' : '+';
+    if (*p == '_' || *p == ',') return no;
+    for (; p < e; p++) {
+        if (is_digit(*p)) {
+            if (sixty && p[-1] == ':' && p + 1 < e && is_digit(p[1]) && *p > '5') return no; // 1:75
+            if (sixty && !dot && p[-1] != ':' && p[-2] != ':') return no; // 1:234
+            digit = true; b[k++] = *p;
+        } else if (*p == ':' && digit && !dot && !apart && p + 1 < e && is_digit(p[1])) { b[k] = 0; whole = (whole + strtod(b, NULL)) * 60; k = 1; sixty = true; }
+        else if (*p == '.' && !dot) { dot = true; b[k++] = '.'; }
+        else if ((*p == '_' || (*p == ',' && !dot)) && !sixty) apart = true;
+        else if ((*p == 'e' || *p == 'E') && dot && digit && !sixty && e - p > 2 && (p[1] == '+' || p[1] == '-') && strspn(p + 2, "0123456789") == (size_t)(e - p) - 2) { memcpy(b + k, p, (size_t)(e - p)); k += (size_t)(e - p); break; }
+        else return no;
+    }
+    if (!digit) return no;
+    b[k] = 0;
+    double d = whole + strtod(b, NULL);
+    errno = 0;
+    i64 i = strtoll(b, NULL, 10);
+    return dot || errno || fabs(whole) >= 0x1p62 ? FLT(d) : INT((i64)whole + i);
+}
+static Value yaml_plain(const char *s, size_t n) { // what a text without quotes is. undef: a text
+    if (!n || yaml_is(s, n, " ~ null Null NULL ")) return NIL;
+    if (yaml_is(s, n, " y Y yes Yes YES true True TRUE on On ON ")) return YES;
+    if (yaml_is(s, n, " n N no No NO false False FALSE off Off OFF ")) return NO;
+    return strchr("+-.0123456789", *s) ? yaml_number(s, s + n) : (Value){.t = T_UNDEF};
+}
+static Value yaml_wrong(Yaml *y, yaml_mark_t at, const char *what, const char *name) {
+    if (!y->wrong) io_wrong(y->vm, 0, "yaml_parse(): %s%s (line %u, column %u)", what, name, (u32)at.line + 1, (u32)at.column + 1);
+    y->wrong = true;
+    return NIL;
+}
+static bool yaml_next(Yaml *y) {
+    yaml_event_delete(&y->e);
+    if (yaml_parser_parse(&y->p, &y->e)) return true;
+    static const char *const kinds[] = {"unknown", "memory allocation", "reading", "scanning", "parsing"};
+    char b[400];
+    snprintf(b, sizeof b, "%s error: %s%s%s", kinds[y->p.error < 5 ? y->p.error : 0], y->p.problem ? y->p.problem : "", y->p.context ? " " : "", y->p.context ? y->p.context : "");
+    yaml_wrong(y, y->p.problem_mark, b, "");
+    return false;
+}
+static Value yaml_value(Yaml *y) { // the event that was read, and all that goes with it
+    Vm *vm = y->vm;
+    yaml_event_t *e = &y->e;
+    Value r = NIL;
+    if (e->type == YAML_ALIAS_EVENT) {
+        Value *v = arr_get(y->names, (char *)e->data.alias.anchor);
+        return v ? copy(*v) : yaml_wrong(y, e->start_mark, "there is no anchor ", (char *)e->data.alias.anchor);
+    }
+    bool list = e->type == YAML_SEQUENCE_START_EVENT;
+    char *anchor = (char *)(list ? e->data.sequence_start.anchor : e->type == YAML_SCALAR_EVENT ? e->data.scalar.anchor : e->data.mapping_start.anchor), name[256];
+    snprintf(name, sizeof name, "%s", anchor ? anchor : "");
+    if (e->type == YAML_SCALAR_EVENT) {
+        const char *s = (char *)e->data.scalar.value, *tag = e->data.scalar.tag ? (char *)e->data.scalar.tag : "";
+        size_t n = e->data.scalar.length;
+        bool bare = e->data.scalar.style == YAML_PLAIN_SCALAR_STYLE;
+        r = (Value){.t = T_UNDEF};
+        if (!*tag) { if (bare) r = yaml_plain(s, n); }
+        else if (!strcmp(tag, YAML_NULL_TAG)) r = NIL;
+        else if (!strcmp(tag, YAML_BOOL_TAG)) { if (!bare) r = BOOL(n > 1 || (n && *s != '0')); else if ((r = yaml_plain(s, n)).t != T_BOOL) r.t = T_UNDEF; }
+        else if (!strcmp(tag, YAML_INT_TAG) || !strcmp(tag, YAML_FLOAT_TAG)) {
+            r = yaml_number(s, s + n);
+            if (r.t == T_UNDEF) r = FLT(strtod(s, NULL));
+            if (!strcmp(tag, YAML_FLOAT_TAG)) r = FLT(dbl(r)); else if (r.t == T_FLT) r = INT(fabs(r.d) < 0x1p63 ? (i64)r.d : 0);
+        }
+        if (r.t == T_UNDEF) r = TXT(s, n);
+    } else {
+        Arr *a = arr_new(vm);
+        r = ARR(a);
+        if (++y->depth > 1000) yaml_wrong(y, e->start_mark, "too many levels", "");
+        while (!y->wrong && yaml_next(y) && y->e.type != (list ? YAML_SEQUENCE_END_EVENT : YAML_MAPPING_END_EVENT)) {
+            yaml_mark_t at = y->e.start_mark;
+            bool merge = !list && y->e.type == YAML_SCALAR_EVENT && y->e.data.scalar.style == YAML_PLAIN_SCALAR_STYLE && !strcmp((char *)y->e.data.scalar.value, "<<");
+            Value k = yaml_value(y), v = !list && !y->wrong && yaml_next(y) ? yaml_value(y) : NIL;
+            Str *t; i64 i;
+            if (y->wrong) {}
+            else if (list) { arr_push(vm, a, k); k = NIL; }
+            else if (merge && v.t == T_ARR) { // <<: the keys of another one, or of a list of them, that are not here
+                bool one = !v.a->count || val_at(v.a, 0)->t != T_ARR || key_at(v.a, 0).t == T_STR;
+                Arr *all = one ? NULL : v.a;
+                for (u32 j = 0; j < (one ? 1 : all->n); j++) {
+                    Value *from = one ? &v : val_at(all, j);
+                    if (from->t == T_ARR) EACH(from->a, m, x) if (!twin(from->a, m, a)) arr_keep(vm, a, from->a, m);
+                }
+            } else if (!key_norm(&k, &i, &t)) yaml_wrong(y, at, "a list cannot be a key", "");
+            else { set(vm, arr_slot(vm, a, i, t), v); v = NIL; }
+            drop(vm, k);
+            drop(vm, v);
+        }
+        y->depth--;
+    }
+    if (*name && !y->wrong) arr_put(vm, y->names, name, copy(r));
+    return r;
+}
+STD(_yaml_parse) { // $input, $pos: gives [value, number of documents]
+    Yaml y = {.vm = vm};
+    Arr *r = arr_new(vm), *all = arr_new(vm);
+    i64 docs = 0, pos = v[1].i;
+    Value one = NIL;
+    bool found = false;
+    yaml_parser_initialize(&y.p);
+    yaml_parser_set_input_string(&y.p, (u8 *)v->s->s, v->s->len);
+    y.names = arr_new(vm);
+    for (yaml_next(&y); !y.wrong && !found && yaml_next(&y) && y.e.type == YAML_DOCUMENT_START_EVENT && yaml_next(&y); ) {
+        Value x = yaml_value(&y);
+        if (y.wrong || !yaml_next(&y)) { drop(vm, x); break; } // its end
+        if (pos < 0) arr_push(vm, all, x); else if (docs == pos) { one = x; found = true; } else drop(vm, x);
+        docs++;
+        drop(vm, ARR(y.names));
+        y.names = arr_new(vm);
+    }
+    yaml_event_delete(&y.e);
+    yaml_parser_delete(&y.p);
+    drop(vm, ARR(y.names));
+    if (!y.wrong && !docs && pos <= 0) { found = true; if (pos < 0) { arr_push(vm, all, NIL); docs = 1; } } // nothing at all is a null
+    if (!y.wrong && pos > 0 && !found) y.wrong = !io_wrong(vm, 0, "yaml_parse(): there is no document %lld", (long long)pos).i;
+    arr_push(vm, r, y.wrong ? NO : pos < 0 ? copy(ARR(all)) : one);
+    drop(vm, ARR(all));
+    arr_push(vm, r, INT(docs));
+    return ARR(r);
+}
+typedef struct Emit { Vm *vm; yaml_emitter_t e; Str *out; const char *wrong; } Emit;
+static int yaml_out(void *p, u8 *b, size_t n) { Emit *m = p; m->out = str_add(m->vm, m->out, (char *)b, n); return 1; }
+static void yaml_say(Emit *m, yaml_event_t *e) { if (!yaml_emitter_emit(&m->e, e) && !m->wrong) m->wrong = m->e.problem ? m->e.problem : "out of memory"; }
+static void yaml_text(Emit *m, const char *s, size_t n, yaml_scalar_style_t style) {
+    yaml_event_t e;
+    if (yaml_scalar_event_initialize(&e, NULL, NULL, (u8 *)s, (int)n, 1, 1, style)) yaml_say(m, &e); else m->wrong = "a text is not valid UTF-8";
+}
+static bool yaml_date(Str *s) { // 2001-12-14, that others read as a date
+    static const char form[] = "dddd-dd-dd";
+    for (u32 i = 0; i < 10; i++) if (i >= s->len || (form[i] == 'd' ? !is_digit(s->s[i]) : s->s[i] != '-')) return false;
+    return s->len == 10 || strchr("Tt \t", s->s[10]);
+}
+static void yaml_put(Emit *m, Value *v, int depth) {
+    char b[40];
+    u32 n;
+    yaml_event_t e;
+    if (m->wrong) return;
+    if (depth > 900) { m->wrong = "too many levels"; return; }
+    switch (v->t) {
+    case T_NULL: yaml_text(m, "~", 1, YAML_PLAIN_SCALAR_STYLE); return;
+    case T_BOOL: yaml_text(m, v->i ? "true" : "false", v->i ? 4 : 5, YAML_PLAIN_SCALAR_STYLE); return;
+    case T_INT: yaml_text(m, b, (size_t)snprintf(b, sizeof b, "%lld", (long long)v->i), YAML_PLAIN_SCALAR_STYLE); return;
+    case T_FLT: { // so that it is read back as the same float
+        const char *t = isnan(v->d) ? ".nan" : v->d == INFINITY ? ".inf" : v->d == -INFINITY ? "-.inf" : NULL;
+        char d[44];
+        if (!t) { t = flt_text(v->d, b, &n); snprintf(d, sizeof d, "%.*s%s", (int)n, t, memchr(t, '.', n) ? "" : ".0"); t = d; }
+        yaml_text(m, t, strlen(t), YAML_PLAIN_SCALAR_STYLE);
+        return;
+    }
+    case T_STR: {
+        bool quote = yaml_plain(v->s->s, v->s->len).t != T_UNDEF || yaml_date(v->s);
+        yaml_text(m, v->s->s, v->s->len, quote ? YAML_DOUBLE_QUOTED_SCALAR_STYLE : memchr(v->s->s, '\n', v->s->len) ? YAML_LITERAL_SCALAR_STYLE : YAML_PLAIN_SCALAR_STYLE);
+        return;
+    }
+    case T_ARR: {
+        bool list = true;
+        i64 next = 0;
+        EACH(v->a, i, x) { Value k = key_at(v->a, i); list &= k.t == T_INT && k.i == next++; }
+        if (list) yaml_sequence_start_event_initialize(&e, NULL, NULL, 1, YAML_ANY_SEQUENCE_STYLE); else yaml_mapping_start_event_initialize(&e, NULL, NULL, 1, YAML_ANY_MAPPING_STYLE);
+        yaml_say(m, &e);
+        EACH(v->a, i, x) {
+            if (!list) { Value k = key_at(v->a, i); yaml_put(m, &k, depth + 1); }
+            yaml_put(m, x, depth + 1);
+        }
+        if (list) yaml_sequence_end_event_initialize(&e); else yaml_mapping_end_event_initialize(&e);
+        if (!m->wrong) yaml_say(m, &e);
+        return;
+    }
+    }
+    m->wrong = "a function or an object cannot be written";
+}
+STD(yaml_emit) { // $data, $encoding, $linebreak
+    if (v[1].i < 0 || v[1].i > 3 || v[2].i < 0 || v[2].i > 3) RAISE("ValueError", "(): unknown encoding or line break");
+    Emit m = {.vm = vm, .out = str_new(vm, "", 0)};
+    yaml_event_t e;
+    yaml_emitter_initialize(&m.e);
+    yaml_emitter_set_output(&m.e, yaml_out, &m);
+    yaml_emitter_set_encoding(&m.e, (yaml_encoding_t)v[1].i);
+    yaml_emitter_set_unicode(&m.e, v[1].i != 0);
+    yaml_emitter_set_break(&m.e, (yaml_break_t)v[2].i);
+    yaml_stream_start_event_initialize(&e, (yaml_encoding_t)v[1].i); yaml_say(&m, &e);
+    yaml_document_start_event_initialize(&e, NULL, NULL, NULL, 0); yaml_say(&m, &e);
+    yaml_put(&m, v, 0);
+    if (!m.wrong) { yaml_document_end_event_initialize(&e, 0); yaml_say(&m, &e); yaml_stream_end_event_initialize(&e); yaml_say(&m, &e); }
+    yaml_emitter_delete(&m.e);
+    if (!m.wrong) return STR(m.out);
+    drop(vm, STR(m.out));
+    return io_wrong(vm, 0, "yaml_emit(): %s", m.wrong);
+}
+
 // ---- processes
 
 typedef struct { uv_process_t h; Vm *vm; bool over; i64 code; int sig; PhTicket who; u32 left; Value command; } Proc;
@@ -2571,6 +2792,7 @@ static const StdConst *curl_const(const char *name, size_t n) { // CURLOPT_...: 
 static const StdConst stdx_consts[] = {
     {"PDO.PARAM_NULL", {.i = 0, .t = T_INT}, NULL}, {"PDO.PARAM_INT", {.i = 1, .t = T_INT}, NULL}, {"PDO.PARAM_STR", {.i = 2, .t = T_INT}, NULL}, {"PDO.PARAM_LOB", {.i = 3, .t = T_INT}, NULL}, {"PDO.PARAM_BOOL", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_DEFAULT", {.i = 0, .t = T_INT}, NULL}, {"PDO.FETCH_ASSOC", {.i = 2, .t = T_INT}, NULL}, {"PDO.FETCH_NUM", {.i = 3, .t = T_INT}, NULL}, {"PDO.FETCH_BOTH", {.i = 4, .t = T_INT}, NULL}, {"PDO.FETCH_OBJ", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_COLUMN", {.i = 7, .t = T_INT}, NULL}, {"PDO.FETCH_KEY_PAIR", {.i = 12, .t = T_INT}, NULL}, {"PDO.FETCH_GROUP", {.i = 65536, .t = T_INT}, NULL}, {"PDO.FETCH_UNIQUE", {.i = 196608, .t = T_INT}, NULL}, {"PDO.ATTR_TIMEOUT", {.i = 2, .t = T_INT}, NULL}, {"PDO.ATTR_ERRMODE", {.i = 3, .t = T_INT}, NULL}, {"PDO.ATTR_SERVER_VERSION", {.i = 4, .t = T_INT}, NULL}, {"PDO.ATTR_CLIENT_VERSION", {.i = 5, .t = T_INT}, NULL}, {"PDO.ATTR_DRIVER_NAME", {.i = 16, .t = T_INT}, NULL}, {"PDO.ATTR_DEFAULT_FETCH_MODE", {.i = 19, .t = T_INT}, NULL}, {"PDO.ERRMODE_EXCEPTION", {.i = 2, .t = T_INT}, NULL},
 #define K(name, n) {#name, INT(n), NULL}
+    K(YAML_ANY_ENCODING, 0), K(YAML_UTF8_ENCODING, 1), K(YAML_UTF16LE_ENCODING, 2), K(YAML_UTF16BE_ENCODING, 3), K(YAML_ANY_BREAK, 0), K(YAML_CR_BREAK, 1), K(YAML_LN_BREAK, 2), K(YAML_CRLN_BREAK, 3),
     K(STDIN, 0), K(STDOUT, 1), K(STDERR, 2), K(SEEK_SET, 0), K(SEEK_CUR, 1), K(SEEK_END, 2), K(FILE_USE_INCLUDE_PATH, 1), K(FILE_IGNORE_NEW_LINES, 2), K(FILE_SKIP_EMPTY_LINES, 4), K(FILE_APPEND, 8), K(LOCK_SH, 1), K(LOCK_EX, 2), K(LOCK_UN, 3), K(LOCK_NB, 4),
     K(PATHINFO_DIRNAME, 1), K(PATHINFO_BASENAME, 2), K(PATHINFO_EXTENSION, 4), K(PATHINFO_FILENAME, 8), K(PATHINFO_ALL, 15), K(SCANDIR_SORT_ASCENDING, 0), K(SCANDIR_SORT_DESCENDING, 1), K(SCANDIR_SORT_NONE, 2), K(FNM_NOESCAPE, 1), K(FNM_PATHNAME, 2), K(FNM_PERIOD, 4), K(FNM_CASEFOLD, 16),
     K(GLOB_MARK, 8), K(GLOB_NOCHECK, 16), K(GLOB_NOSORT, 32), K(GLOB_BRACE, 128), K(GLOB_ONLYDIR, 1073741824), K(STREAM_CLIENT_CONNECT, 4), K(STREAM_SERVER_BIND, 4), K(STREAM_SERVER_LISTEN, 8), K(STREAM_SHUT_RD, 0), K(STREAM_SHUT_WR, 1), K(STREAM_SHUT_RDWR, 2),
@@ -2826,6 +3048,12 @@ static const Std stdx_fns[] = {
         if (!str_starts_with($first, "HTTP/1.1 101") || $accept !== _ws_key($key)) throw error("Error", "websocket(): $from answered $first");
         return _ws_open($c)
     }),
+    // YAML
+    {"!_yaml_parse(string $input, int $pos): array", f__yaml_parse}, {"!yaml_emit(mixed $data, int $encoding = YAML_ANY_ENCODING, int $linebreak = YAML_ANY_BREAK): string|false", f_yaml_emit},
+    PH(fn yaml_parse($input, $pos = 0, ref $ndocs = null) { $r = _yaml_parse($input, $pos); $ndocs = $r[1]; return $r[0] }),
+    PH(fn yaml_parse_file($filename, $pos = 0, ref $ndocs = null) { $s = file_get_contents($filename); return $s === false ? false : yaml_parse($s, $pos, ref $ndocs) }),
+    PH(fn yaml_parse_url($url, $pos = 0, ref $ndocs = null) => yaml_parse_file($url, $pos, ref $ndocs)),
+    PH(fn yaml_emit_file($filename, $data, $encoding = 0, $linebreak = 0) { $s = yaml_emit($data, $encoding, $linebreak); return $s !== false && file_put_contents($filename, $s) !== false }),
     // processes
     {"!_spawn(string|array $command, array $spec, ?string $cwd, ?array $env): array", f__spawn}, {"!proc_close(resource $process): int", f_proc_close}, {"!proc_terminate(resource $process, int $signal = 15): bool", f_proc_terminate},
     {"!proc_get_status(resource $process): array", f_proc_get_status}, {"escapeshellarg(path $arg): string", f_escapeshellarg},

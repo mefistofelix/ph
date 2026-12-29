@@ -536,7 +536,7 @@ Where ph is different, and why:
   the final sigma in titles).
 
 It is checked against the real PHP: random calls, with arguments of every type, run in both; `tests/library.ph`, `tests/regex.ph`, `tests/dates.ph`, `tests/pdo.ph`,
-`tests/files.ph` and `tests/curl.ph` are calls on which the two agree.
+`tests/files.ph` and `tests/curl.ph` are calls on which the two agree. The extension for YAML was not there to compare with: its rules were read in its source.
 
 ### Things of C [done]
 
@@ -566,6 +566,10 @@ warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, 
 
 **Databases.** `PDO` with SQLite. `execute` binds each value with its own type, while PHP makes them all texts. The default of `fetch` is `FETCH_BOTH`, as in PHP: every column twice,
 by name and by number: `FETCH_ASSOC` takes a quarter less. `foreach` on a statement takes all the rows first; `fetch` takes one at a time.
+
+**YAML.** `yaml_parse`, `yaml_emit` and those for files, with the rules of the extension of PHP, that are those of YAML 1.1: `no` is false, `1:30` is 90, and `yaml_emit` puts quotes around the texts
+that would be read as something else. Different from PHP: a float is read back as a float (`1.0`, `.inf`), a number too big for an int becomes a float, an alias is a copy and not a reference, `<<: {a: 1}`
+works, and a wrong key stops instead of being skipped. The argument with the callbacks for the tags is not there yet.
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
@@ -610,7 +614,7 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | TLS | LibreSSL | done for curl; sockets and `openssl_*` not yet |
 | SQL | SQLite, turso | SQLite done |
 | HTML and its DOM, CSS selectors | Lexbor | |
-| YAML | libyaml | |
+| YAML | libyaml | done |
 | JSONata | jsonata | |
 | Passwords, encryption | libsodium | |
 | Compression | zlib, zstd, brotli | zlib done |
@@ -643,7 +647,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `state`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket: **done**. Then YAML, HTML, TLS for sockets, turso, channels.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML: **done**. Then HTML, TLS for sockets, turso, channels.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

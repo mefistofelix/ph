@@ -1,0 +1,167 @@
+
+## scalars
+ => null
+~ null Null NULL nULL => null null null null 'nULL'
+y Y yes Yes YES true True TRUE on On ON yEs t => true true true true true true true true true true true 'yEs' 't'
+n N no No NO false False FALSE off Off OFF 0 => false false false false false false false false false false false 0
+0 1 -1 +1 1_000 1,000 _1 ,1 1_ => 0 1 -1 1 1000 1000 '_1' null 1
+0b101 0B1 0b 0b12 0x1F 0xfg 0X1 017 08 00 0_7 0o17 -0x10 => 5 '0B1' '0b' '0b12' 31 '0xfg' '0X1' 15 '08' 0 7 '0o17' -16
+1:30 190:20:30 1:5:3 -1:30 0:30 1:60 1:234 1: 01:30 1:30.5 1_0:30 => 90 685230 3903 -90 30 '1:60' '1:234' {"1":null} '01:30' 90.5 '1_0:30'
+1.5 .5 5. . 1.5e3 1.5e+3 1.5E-3 1e+3 1_0.2_5 1,000.5 1.000,5 0.5 -0.5 1.2.3 +.5 => 1.5 0.5 5.0 '.' '1.5e3' 1500.0 0.0015 '1e+3' 10.25 1000.5 '1.000,5' 0.5 -0.5 '1.2.3' 0.5
+.inf .Inf -.INF +.inf .nan .NaN -.nan .iNF => INF INF -INF INF NAN NAN '-.nan' '.iNF'
+2001-12-14 2001-1-1 1-2 => '2001-12-14' '2001-1-1' '1-2'
+9223372036854775807 9223372036854775808 -9223372036854775808 0xffffffffffffffff => 9223372036854775807 9.223372036854776E+18 -9223372036854775808 1.8446744073709552E+19
+
+## quotes and tags
+["1","yes","","Aè\n","it's","12"] 1
+["1",12,1,0,1.0,null,false,true,true,"maybe","12","aGk="] 1
+
+## text over many lines
+{"a":"one\n two\n\nthree\n","b":"one two\nthree\n","c":"end","d":"end\n\n","e":"one two\nthree","f":"one two"} 1
+
+## lists and maps
+{"a":[1,{"b":2,"c":[3,{"d":4}]},[5,6]]} 1
+{"1":"again","2":"b","3":"c","":"f","x":"g"} 1
+false 0 yaml_parse(): a list cannot be a key (line 1, column 3)
+[[],[],null,{"a":null}] 1
+{"a":1,"c":"x # y"} 1
+
+## anchors
+{"a":{"k":1,"l":[1]},"b":{"k":1,"l":[1]},"c":5,"d":[5,5]} 1
+{"base":{"k":1,"l":2},"one":{"k":1,"l":3},"two":{"l":3,"k":1},"three":{"k":0,"m":1}} 1
+{"a":{"k":1},"b":{"k":2,"l":2},"c":{"k":1,"l":2},"<<":1} 1
+false 0 yaml_parse(): there is no anchor no (line 1, column 4)
+false 0 yaml_parse(): there is no anchor a (line 1, column 5)
+
+## documents
+1 1
+2 2
+{"a":3} 3
+false 3 yaml_parse(): there is no document 3
+[1,2,{"a":3}] 3
+[null] 1
+null 0
+false 0 yaml_parse(): there is no document 1
+
+## wrong
+false 0 yaml_parse(): parsing error: did not find expected ',' or ']' while parsing a flow sequence (line 2, column 1)
+false 0 yaml_parse(): scanning error: mapping values are not allowed in this context (line 1, column 5)
+false 0 yaml_parse(): scanning error: found character that cannot start any token while scanning for the next token (line 1, column 1)
+false 0 yaml_parse(): scanning error: mapping values are not allowed in this context (line 2, column 3)
+false 0 yaml_parse(): scanning error: found unexpected end of stream while scanning a quoted scalar (line 1, column 6)
+false 0 yaml_parse(): parsing error: found incompatible YAML document (line 1, column 1)
+false 0 yaml_parse(): reading error: control characters are not allowed (line 1, column 1)
+false 0 yaml_parse(): reading error: invalid leading UTF-8 octet (line 1, column 1)
+false 1 yaml_parse(): parsing error: did not find expected <document start> (line 1, column 7)
+false 0 yaml_parse(): scanning error: could not find expected ':' while scanning a simple key (line 3, column 1)
+false 1 yaml_parse(): parsing error: did not find expected node content while parsing a flow node (line 3, column 1)
+false 0 yaml_parse(): too many levels (line 1, column 1001)
+
+## writing
+---
+"null": ~
+t: true
+f: false
+i: -5
+x: 1.0
+e: 1.0E+25
+z:
+- .inf
+- -.inf
+- .nan
+- 0.1
+s: text
+empty: ""
+list: []
+map:
+  a: 1
+  b:
+    c:
+    - 1
+    - - 2
+      - 3
+    - d: 4
+      e: 5
+7: seven
+"no": "no"
+words:
+- "yes"
+- "1"
+- "1.5"
+- "1,000"
+- "0x1F"
+- "1:30"
+- "~"
+- "2001-12-14"
+- "2001-12-14 10:00:00"
+- 2001-12-14x
+- ' space'
+- 'end '
+- 'a: b'
+- 'a #b'
+- '- a'
+- '''q'''
+- '"q"'
+- "tab\t"
+- '*x'
+- '&x'
+- '!x'
+- '%x'
+- '@x'
+- '[x'
+- '{x'
+- x]
+- '?'
+- '-'
+- ':'
+- 'a:'
+- '...'
+- '---'
+- "\a"
+lines: |
+  one
+  two
+lines2: |-
+  one
+   two
+
+  three
+lines3: |2+
+
+uni: "\xE8\U0001F600"
+...
+--- "è\U0001F600"
+...
+--- []
+...
+--- a
+...
+--- 5
+...
+---
+- []
+- - []
+...
+bool(true)
+bool(true)
+--- word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word end
+...
+fffe2d002d002d000d000a002d00200061000d000a002e002e002e000d000a00["a"]
+["\u00e8"]
+bool(false)
+yaml_emit(): a text is not valid UTF-8
+bool(false)
+yaml_emit(): a function or an object cannot be written
+yaml_emit(): unknown encoding or line break
+bool(true)
+string(13) "---
+a: 1
+...
+"
+array(1) {
+  ["a"]=>
+  int(1)
+}
+bool(false)

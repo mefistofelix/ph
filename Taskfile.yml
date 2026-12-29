@@ -24,12 +24,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/libressl/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/libressl.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/libressl/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/libressl.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, libuv, zlib, nghttp2, libressl, curl, llhttp]
+    deps: [stencils, timelib, pcre2, sqlite, libuv, zlib, nghttp2, libressl, curl, llhttp, libyaml]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -108,6 +108,17 @@ tasks:
           FILES: deps/llhttp/src/llhttp.c deps/llhttp/src/api.c deps/llhttp/src/http.c
           URL: https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.3.0.tar.gz
           OPTIONS: -Ideps/llhttp/include
+
+  libyaml:
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: libyaml
+          FILES: deps/libyaml/src/api.c deps/libyaml/src/reader.c deps/libyaml/src/scanner.c deps/libyaml/src/parser.c deps/libyaml/src/writer.c deps/libyaml/src/emitter.c
+          URL: https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz
+          OPTIONS: >-
+            -Ideps/libyaml/include -DYAML_DECLARE_STATIC -DYAML_VERSION_MAJOR=0 -DYAML_VERSION_MINOR=2 -DYAML_VERSION_PATCH=5 -DYAML_VERSION_STRING='"0.2.5"'
 
   sqlite: # databases
     internal: true
