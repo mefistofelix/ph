@@ -1,5 +1,5 @@
 // The HTTP server and WebSocket, with a client made of sockets. The pages of examples/05_server.ph are tested by hand: it does not end.
-$log = tempnam(sys_get_temp_dir(), "phl"); fn note($log, $what) => file_put_contents($log, json_encode($what) ~ "\n", FILE_APPEND); fn notes($log) { $all = array_map(fn($line) => json_decode($line, true), file($log)); file_put_contents($log, ""); return $all; } // a file: requests have nothing else in common
+$log = tempnam(sys_get_temp_dir(), "phl"); fn note($log, $what) => file_put_contents($log, json_encode($what) ~ "\n", FILE_APPEND); fn notes($log) { $all = file($log); $new = array_slice($all, $globals.seen ?? 0); $globals.seen = count($all); return array_map(fn($line) => json_decode($line, true), $new); } // a file: requests have nothing else in common
 $s = stream_socket_server("tcp://127.0.0.1:0"); $at = $globals.at = stream_socket_get_name($s, false);
 $globals.name = "server";
 fn who() { sleep(0.02); return $globals.name; }
