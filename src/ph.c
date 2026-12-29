@@ -6271,7 +6271,7 @@ int main(int argc, char **argv) {
 #ifdef PH_AOT
     i = 0;
 #endif
-    while (++i < argc) arr_push(th, args, str_lit(th, argv[i]));
+    for (int k = i + 1; k < argc; k++) arr_push(th, args, str_lit(th, argv[k]));
     th->vm->argv = ARR(args);
 #ifdef PH_AOT
     if (f) ph_begin(th);

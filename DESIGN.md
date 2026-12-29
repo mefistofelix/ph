@@ -181,7 +181,7 @@ $v: Vec2 = ["x": 3, "y": 4]
 
 ## 5. Memory
 
-**Reference counting [done]**, not atomic. It is also what makes copy-on-write cheap: count 1 means modify in place.
+**Reference counting [done]**, not atomic for what stays on its thread; a value that goes to another one is marked, and from then on its counter is atomic (section 11). It is also what makes copy-on-write cheap: count 1 means modify in place.
 Temporaries are released by instructions the compiler emits, and every test fails if one block is left at exit.
 
 **Arrays [done]** have three forms, and change by themselves. A **list** while keys are 0..n-1: only values. A **record** while keys are up to 15
@@ -206,7 +206,7 @@ progress.
 
 ## 6. Async [done, all three forms]
 
-What waits suspends only its coroutine; there is no `async`/`await`. Coroutines switch only where one waits, so code between two waits is atomic. Everything runs on one thread.
+What waits suspends only its coroutine; there is no `async`/`await`. Coroutines switch only where one waits, so code between two waits is atomic. A coroutine stays on the thread where it began.
 
 ```php
 $t = runco load($url)                   // runs until it waits, then who made it goes on. $t is a task
@@ -215,7 +215,7 @@ $t.cancel()                             // throws Cancelled where it waits
 runco fn() { ... }                      // also a function on the spot
 runco load($url) with $globals          // with globals of its own
 runco detached log($text)               // nobody waits for it
-$n = runth $c.compress($data)           // a C function, on another thread: only this coroutine waits. Gives its value
+$n = runth $c.compress($data)           // on another thread, a function of C or of ph: only this coroutine waits. Gives its value
 $t = runco runth $c.compress($data)     // both: a task, while we go on
 sleep(0.1)
 $x = suspend(fn($done) => $player.on_end($done))   // waits until somebody calls $done(value)
@@ -238,9 +238,10 @@ about 120 ns, 900 when ten thousand are made together; `sleep(0)` 20 ns: it goes
 **A callback is a coroutine.** When C calls ph (section 10, or `ph_callback` from C), the function runs at once on a stack of its own. If it waits, C gets null and it goes on later.
 
 **`runco` and `runth`** are the same kind of word, before a call, and say where it runs: in a coroutine, on a thread. `runco` gives a task, because its purpose is to go on meanwhile; `runth` gives the value,
-like any function that waits, so `ref` arguments work. It is only for functions of C: ph code never leaves the main thread. A list of threads (at most 64) starts when it is needed, and `ph_work` gives it to libraries.
+like any function that waits, so `ref` arguments of C work. Both kinds of function go to the same threads: see section 11.
 
-Left for later: channels, `parallel`.
+**Channels**: `$c = channel($size)`, `send`, `recv` (null when it is closed and empty), `close`, `closed`, `count`; `send` and `recv` take a time limit. `lock ($c) { ... }` is for one at a time: it puts something in a channel of one
+place, and takes it out at the end, whatever happens. They work the same way between coroutines of one thread and of many.
 
 ## 7. Code: loading, versions, reload [decided]
 
@@ -348,10 +349,10 @@ Things to know about the systems:
 |---|---|---|
 | One loop, always there, in which others are added | A script, a server and a GUI work the same way: no function behaves differently because there is no loop | No loop at all, with `sleep` that blocks; libuv as the loop, with a special case for Windows and one for the terminal |
 | ph does not know libuv | A GUI, a game, a server have theirs already, and a program may not want it | libuv in the core |
-| ph code runs only on the main thread | No locks, and counters that are not atomic; a GUI may only be touched from there; phones give nothing else | A thread of ours that waits and wakes the GUI: it worked, but slower (44 µs against 38 on Windows, 58 against 46 on Linux) |
+| The program runs on the main thread, and only what `runth` starts runs elsewhere | A GUI may only be touched from there; phones give nothing else | A thread of ours that waits and wakes the GUI: it worked, but slower (44 µs against 38 on Windows, 58 against 46 on Linux) |
 | Loops take turns only because something happened | Nothing runs when nothing happens, and there is no delay. A `sleep` that ends is an event too | Time slices; a timer of 10 ms while Windows has a dialog open |
 | Something is ready, then we read or write | Nobody else holds a buffer of ours: a coroutine can be cancelled at any time, and its state can be saved | Completion: IOCP reads and writes, `io_uring` |
-| On Windows sockets are watched with AFD (it is inside `uv_poll`) | It says "ready", also for a socket that belongs to another library | `ProcessSocketNotifications`: only sockets, only recent Windows. For any other handle, the handle itself is waited on |
+| On Windows sockets are watched with AFD (it is inside `uv_poll`; for a socket that listens, see section 11) | It says "ready", also for a socket that belongs to another library | `ProcessSocketNotifications`: only sockets, only recent Windows. For any other handle, the handle itself is waited on |
 | One queue for all, with `ph_done` | A program uses many libraries at once, each with its own way: who takes from the queue does not know who rang | `uv_async_send` alone: it carries no value, and joins calls (of 100,000 the loop saw 4,297 on Windows, 124 on Linux). A handle for each wait: 340 µs with 50,000 waiting on Linux, against 44 |
 | Descriptors **and** callbacks | With a descriptor the kernel wakes us, with no thread; a callback is the general case, because most libraries show no descriptor. Both end in the queue | Only one of the two |
 | A synchronous call stops everybody | `MessageBox`, a file dialog, any C function that returns only when it is over: one uses the asynchronous form, or `runth` | A trick for each kind of dialog |
@@ -406,7 +407,7 @@ with each new version.
 | another thread, and nobody wants a result | its arguments go in the queue of `ph_done`, and that thread goes on. No ph code runs there |
 | another thread, and the library wants a result, or passes a pointer that is only good now | the same, then that thread waits for the main one |
 
-**Threads only for what blocks**: a call with `runth`, a library that never tells, and the ones of libuv for files and DNS. They start when they are first used, and never run ph code. A library that
+**Threads only for what blocks**: a call with `runth`, a library that never tells, and the ones of libuv for files and DNS. They start when they are first used, and run ph code only if `runth` says so. A library that
 wants all its calls from the same thread gets one for itself.
 
 **It gets stuck in one case**: the main thread is inside a C function, that waits for a thread, that waits for an answer from ph. That function must be called with `runth`.
@@ -511,10 +512,48 @@ Not written yet: bit fields, `long double`, structs by value on ARM64.
 
 ## 11. Embedding and threads
 
-No global state except the JIT's code area, to be moved into a shared context before threads arrive.
-**One VM per thread, no shared memory [proposed]**: counters stay non-atomic, with no locks and no global collector. VMs
-exchange messages through the serializer. The host keeps its own loop, if it
+A program can be made more than once, in one thread or in many: they share only the area of the JIT's code. The host keeps its own loop, if it
 has one, or gives us the main thread. See section 9.
+
+### Threads [done, all three forms]
+
+**One program (`Vm`), many threads (`Th`).** The program holds functions, types and compiled code, once. Each thread has a loop, coroutines, a stack and free blocks of its own.
+
+```php
+$sum = runth add_up($list)                              // the list goes there as it is, and so does the value that comes back
+$t = runco runth http_serve($socket, fn($req) { ... })  // a server on another thread, while we go on
+```
+
+- **What crosses is shared, not copied.** Arrays, strings, functions with what they captured are marked: from then on their counter is atomic, and who writes in one gets a copy, as with any value that two hold. So no thread
+  ever sees another one's changes, and there is nothing to lock. What is tied to its loop does not go: a connection, a database, a task give a `TypeError` that names them. Channels and sockets that listen do.
+- `$globals` is empty there, unless `with $globals` gives a copy. What two threads must both see goes through a channel, and `lock` is one.
+- **One pool** for the functions of ph and for the calls that block. It starts empty, takes a thread that rests or makes a new one, at most 256, and one that rests for 10 seconds ends. With the thread its `Th` is put aside, for the next.
+- Cancelling the task that waits cancels the one on the other side. That all wait for ever is noticed only while there is one thread: with more, a time limit is up to the program.
+
+| Choice | Why | Instead of |
+|---|---|---|
+| One program for all | Functions and compiled code exist once, and a request goes to who is free | A VM in each thread, with messages: every value written out and read again |
+| A mark in the counter | Who uses one thread does not pay: up and down costs 3.5 ns, 9 if atomic, 85 if four threads fight for the same one | Atomic counters for all |
+| Constants of the code are never counted | They are the values that all threads touch: with four threads a loop that chose strings was 11 times slower | |
+| **The JIT has no locks** | One thread compiles, the others go on with the code there is. When it is ready, one write puts it in place. What was published is never changed nor freed, and each version looks at its data when it is entered, so it does not matter who finds which | Stopping everybody |
+| Names of functions and types under one lock | Only `require` and the first use of a type take it | |
+
+To go there and back takes about 15 µs, a value through a channel between two threads 0.5 µs. Everything was run with the thread sanitizer of clang.
+
+### Workers: a socket that listens [done]
+
+A socket that listens belongs to the program, not to a thread: any number of threads, and of processes, can wait on it. **Everybody looks, and who is free takes.** There is no thread that accepts for the others.
+
+- `proc_open` gives it to a child, as any number; the child opens `php://fd/3`, or `php://handle/N` with the native number (that is how ooth gives it, in `OOTH_LISTEN_HANDLE`). A connection does not go to another process.
+- `stream_select` says that somebody is waiting, without accepting: so a parent can start its first worker only when it is needed.
+- **`fclose` on it, from any thread, is the soft stop**: all of them stop to accept, pages in progress end, connections that rest are closed. WebSockets are not: the program knows when.
+- `$argv` and `PHP_BINARY` are there, so a program can be its own worker. `examples/11_workers.ph` is a parent and its workers; the same workers were run under ooth.
+
+| Choice | Why | Instead of |
+|---|---|---|
+| Ready, then accept | Who computes does not look, so it takes nothing | `uv_listen`: on Windows it asks in advance, and all goes to the last thread that asked. With that one busy for a second and another free, 8 connections waited 0.9 seconds; this way 1 ms at most. It cannot look without taking, either |
+| On Windows the request to AFD is ours, for these sockets only (about 35 lines) | It is not exclusive, as in `select` and in ooth | `uv_poll`, that asks to be the only one, to cancel its own requests: its documentation says one for each socket. Three processes that waited on one woke each other for ever, and took most of a processor each |
+| On Windows `AcceptEx`, taken back at once if nobody is there | It never blocks | `accept`: if another process is faster it can wait, even on a socket that does not block |
 
 ## 12. Library
 
@@ -555,10 +594,10 @@ Nothing here stops the other coroutines, except what is written in this table. W
 | Names: `is_file`, `rename`, `scandir` | here, at once | microseconds, against the 20 of a thread |
 | Sockets, pipes, console, processes, DNS | the loop of libuv | |
 | HTTP | curl, with its sockets and its timer in the loop of libuv | one group for each VM, so connections are kept from a request to the next |
-| SQLite | here, at once | a statement is mostly shorter than the way to a thread and back. A long one stops the others: `runth` is for that, once things of C can go there |
+| SQLite | here, at once | a statement is mostly shorter than the way to a thread and back. A long one stops the others: `runth fn() { ... }` that opens its own database is for that |
 
 **The world gives `false`, the program throws.** A file that is not there, a refused connection, a page that answers 404 give `false`, as in PHP, and since ph has no
-warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, a stream that another coroutine is using are errors. A read that takes longer than
+warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, a stream that another coroutine is reading are errors; writes get in line, each piece whole. A read that takes longer than
 `stream_set_timeout` is an error too, while PHP returns what it has: half an answer looks like a whole one.
 
 **Functions called by a library run in who is waiting.** curl never calls ph: what it brings for `CURLOPT_WRITEFUNCTION`, `CURLOPT_FILE` and the like is put in a list, and
@@ -661,7 +700,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop. **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML: **done**. Then HTML, TLS for sockets, turso, channels.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML: **done**. Then HTML, TLS for sockets, turso.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).
@@ -670,7 +709,7 @@ A step is finished when its examples run in all three forms.
 ## 14. Open questions
 
 1. A name with no methods that looks like a type is an error only if nothing defines it: `fn Usr.greet()` is not noticed.
-2. One VM per thread with no shared memory?
+2. `state` and `persist`, now that there are threads: whose is a variable of the file?
 3. Declared base types, `$x: Int`, convert as the fields of a layout do and fail on what does not fit: `"12"` and `2.9` become ints,
    `"abc"` is an error, `null` is 0. Or should they refuse any other type?
 4. Automatic HTML escaping in templates, for example `<?~ ?>`?
