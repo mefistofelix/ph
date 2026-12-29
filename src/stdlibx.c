@@ -663,7 +663,7 @@ static Value query_new(Th *th, Mem *db, Str *sql) {
     sqlite3_stmt *s;
     if (!sql->len) RAISE("ValueError", "(): Argument #1 ($query) must not be empty");
     if (sqlite3_prepare_v2(d->db, sql->s, (int)sql->len, &s, NULL)) return db_wrong(th, d->db);
-    if (!x->query) x->query = thing_type(th, "PDOStatement", query_end, query_each);
+    if (!x->query) x->query = thing_type(th, "PDOStatement", query_end, query_each, NULL);
     Query *q = take(th, sizeof *q);
     *q = (Query){.s = s, .db = copy(MEM(db)).m, .mode = d->mode};
     return thing(th, x->query, q);
@@ -688,7 +688,7 @@ STD(PDO) {
         return e;
     }
     sqlite3_busy_timeout(db, 60000);
-    if (!x->pdo) x->pdo = thing_type(th, "PDO", db_end, NULL);
+    if (!x->pdo) x->pdo = thing_type(th, "PDO", db_end, NULL, NULL);
     Db *d = take(th, sizeof *d);
     *d = (Db){db, BY_BOTH};
     Value r = thing(th, x->pdo, d);
@@ -1268,7 +1268,7 @@ static Stream *stream_new(Th *th, int kind) {
 }
 static Type *stream_type(Th *th) {
     struct Stdx *x = stdx_of(th);
-    if (!x->stream) { x->stream = thing_type(th, "Stream", stream_end, NULL); x->stream->cross = stream_cross; }
+    if (!x->stream) x->stream = thing_type(th, "Stream", stream_end, NULL, stream_cross);
     return x->stream;
 }
 static Value stream_value(Th *th, Stream *s) { return thing(th, stream_type(th), s); }
@@ -2566,7 +2566,7 @@ static void ws_end(Th *th, void *p) {
 }
 static Value ws_new(Th *th, Value of, bool client) {
     struct Stdx *x = stdx_of(th);
-    if (!x->socket) x->socket = thing_type(th, "WebSocket", ws_end, NULL);
+    if (!x->socket) x->socket = thing_type(th, "WebSocket", ws_end, NULL, NULL);
     Ws *w = take(th, sizeof *w);
     *w = (Ws){.of = copy(of), .s = THING(of), .client = client};
     w->s->timeout = -1;
@@ -2880,7 +2880,7 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
     while (nlent) FS(close(NULL, &r, lent[--nlent], NULL));
     drop(th, held);
     free(line);
-    if (!x->proc) x->proc = thing_type(th, "Process", proc_end, NULL);
+    if (!x->proc) x->proc = thing_type(th, "Process", proc_end, NULL, NULL);
     Value process = thing(th, x->proc, p);
     Arr *pipes = arr_new(th), *r = arr_new(th);
     for (u32 i = 0; i < 16; i++) if (mine[i]) { Value s = stream_value(th, mine[i]); if (e) drop(th, s); else set(th, arr_slot(th, pipes, i, NULL), s); }
@@ -3190,7 +3190,7 @@ static void curl_end(Th *th, void *p) {
 }
 static Value curl_new(Th *th) {
     struct Stdx *x = stdx_of(th);
-    if (!x->handle) x->handle = thing_type(th, "CurlHandle", curl_end, NULL);
+    if (!x->handle) x->handle = thing_type(th, "CurlHandle", curl_end, NULL, NULL);
     Curl *c = take(th, sizeof *c);
     *c = (Curl){.h = curl_easy_init(), .th = th, .opt = ARR(arr_new(th))};
     curl_ways(c);

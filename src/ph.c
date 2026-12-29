@@ -606,11 +606,11 @@ static Mem *mem_copy(Th *th, u8 *p, Type *type, Value extra) {
 }
 // ---- Things of C: a database, a connection, a document. The value holds what a library made. Who copies it has the same one, and it ends when nobody
 // has it. Its methods are in the tables of the library, "PDO.exec". each: the array that foreach goes through, or an error with th->failed.
-[[maybe_unused]] static Type *thing_type(Th *th, const char *name, void (*end)(Th *, void *), Value (*each)(Th *, void *)) {
+[[maybe_unused]] static Type *thing_type(Th *th, const char *name, void (*end)(Th *, void *), Value (*each)(Th *, void *), const char *(*cross)(Th *, void *)) {
     names_lock(th, true);
     for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->end == end) { Type *t = th->vm->types[i]; names_lock(th, false); return t; } // another thread made it
     Type *t = type_new(th, name, K_MEMORY);
-    t->known = true; t->each = each;
+    t->known = true; t->each = each; t->cross = cross;
     t->ct = keep(th, sizeof(Ctype));
     *t->ct = (Ctype){.name = name, .shape = t->id + 1, .kind = C_STRUCT, .size = sizeof(void *), .align = sizeof(void *), .any = true, .type = t};
     t->end = end;
@@ -2431,8 +2431,7 @@ static const char *channel_cross(Th *th, void *p) { // with what is in it
     return no;
 }
 [[maybe_unused]] static Value channel_new(Th *th, i64 size) {
-    Type *t = thing_type(th, "Channel", channel_end, NULL);
-    t->cross = channel_cross;
+    Type *t = thing_type(th, "Channel", channel_end, NULL, channel_cross);
     Channel *c = memset(mem(th, NULL, sizeof *c), 0, sizeof *c);
     c->size = (u32)size; c->v = mem(th, NULL, (size_t)size * sizeof(Value));
     pthread_mutex_init(&c->lock, NULL);
@@ -5548,7 +5547,7 @@ static Op ir_head(Th *th, Value **r, Ins **pc, Fn *f, Loop *l) { // the version 
     u32 heat = __atomic_load_n(&l->heat, __ATOMIC_RELAXED) + 1; // other threads count too: if one is lost it does not matter
     __atomic_store_n(&l->heat, heat, __ATOMIC_RELAXED);
     if (heat < 50 || !ir_alone()) return l->normal;
-    l->heat = 0;
+    __atomic_store_n(&l->heat, 0, __ATOMIC_RELAXED);
     for (Version *v = l->ver; v < l->ver + l->nver; v++) if (!v->made) { // it still waits: with what was seen so far
         ir_forget();
         ir_loop(th, r, pc, f, l, v, 0);
