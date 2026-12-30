@@ -1,0 +1,46 @@
+name
+    "Corner"
+orders.items.sku
+    ["pen","book","ink"]
+orders[id = 2].items.price
+    7.25
+$sum(orders.items.(price * n))
+    36.5
+orders.{"id": id, "total": $sum(items.(price * n))}
+    [{"id":1,"total":22},{"id":2,"total":14.5},{"id":3}]
+orders.items{sku: n}
+    {"pen":4,"book":1,"ink":2}
+nothing.at.all
+    null
+orders[0]
+    {"id":1,"items":[{"sku":"pen","price":2.5,"n":4},{"sku":"book","price":12,"n":1}]}
+$count(orders)
+    3
+$.name & "!"
+    "Corner!"
+$map(orders, function($o) { $o.id * 10 })
+    [10,20,30]
+orders.items^(>price).sku
+    ["book","ink","pen"]
+$uppercase(name)
+    "CORNER"
+orders.items[price > 5]
+    [{"sku":"book","price":12,"n":1},{"sku":"ink","price":7.25,"n":2}]
+["pen","ink"]
+[3.75,18,10.875]
+{"first":1,"then":["a",{"b":null}]}
+int float string null
+3.5 {"b":"à"} null
+JsonataException: S0207 @ 3: Unexpected end of expression
+JsonataException: T0410 @ 11: Argument 1 of function "uppercase" does not match function signature
+Mine: no 1
+JsonException: Inf and NaN cannot be JSON encoded
+JsonException: Inf and NaN cannot be JSON encoded
+JsonException: Inf and NaN cannot be JSON encoded
+JsonataException: U1001 @ Stack overflow error: Check for non-terminating recursive function.  Consider rewriting as tail-recursive.
+JsonataException: Invalid JSON input: expected object key string
+JsonataException: D3137 @ 7: stop
+JsonataException: Invalid JSON input: it is not UTF-8
+end
+4
+360000

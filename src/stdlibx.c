@@ -4144,6 +4144,65 @@ STD(yaml_emit) { // $data, $encoding, $linebreak
     return io_wrong(th, 0, "yaml_emit(): %s", m.wrong);
 }
 
+// ---- JSONata: the library is in Rust, and stdlibx.rs calls it. Between here and there everything is JSON
+typedef struct { const char *s; size_t len; } Text;
+typedef struct { Text name, json; int takes; } Bind;
+void jsonata_run(Text e, Text data, const Bind *bind, size_t n, Text (*call)(void *, int, Text), void *to);
+typedef struct { Th *th; Arr *names; Value said, end; bool decode; int what; } Asking; // said: the text that the library is reading
+static bool json_of(Th *th, Value *v, Value *to) { // to: what it held before is let go
+    Json j = {.th = th, .s = str_new(th, "", 0), .flags = J_SLASHES | J_UNICODE | 2048, .depth = 512};
+    json_put(&j, v);
+    set(th, to, STR(j.s));
+    if (j.error) set(th, to, error_new(th, "JsonException", "%s", json_message(j.error)));
+    return !j.error;
+}
+static Value json_value(Th *th, Text t) {
+    Str *s = str_new(th, t.s, t.len);
+    Json j = {.th = th, .depth = 1 << 20, .p = s->s, .end = s->s + s->len, .of = s};
+    Value x = json_read(&j);
+    drop(th, STR(s));
+    return x;
+}
+static Text jsonata_call(void *to, int what, Text t) {
+    Asking *a = to;
+    Th *th = a->th;
+    if (what < 0) { a->what = what; a->end = what == -1 && a->decode ? json_value(th, t) : what == -2 ? NIL : STR(str_new(th, t.s, t.len)); return t; }
+    Value v = json_value(th, t), r = ph_callback(th, a->names->h ? &ENTRY(a->names)[what].v : a->names->v + what, (int)v.a->n, v.a->v);
+    drop(th, v);
+    bool ok = !th->now->late.t && json_of(th, &r, &a->said);
+    drop(th, r);
+    return ok ? (Text){a->said.s->s, a->said.s->len} : (Text){NULL, 0};
+}
+static Value jsonata(Th *th, Value *v, bool decode) { // $expression, $data, $bindings
+    Value data = NIL, texts = ARR(arr_new(th));
+    Asking a = {.th = th, .names = v[2].a, .decode = decode};
+    Bind *bind = take(th, sizeof *bind * (v[2].a->n + 1));
+    bool ok = decode ? json_of(th, v + 1, &data) : (data = copy(v[1]), true);
+    if (!ok) a.end = copy(data);
+    if (ok) EACH(v[2].a, i, x) {
+        Value k = key_at(v[2].a, i), name = STR(to_str(th, &k)), json = NIL;
+        arr_push(th, texts.a, name);
+        if (x->t == T_FN && !x->f->fn->native) { bind[i] = (Bind){{name.s->s, name.s->len}, {NULL, 0}, x->f->fn->nparams}; continue; }
+        ok = json_of(th, x, &json);
+        arr_push(th, texts.a, json);
+        if (!ok) { a.end = copy(json); break; }
+        bind[i] = (Bind){{name.s->s, name.s->len}, {json.s->s, json.s->len}, -1};
+    }
+    if (ok) jsonata_run((Text){v->s->s, v->s->len}, (Text){data.s->s, data.s->len}, bind, v[2].a->n, jsonata_call, &a);
+    give(th, bind, sizeof *bind * (v[2].a->n + 1));
+    drop(th, data); drop(th, texts);
+    if (!ok || a.what == -3) { // the error of a function of ph, something that JSON cannot say, or the library
+        Value e = co_late(th) ? th->err : !ok ? copy(a.end) : a.said.t == T_ARR ? copy(a.said) : error_new(th, "JsonataException", "%s", a.end.s->s);
+        th->err = NIL;
+        th->failed = true;
+        set(th, &a.end, e);
+    }
+    drop(th, a.said);
+    return a.end;
+}
+STD(jsonata) { return jsonata(th, v, true); }
+STD(jsonata_json) { return jsonata(th, v, false); }
+
 // ---- processes
 
 typedef struct { uv_process_t h; Th *th; bool over; i64 code; int sig; PhTicket who; u32 left; Value command; } Proc;
@@ -5034,6 +5093,7 @@ static const Std stdx_fns[] = {
         return _ws_open($c)
     }),
     // YAML
+    {"!jsonata(string $expression, mixed $data = null, array $bindings = []): mixed", f_jsonata}, {"!jsonata_json(string $expression, string $json, array $bindings = []): ?string", f_jsonata_json},
     {"!_yaml_parse(string $input, int $pos): array", f__yaml_parse}, {"!yaml_emit(mixed $data, int $encoding = YAML_ANY_ENCODING, int $linebreak = YAML_ANY_BREAK): string|false", f_yaml_emit},
     PH(fn yaml_parse($input, $pos = 0, ref $ndocs = null) { $r = _yaml_parse($input, $pos); $ndocs = $r[1]; return $r[0] }),
     PH(fn yaml_parse_file($filename, $pos = 0, ref $ndocs = null) { $s = file_get_contents($filename); return $s === false ? false : yaml_parse($s, $pos, ref $ndocs) }),

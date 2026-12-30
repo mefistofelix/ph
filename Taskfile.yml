@@ -34,12 +34,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/turso.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} {{.B}}/CoreFoundation.tbd{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/rust.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} {{.B}}/CoreFoundation.tbd{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, turso, libuv, curl, llhttp, libyaml]
+    deps: [stencils, timelib, pcre2, sqlite, rustlibs, libuv, curl, llhttp, libyaml]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -142,27 +142,36 @@ tasks:
             -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
             -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
 
-  turso: # databases: SQLite done again in Rust. cargo is the only build system in use, since for a Rust library there is no other way: its C goes to zig
+  rustlibs: # Turso, SQLite done again, and JSONata, in one archive with src/stdlibx.rs. cargo is the only build system in use, since for a Rust library there is no other way: its C goes to zig
     internal: true
-    label: turso for {{.TARGET}}
+    label: rustlibs for {{.TARGET}}
     deps: [rust]
-    status: ['test -s {{.B}}/turso.a']
+    sources: [src/stdlibx.rs]
+    generates: ['{{.B}}/rust.a']
     vars:
       TO: '{{index (splitList "-" .TARGET) 0}}-{{if .WIN}}pc-windows-gnullvm{{else if contains "macos" .TARGET}}apple-darwin{{else}}unknown-linux-{{if contains "musl" .TARGET}}musl{{else}}gnu{{end}}{{end}}'
     cmds:
       - '"{{.HX}}" -delpathseg 1 https://github.com/tursodatabase/turso/releases/download/v0.8.4/source.tar.gz deps/turso > /dev/null'
       - rm -f deps/turso/sdk-kit/build.rs # it wants windres, for a DLL
       - f=deps/turso/sdk-kit/src/rsapi.rs; s=$(cat $f); echo "${s/stmt.clear_bindings();/}" > $f # in SQLite, and in PHP, a statement that starts again keeps its values
+      - f=deps/turso/sdk-kit/Cargo.toml; s=$(cat $f); echo "${s/, \"cdylib\", \"staticlib\"/}" > $f # only what goes in our archive
+      - '"{{.HX}}" github://Stedi/jsonata-rs?ref=v0.16.1 deps/jsonata > /dev/null'
+      - f=deps/jsonata/src/pool.rs; s=$(cat $f); echo "${s/max_workers <= 1 ||/true || max_workers <= 1 ||}" > $f # the threads are for ph to give
+      - >- # what a function of ph gives back is JSON
+        f=deps/jsonata/src/evaluator/functions.rs; grep -q "fn json" $f || printf '%s\n' "impl<'a> FunctionContext<'a, '_> {" '    /// JSON.' "    pub fn json(&self, s: &str) -> Result<ValueRef<'a>> { Value::from_json_str(self.arena, s).map(ValueRef) }" '}' >> $f
+      - >-
+        mkdir -p build/rust && cp deps/turso/Cargo.lock build/rust/ && printf '%s\n' '[package]' 'name = "stdlibx"' 'version = "0.0.0"' 'edition = "2024"' '[lib]' 'path = "../../src/stdlibx.rs"' 'crate-type = ["staticlib"]' '[dependencies]'
+        'turso_sdk_kit = { path = "../../deps/turso/sdk-kit" }' 'jsonata-rs = { path = "../../deps/jsonata" }' '[profile.release]' 'panic = "abort"' > build/rust/Cargo.toml
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
         {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow
         CFLAGS="-target {{.TARGET}} -O3 -fno-sanitize=all" {{if ne OS "windows"}}CARGO_TARGET_{{.RUST_HOST | upper | replace "-" "_"}}_LINKER="$PWD/tools/rust/cc"{{end}} &&
-        tools/rust/bin/cargo rustc --locked --quiet --manifest-path deps/turso/Cargo.toml --target-dir build/rust -p turso_sdk_kit --profile lib-release --crate-type staticlib --target {{.TO}}
+        tools/rust/bin/cargo build --quiet --manifest-path build/rust/Cargo.toml --target-dir build/rust --release --target {{.TO}}
       - if: '{{contains "macos" .TARGET}}' # what the system has and zig does not know, for the name of the time zone
         cmd: >-
           printf '%s\n' '--- !tapi-tbd' 'tbd-version: 4' 'targets: [arm64-macos, x86_64-macos]' "install-name: '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'" 'exports:' '  - targets: [arm64-macos, x86_64-macos]'
           '    symbols: [_CFRelease, _CFStringGetBytes, _CFStringGetCStringPtr, _CFStringGetLength, _CFTimeZoneCopySystem, _CFTimeZoneGetName, _CFTimeZoneResetSystem]' '...' > {{.B}}/CoreFoundation.tbd
-      - cp build/rust/{{.TO}}/lib-release/libturso_sdk_kit.a {{.B}}/turso.a
+      - cp build/rust/{{.TO}}/release/libstdlibx.a {{.B}}/rust.a
 
   rust: # its compiler, in tools/ with all it has: what is on the computer is not touched
     internal: true
