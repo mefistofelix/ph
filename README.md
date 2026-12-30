@@ -15,10 +15,11 @@ The name is provisional and everything can still change.
 
 ## Build
 
-Only [Task](https://taskfile.dev) is needed, on any system. In an empty folder:
+Only [Task](https://taskfile.dev) is needed, and `curl` or `wget`, that Windows and most systems have. In an empty folder:
 
     task -t https://raw.githubusercontent.com/mefistofelix/ph/main/Taskfile.yml
 
 or, in a copy of this repository, `task`; then `out/ph examples/01_array.ph`. `task TARGET=aarch64-linux-musl` compiles for another system, `task test` runs the tests.
+Today the build starts from Windows or Linux on x86-64, where [hx](https://github.com/mefistofelix/hx), that takes everything else, is ready; from there it compiles for macOS and ARM64 too.
 
 [DESIGN.md](DESIGN.md) says how it works and why, [STACK.md](STACK.md) how fast it is. The programs in `examples/` show the language.

@@ -773,7 +773,7 @@ Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are ch
 `Taskfile.yml`, run by [Task](https://taskfile.dev): one program without dependencies whose shell is its own, so the same lines work on every system.
 The only thing to install is Task. In an empty folder, `task -t https://raw.githubusercontent.com/mefistofelix/ph/main/Taskfile.yml` does all the rest, each thing the first time it is needed and at a fixed version:
 
-1. `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything. From here on it is always `hx`.
+1. `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything. From here on it is always `hx`. It is ready for Windows and Linux on x86-64 only: elsewhere the variable `HX` must say where one is.
 2. The sources of ph, if that file came alone.
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
 4. NASM, only for Windows on x86-64, where AWS-LC has assembler in that language. It is compiled by zig from its sources: ready there is not one for each system.
