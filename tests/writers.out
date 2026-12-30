@@ -1,0 +1,26 @@
+-- sqlite
+"wal"
+["first","second"]
+SQLSTATE[HY000]: General error: 5 database is locked at once
+SQLSTATE[HY000]: General error: 5 database is locked after a while
+another coroutine is using this statement
+the task was cancelled
+"4"
+["tick 0","tick 1","tick 2","a commits","b wrote 1"]
+["first","second","a","b"]
+[50,50,50,50,50]
+{"u":50,"v":50,"x":50,"y":50,"z":50}
+false
+-- turso
+"wal"
+["first","second"]
+SQLSTATE[HY000]: General error: 5 database is locked at once
+SQLSTATE[HY000]: General error: 5 database is locked after a while
+another coroutine is using this statement
+the task was cancelled
+"4"
+["tick 0","tick 1","tick 2","a commits","b wrote 1"]
+["first","second","a","b"]
+[50,50,50,50,50]
+{"u":50,"v":50,"x":50,"y":50,"z":50}
+false

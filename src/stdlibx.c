@@ -5,6 +5,7 @@
 #define PCRE2_STATIC
 #include "pcre2.h"
 #include "sqlite3.h"
+#include "turso.h"
 #include "timelib.h"
 #define CURL_DISABLE_DEPRECATION // the names of PHP
 #include "curl/curl.h"
@@ -570,13 +571,158 @@ static void stdx_end(Th *th) { // before the VM goes away
     pcre2_jit_stack_free(x->stack);
 }
 
-// ------------------------------------------------------------------- databases: PDO, as in PHP. The driver is SQLite
+// ------------------------------------------------------------------- databases: PDO, as in PHP. Two drivers: SQLite, and Turso, the same in Rust
+// A database is asked here, at once: most answers take less than the way to another thread and back. But if somebody else is writing in it only the coroutine waits, not its thread.
 
-typedef struct { sqlite3 *db; i64 mode; } Db;
-typedef struct { sqlite3_stmt *s; Mem *db; int at; i64 mode, column, changed; Value names; } Query; // at: what the last step gave; 0: it has not run
-enum { BY_NAME = 2, BY_NUMBER, BY_BOTH, AS_OBJECT, ONE_COLUMN = 7, PAIRS = 12, IN_GROUPS = 0x10000, UNIQUE = 0x30000 };
+typedef struct Db { const struct Driver *of; void *db; const void *root; i64 mode; double wait; bool here, asked; int code; char *why; } Db; // wait: seconds, for who writes. here: without leaving the thread. code, why: the last error
+typedef struct { void *s; Mem *db; int at; bool busy; i64 mode, column, changed; Value names; } Query; // at: what the last step gave; 0: it has not run. busy: a coroutine waits for it
+enum { WRONG = -1, A_ROW = 1, NO_MORE, TAKEN, LATER }; // of a step. TAKEN: by who writes, from the beginning again. LATER: it goes on
+typedef struct Driver { // false, or WRONG, if it went wrong: then code and why are set
+    const char *name, *(*version)(void);
+    bool (*open)(Db *d, const char *path);
+    void (*close)(Db *d);
+    void *(*prepare)(Db *d, const char *sql, size_t n, size_t *end); // one command; end: where it ends. NULL with code 0: there was none
+    int (*step)(Query *q);
+    void (*reset)(Query *q), (*end)(Query *q);
+    int (*columns)(Query *q), (*find)(Query *q, const char *name);
+    bool (*bind)(Query *q, int at, Value *x, i64 kind, i64 i);
+    Value (*value)(Th *th, Query *q, int i), (*title)(Th *th, Query *q, int i);
+    i64 (*last)(Db *d);
+    bool (*in)(Db *d);                        // a transaction
+} Driver;
 #define DB(v) ((Db *)THING(v))
 #define QUERY(v) ((Query *)THING(v))
+#define DRIVER(q) (DB(MEM((q)->db))->of)
+static uv_loop_t *uv(Th *th);
+static void handle_free(uv_handle_t *h);
+static bool db_bad(Db *d, int code, const char *why) { free(d->why); d->code = code; d->why = strdup(why); return false; }
+
+// ---- SQLite
+static bool lite_bad(Db *d) { return db_bad(d, sqlite3_errcode(d->db) & 255, sqlite3_errmsg(d->db)); }
+static int lite_busy(void *x, int n) { Db *d = x; if (!d->here) { d->asked = true; return 0; } sqlite3_sleep(1); return n < d->wait * 1000; } // it asks only if to wait makes sense
+static bool lite_open(Db *d, const char *path) {
+    sqlite3 *db;
+    bool ok = !sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | (strncmp(path, "file:", 5) ? 0 : SQLITE_OPEN_URI), NULL);
+    d->db = db;
+    if (ok) sqlite3_busy_handler(db, lite_busy, d); else lite_bad(d);
+    return ok;
+}
+static void lite_close(Db *d) { sqlite3_close_v2(d->db); }
+static void *lite_prepare(Db *d, const char *sql, size_t n, size_t *end) {
+    sqlite3_stmt *s = NULL;
+    const char *rest = sql;
+    d->code = 0;
+    while (!s && rest < sql + n) if (sqlite3_prepare_v2(d->db, rest, (int)(sql + n - rest), &s, &rest)) { lite_bad(d); return NULL; } // comments give none
+    *end = (size_t)(rest - sql);
+    return s;
+}
+static int lite_step(Query *q) {
+    Db *d = DB(MEM(q->db));
+    d->asked = false;
+    int e = sqlite3_step(q->s);
+    if (e == SQLITE_ROW) return A_ROW;
+    if (e == SQLITE_DONE) q->changed = sqlite3_changes64(d->db); else lite_bad(d);
+    sqlite3_reset(q->s);
+    return e == SQLITE_DONE ? NO_MORE : e == SQLITE_BUSY && d->asked ? TAKEN : WRONG;
+}
+static void lite_reset(Query *q) { sqlite3_reset(q->s); }
+static void lite_end(Query *q) { sqlite3_finalize(q->s); }
+static int lite_columns(Query *q) { return sqlite3_column_count(q->s); }
+static int lite_find(Query *q, const char *name) { return sqlite3_bind_parameter_index(q->s, name); }
+static bool lite_bind(Query *q, int at, Value *x, i64 kind, i64 i) {
+    int e = kind == 0 ? sqlite3_bind_null(q->s, at) : kind == 1 ? sqlite3_bind_int64(q->s, at, i) : x->t == T_FLT ? sqlite3_bind_double(q->s, at, x->d)
+        : kind == 3 ? sqlite3_bind_blob64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT) : sqlite3_bind_text64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT, SQLITE_UTF8);
+    return !e || lite_bad(DB(MEM(q->db)));
+}
+static Value lite_value(Th *th, Query *q, int i) {
+    switch (sqlite3_column_type(q->s, i)) {
+    case SQLITE_NULL: return NIL;
+    case SQLITE_INTEGER: return INT(sqlite3_column_int64(q->s, i));
+    case SQLITE_FLOAT: return FLT(sqlite3_column_double(q->s, i));
+    }
+    const char *p = sqlite3_column_blob(q->s, i);
+    return TXT(p ? p : "", (size_t)sqlite3_column_bytes(q->s, i));
+}
+static Value lite_title(Th *th, Query *q, int i) { return str_lit(th, sqlite3_column_name(q->s, i)); }
+static i64 lite_last(Db *d) { return sqlite3_last_insert_rowid(d->db); }
+static bool lite_in(Db *d) { return !sqlite3_get_autocommit(d->db); }
+
+// ---- Turso
+static int turso_bad(Db *d, turso_status_code_t e, const char *why) { // with the numbers of SQLite
+    static const u8 codes[] = {[TURSO_BUSY] = SQLITE_BUSY, [TURSO_INTERRUPT] = SQLITE_INTERRUPT, [TURSO_BUSY_SNAPSHOT] = SQLITE_BUSY, [TURSO_ERROR] = SQLITE_ERROR, [TURSO_MISUSE] = SQLITE_MISUSE, [TURSO_CONSTRAINT] = SQLITE_CONSTRAINT,
+        [TURSO_READONLY] = SQLITE_READONLY, [TURSO_DATABASE_FULL] = SQLITE_FULL, [TURSO_NOTADB] = SQLITE_NOTADB, [TURSO_CORRUPT] = SQLITE_CORRUPT, [TURSO_IOERR] = SQLITE_IOERR};
+    db_bad(d, e < sizeof codes && codes[e] ? codes[e] : SQLITE_ERROR, why ? why : e == TURSO_BUSY ? "database is locked" : "unknown error");
+    turso_str_deinit(why);
+    return WRONG;
+}
+static bool turso_open(Db *d, const char *path) {
+    const char *why = NULL;
+    const turso_database_t *root = NULL;
+    turso_connection_t *db = NULL;
+    turso_status_code_t e = turso_database_new(&(turso_database_config_t){.async_io = 1, .path = path}, &root, &why);
+    if (!e) while ((e = turso_database_open(d->root = root, &why)) == TURSO_IO); // what it reads is there already: it has only to go on
+    if (!e) e = turso_database_connect(root, &db, &why);
+    d->db = db;
+    return !e || turso_bad(d, e, why) > 0;
+}
+static void turso_close(Db *d) { if (d->db) { turso_connection_close(d->db, NULL); turso_connection_deinit(d->db); } if (d->root) turso_database_deinit(d->root); }
+static void *turso_prepare(Db *d, const char *sql, size_t n, size_t *end) {
+    const char *why = NULL;
+    turso_statement_t *s = NULL;
+    d->code = 0;
+    *end = n;
+    turso_status_code_t e = turso_connection_prepare_first(d->db, sql, &s, end, &why);
+    if (e) turso_bad(d, e, why);
+    return s;
+}
+static int turso_step(Query *q) {
+    const char *why = NULL;
+    Db *d = DB(MEM(q->db));
+    turso_status_code_t e;
+    double since = 0;
+    for (int n = 1; (e = turso_statement_step(q->s, &why)) == TURSO_IO; n++) { // it read, it wrote, or it waits for others: it does not say which. If it is long the other coroutines go on
+        if ((e = turso_statement_run_io(q->s, &why))) break;
+        if (n % 32) continue;
+        if (!since) since = ph_now();
+        if (!d->here && ph_now() - since > 0.002) return LATER;
+        if (ph_now() - since > d->wait) { e = TURSO_BUSY; break; }
+    }
+    if (e == TURSO_ROW) return A_ROW;
+    if (e == TURSO_DONE) q->changed = turso_statement_n_change(q->s); else turso_bad(d, e, why);
+    turso_statement_reset(q->s, NULL);
+    return e == TURSO_DONE ? NO_MORE : e == TURSO_BUSY ? TAKEN : WRONG;
+}
+static void turso_reset(Query *q) { turso_statement_reset(q->s, NULL); }
+static void turso_end(Query *q) { turso_statement_finalize(q->s, NULL); turso_statement_deinit(q->s); }
+static int turso_columns(Query *q) { return (int)turso_statement_column_count(q->s); }
+static int turso_find(Query *q, const char *name) { i64 i = turso_statement_named_position(q->s, name); return i > 0 ? (int)i : 0; }
+static bool turso_bind(Query *q, int at, Value *x, i64 kind, i64 i) {
+    if (at < 1 || at > turso_statement_parameters_count(q->s)) return db_bad(DB(MEM(q->db)), SQLITE_RANGE, "column index out of range");
+    size_t n = (size_t)at;
+    turso_status_code_t e = kind == 0 ? turso_statement_bind_positional_null(q->s, n) : kind == 1 ? turso_statement_bind_positional_int(q->s, n, i) : x->t == T_FLT ? turso_statement_bind_positional_double(q->s, n, x->d)
+        : (kind == 3 ? turso_statement_bind_positional_blob : turso_statement_bind_positional_text)(q->s, n, x->s->s, x->s->len);
+    return !e || turso_bad(DB(MEM(q->db)), e, NULL) > 0;
+}
+static Value turso_value(Th *th, Query *q, int i) {
+    size_t n = (size_t)i;
+    switch (turso_statement_row_value_kind(q->s, n)) {
+    case TURSO_TYPE_INTEGER: return INT(turso_statement_row_value_int(q->s, n));
+    case TURSO_TYPE_REAL: return FLT(turso_statement_row_value_double(q->s, n));
+    case TURSO_TYPE_TEXT: case TURSO_TYPE_BLOB: { const char *p = turso_statement_row_value_bytes_ptr(q->s, n); return TXT(p ? p : "", (size_t)turso_statement_row_value_bytes_count(q->s, n)); }
+    default: return NIL;
+    }
+}
+static Value turso_title(Th *th, Query *q, int i) { const char *s = turso_statement_column_name(q->s, (size_t)i); Value r = str_lit(th, s ? s : ""); turso_str_deinit(s); return r; }
+static i64 turso_last(Db *d) { return turso_connection_last_insert_rowid(d->db); }
+static bool turso_in(Db *d) { return !turso_connection_get_autocommit(d->db); }
+
+static const Driver drivers[] = {
+    {"sqlite", sqlite3_libversion, lite_open, lite_close, lite_prepare, lite_step, lite_reset, lite_end, lite_columns, lite_find, lite_bind, lite_value, lite_title, lite_last, lite_in},
+    {"turso", turso_version, turso_open, turso_close, turso_prepare, turso_step, turso_reset, turso_end, turso_columns, turso_find, turso_bind, turso_value, turso_title, turso_last, turso_in},
+};
+
+// ---- PDO
+enum { BY_NAME = 2, BY_NUMBER, BY_BOTH, AS_OBJECT, ONE_COLUMN = 7, PAIRS = 12, IN_GROUPS = 0x10000, UNIQUE = 0x30000 };
 static Value db_error(Th *th, const char *state, const char *what, int code, const char *text) { // the fields of PDOException
     Value e = what ? error_new(th, "PDOException", "SQLSTATE[%s]: %s: %d %s", state, what, code, text) : error_new(th, "PDOException", "SQLSTATE[%s] [%d] %s", state, code, text);
     Arr *info = arr_new(th);
@@ -585,42 +731,29 @@ static Value db_error(Th *th, const char *state, const char *what, int code, con
     th->failed = true;
     return e;
 }
-static Value db_wrong(Th *th, sqlite3 *db) {
-    int code = sqlite3_errcode(db) & 255;
-    const char *text = sqlite3_errmsg(db);
-    switch (code) {
-    case SQLITE_CONSTRAINT: return db_error(th, "23000", "Integrity constraint violation", code, text);
-    case SQLITE_TOOBIG: return db_error(th, "22001", "String data, right truncated", code, text);
-    case SQLITE_INTERRUPT: return db_error(th, "01002", "Disconnect error", code, text);
-    case SQLITE_NOTFOUND: return db_error(th, "42S02", "Base table or view not found", code, text);
+static Value db_wrong(Th *th, Db *d) {
+    switch (d->code) {
+    case SQLITE_CONSTRAINT: return db_error(th, "23000", "Integrity constraint violation", d->code, d->why);
+    case SQLITE_TOOBIG: return db_error(th, "22001", "String data, right truncated", d->code, d->why);
+    case SQLITE_INTERRUPT: return db_error(th, "01002", "Disconnect error", d->code, d->why);
+    case SQLITE_NOTFOUND: return db_error(th, "42S02", "Base table or view not found", d->code, d->why);
     }
-    return db_error(th, "HY000", "General error", code, text);
+    return db_error(th, "HY000", "General error", d->code, d->why);
 }
-static void db_end(Th *th, void *p) { Db *d = p; sqlite3_close_v2(d->db); give(th, d, sizeof *d); }
-static void query_end(Th *th, void *p) { Query *q = p; sqlite3_finalize(q->s); drop(th, q->names); drop(th, MEM(q->db)); give(th, q, sizeof *q); }
+static void db_end(Th *th, void *p) { Db *d = p; d->of->close(d); free(d->why); give(th, d, sizeof *d); }
+static void query_end(Th *th, void *p) { Query *q = p; if (q->s) DRIVER(q)->end(q); drop(th, q->names); drop(th, MEM(q->db)); give(th, q, sizeof *q); }
 static bool query_step(Query *q) { // to the next row, or to the end. False: it failed
-    q->at = sqlite3_step(q->s);
-    if (q->at == SQLITE_ROW) return true;
-    if (q->at == SQLITE_DONE) q->changed = sqlite3_changes64(sqlite3_db_handle(q->s));
-    sqlite3_reset(q->s);
-    return q->at == SQLITE_DONE;
-}
-static Value query_value(Th *th, Query *q, int i) {
-    switch (sqlite3_column_type(q->s, i)) {
-    case SQLITE_NULL: return NIL;
-    case SQLITE_INTEGER: return INT(sqlite3_column_int64(q->s, i));
-    case SQLITE_FLOAT: return FLT(sqlite3_column_double(q->s, i));
-    }
-    const char *p = sqlite3_column_blob(q->s, i);
-    return STR(str_new(th, p ? p : "", (size_t)sqlite3_column_bytes(q->s, i)));
+    DB(MEM(q->db))->here = true;
+    return (q->at = DRIVER(q)->step(q)) == A_ROW || q->at == NO_MORE;
 }
 static Value query_row(Th *th, Query *q, i64 mode, int from) { // from: the first column, those before are the name of a group
-    int n = sqlite3_column_count(q->s);
-    if (mode == ONE_COLUMN) return query_value(th, q, (int)q->column);
-    if (q->names.t != T_ARR) { q->names = ARR(arr_new(th)); for (int i = 0; i < n; i++) arr_push(th, q->names.a, str_lit(th, sqlite3_column_name(q->s, i))); }
+    const Driver *of = DRIVER(q);
+    int n = of->columns(q);
+    if (mode == ONE_COLUMN) return of->value(th, q, (int)q->column);
+    if (q->names.t != T_ARR) { q->names = ARR(arr_new(th)); for (int i = 0; i < n; i++) arr_push(th, q->names.a, of->title(th, q, i)); }
     Arr *r = arr_make(th, (u32)n);
     for (int i = from; i < n; i++) {
-        Value x = query_value(th, q, i);
+        Value x = of->value(th, q, i);
         i64 k; Str *s;
         if (mode != BY_NUMBER) { key_norm(q->names.a->v + i, &k, &s); set(th, arr_slot(th, r, k, s), mode == BY_BOTH ? copy(x) : x); }
         if (mode == BY_NUMBER) arr_push(th, r, x);
@@ -638,23 +771,24 @@ static const char *query_mode(Query *q, i64 *mode, Value *with, bool all) { // w
     return NULL;
 }
 static Value query_all(Th *th, Query *q, i64 mode) {
+    const Driver *of = DRIVER(q);
     i64 groups = mode & ~0xFFFFll, how = mode & 0xFFFF;
-    int n = sqlite3_column_count(q->s);
+    int n = of->columns(q);
     Arr *r = arr_new(th);
     if (n && how == ONE_COLUMN && (q->column < 0 || q->column >= n)) { drop(th, ARR(r)); RAISE("ValueError", "Invalid column index"); }
     if (n && how == PAIRS && n != 2) { drop(th, ARR(r)); RAISE("PDOException", "SQLSTATE[HY000]: General error: PDO.FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns."); }
-    while (q->at == SQLITE_ROW) {
+    while (q->at == A_ROW) {
         if (!groups && how != PAIRS) arr_push(th, r, query_row(th, q, how, 0));
         else {
             i64 k; Str *s;
-            Value name = query_value(th, q, 0), x = how == PAIRS ? query_value(th, q, 1) : query_row(th, q, how, 1);
+            Value name = of->value(th, q, 0), x = how == PAIRS ? of->value(th, q, 1) : query_row(th, q, how, 1);
             if (name.t != T_INT) set(th, &name, STR(to_str(th, &name)));
             key_norm(&name, &k, &s);
             Value *at = arr_slot(th, r, k, s);
             if (groups == IN_GROUPS) arr_push(th, writable(th, at), x); else set(th, at, x);
             drop(th, name);
         }
-        if (!query_step(q)) { drop(th, ARR(r)); return db_wrong(th, sqlite3_db_handle(q->s)); }
+        if (!query_step(q)) { drop(th, ARR(r)); return db_wrong(th, DB(MEM(q->db))); }
     }
     return ARR(r);
 }
@@ -665,82 +799,121 @@ static Value query_bind(Th *th, Query *q, Value key, Value *x, i64 kind) { // ke
     else {
         char b[200];
         snprintf(b, sizeof b, "%s%s", *key.s->s == ':' ? "" : ":", key.s->s);
-        at = sqlite3_bind_parameter_index(q->s, b);
+        at = DRIVER(q)->find(q, b);
         if (!at) return db_error(th, "HY000", "General error", SQLITE_RANGE, "column index out of range");
     }
     if (x->t == T_ARR || x->t == T_FN || x->t == T_MEM) RAISE("TypeError", "a value of type %s cannot go into a query", type_names[x->t]);
-    i64 i;
-    int e;
-    if (x->t == T_NULL || kind == 0) e = sqlite3_bind_null(q->s, at);
-    else if (x->t == T_INT || x->t == T_BOOL || (kind == 1 && to_int(*x, &i))) e = sqlite3_bind_int64(q->s, at, x->t == T_INT || x->t == T_BOOL ? x->i : i);
-    else if (x->t == T_FLT) e = sqlite3_bind_double(q->s, at, x->d);
-    else e = kind == 3 ? sqlite3_bind_blob64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT) : sqlite3_bind_text64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT, SQLITE_UTF8);
-    return e == SQLITE_OK ? BOOL(1) : db_wrong(th, sqlite3_db_handle(q->s));
+    i64 i = x->i;
+    if (x->t == T_NULL) kind = 0;
+    else if (kind) kind = x->t == T_INT || x->t == T_BOOL || (kind == 1 && to_int(*x, &i)) ? 1 : kind == 1 ? 2 : kind;
+    return DRIVER(q)->bind(q, at, x, kind, i) ? YES : db_wrong(th, DB(MEM(q->db)));
 }
-static Value query_new(Th *th, Mem *db, Str *sql) {
+static Value query_new(Th *th, Mem *db, Str *sql, size_t *end) { // what it is of the text, from the beginning to end
     struct Stdx *x = stdx_of(th);
     Db *d = DB(MEM(db));
-    sqlite3_stmt *s;
-    if (!sql->len) RAISE("ValueError", "(): Argument #1 ($query) must not be empty");
-    if (sqlite3_prepare_v2(d->db, sql->s, (int)sql->len, &s, NULL)) return db_wrong(th, d->db);
+    void *s = d->of->prepare(d, sql->s, sql->len, end);
+    if (d->code) return db_wrong(th, d);
     if (!x->query) x->query = thing_type(th, "PDOStatement", query_end, query_each, NULL);
     Query *q = take(th, sizeof *q);
     *q = (Query){.s = s, .db = copy(MEM(db)).m, .mode = d->mode};
     return thing(th, x->query, q);
 }
-static Value query_run(Th *th, Query *q) { return query_step(q) ? BOOL(1) : db_wrong(th, sqlite3_db_handle(q->s)); }
+typedef struct Run { uv_timer_t t; Th *th; PhTicket who; Value q, ok; Str *sql; size_t at; double until; u64 pause; } Run; // sql: other commands follow, from at. ok: what who asked gets. pause: ms, before another look
+static void run_end(Th *th, Run *r) { drop(th, r->q); drop(th, r->ok); if (r->sql) drop(th, STR(r->sql)); }
+static Value run_go(Th *th, Run *r) { // T_UNDEF: it is not over
+    Query *q = QUERY(r->q);
+    Db *d = DB(MEM(q->db));
+    while (q->s) {
+        d->here = false;
+        int at = d->of->step(q);
+        if (at == LATER) { r->pause = 0; return (Value){.t = T_UNDEF}; }
+        if (at == TAKEN && ph_now() < r->until) { if (r->pause < 50) r->pause = r->pause * 2 + 1; return (Value){.t = T_UNDEF}; }
+        q->at = at;
+        if (at != A_ROW && at != NO_MORE) return db_wrong(th, d);
+        if (!r->sql) break;
+        if (at == A_ROW) continue;
+        size_t end;
+        d->of->end(q);
+        q->s = d->of->prepare(d, r->sql->s + r->at, r->sql->len - r->at, &end);
+        r->at += end;
+        if (d->code) return db_wrong(th, d);
+    }
+    return r->ok.t == T_NULL ? INT(q->changed) : copy(r->ok);
+}
+static void run_again(uv_timer_t *t) {
+    Run *r = (Run *)t;
+    Th *th = r->th;
+    bool here = task_at(th, r->who); // or it was cancelled
+    Value v = here ? run_go(th, r) : NIL;
+    if (v.t == T_UNDEF) { uv_timer_start(t, run_again, r->pause, 0); return; }
+    if (here) ends(th, r->who, v); else if (QUERY(r->q)->s) DRIVER(QUERY(r->q))->reset(QUERY(r->q));
+    QUERY(r->q)->busy = false;
+    run_end(th, r);
+    uv_close((uv_handle_t *)t, handle_free);
+}
+static Value run(Th *th, Value q, Str *sql, size_t at, Value ok) { // q and ok are taken
+    Run one = {.th = th, .q = q, .ok = ok, .sql = sql ? copy(STR(sql)).s : NULL, .at = at, .until = ph_now() + DB(MEM(QUERY(q)->db))->wait}, *r;
+    Value v = run_go(th, &one);
+    if (v.t != T_UNDEF) { run_end(th, &one); return v; }
+    *(r = malloc(sizeof *r)) = one;
+    QUERY(q)->busy = true;
+    r->who = ph_waits(th, -1);
+    uv_timer_init(uv(th), &r->t);
+    uv_timer_start(&r->t, run_again, r->pause, 0);
+    return NIL;
+}
+static Value db_exec(Th *th, Mem *db, Value sql, Value ok) { // all the commands of the text
+    size_t end = 0;
+    Value q = query_new(th, db, sql.s, &end);
+    return th->failed ? q : run(th, q, sql.s, end, ok);
+}
 
 static Value db_set(Th *th, Db *d, i64 what, Value *x) {
     if (what == 3) { if (x->t == T_INT && x->i == 2) return BOOL(1); RAISE("ValueError", "errors are always thrown: only PDO.ERRMODE_EXCEPTION"); }
     if (what == 19) { Query q = {.mode = BY_BOTH}; i64 mode = x->t == T_INT ? x->i : -1; const char *no = query_mode(&q, &mode, NULL, false); if (no) RAISE("ValueError", "(): Argument #2 ($value) %s", no); d->mode = mode; return BOOL(1); }
-    if (what == 2 && x->t == T_INT) { sqlite3_busy_timeout(d->db, (int)x->i * 1000); return BOOL(1); }
+    if (what == 2 && x->t == T_INT) { d->wait = (double)x->i; return BOOL(1); }
     return BOOL(0);
 }
 STD(PDO) {
     struct Stdx *x = stdx_of(th);
     const char *dsn = v[0].s->s;
     if (!strchr(dsn, ':')) RAISE("PDOException", "PDO(): Argument #1 ($dsn) must be a valid data source name");
-    if (strncmp(dsn, "sqlite:", 7)) RAISE("PDOException", "could not find driver");
-    sqlite3 *db;
-    if (sqlite3_open_v2(dsn + 7, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | (strncmp(dsn + 7, "file:", 5) ? 0 : SQLITE_OPEN_URI), NULL)) {
-        Value e = db_error(th, "HY000", NULL, sqlite3_errcode(db), sqlite3_errmsg(db));
-        sqlite3_close(db);
-        return e;
-    }
-    sqlite3_busy_timeout(db, 60000);
-    if (!x->pdo) x->pdo = thing_type(th, "PDO", db_end, NULL, NULL);
+    const Driver *of = NULL;
+    size_t len = (size_t)(strchr(dsn, ':') - dsn);
+    for (size_t i = 0; i < sizeof drivers / sizeof *drivers; i++) if (len == strlen(drivers[i].name) && !memcmp(dsn, drivers[i].name, len)) of = drivers + i;
+    if (!of) RAISE("PDOException", "could not find driver");
     Db *d = take(th, sizeof *d);
-    *d = (Db){db, BY_BOTH};
+    *d = (Db){.of = of, .mode = BY_BOTH, .wait = 60};
+    if (!of->open(d, dsn + len + 1)) { Value e = db_error(th, "HY000", NULL, d->code, d->why); db_end(th, d); return e; }
+    if (!x->pdo) x->pdo = thing_type(th, "PDO", db_end, NULL, NULL);
     Value r = thing(th, x->pdo, d);
     if (v[3].t == T_ARR) EACH(v[3].a, i, o) { Value k = key_at(v[3].a, i), e = k.t == T_INT ? db_set(th, d, k.i, o) : NIL; if (th->failed) { drop(th, r); return e; } }
     return r;
 }
 STD(pdo_exec) {
-    Db *d = DB(v[0]);
     if (!v[1].s->len) RAISE("ValueError", "(): Argument #1 ($statement) must not be empty");
-    return sqlite3_exec(d->db, v[1].s->s, NULL, NULL, NULL) ? db_wrong(th, d->db) : INT(sqlite3_changes64(d->db));
+    return db_exec(th, v[0].m, v[1], NIL);
 }
-STD(pdo_prepare) { return query_new(th, v[0].m, v[1].s); }
+STD(pdo_prepare) { size_t end; if (!v[1].s->len) RAISE("ValueError", "(): Argument #1 ($query) must not be empty"); return query_new(th, v[0].m, v[1].s, &end); }
 STD(pdo_query) {
-    Value q = query_new(th, v[0].m, v[1].s);
+    Value q = f_pdo_prepare(th, n, v);
     if (th->failed) return q;
     const char *no = v[2].t == T_INT ? query_mode(QUERY(q), &v[2].i, v[3].t == T_INT ? v + 3 : NULL, false) : NULL;
     if (no) { drop(th, q); RAISE("ValueError", "(): Argument #2 ($fetchMode) %s", no); }
     if (v[2].t == T_INT) QUERY(q)->mode = v[2].i;
-    Value e = query_run(th, QUERY(q));
-    if (!th->failed) return q;
-    drop(th, q);
-    return e;
+    return run(th, q, NULL, 0, copy(q));
 }
-STD(pdo_last) { char b[24]; snprintf(b, sizeof b, "%lld", (long long)sqlite3_last_insert_rowid(DB(v[0])->db)); return str_lit(th, b); }
-static Value db_turn(Th *th, Db *d, bool in, const char *sql) { // a transaction begins, or ends
-    if (in != !sqlite3_get_autocommit(d->db)) RAISE("PDOException", in ? "There is no active transaction" : "There is already an active transaction");
-    return sqlite3_exec(d->db, sql, NULL, NULL, NULL) ? db_wrong(th, d->db) : BOOL(1);
+STD(pdo_last) { char b[24]; snprintf(b, sizeof b, "%lld", (long long)DB(v[0])->of->last(DB(v[0]))); return str_lit(th, b); }
+static Value db_turn(Th *th, Value db, bool in, const char *what) { // a transaction begins, or ends
+    if (in != DB(db)->of->in(DB(db))) RAISE("PDOException", in ? "There is no active transaction" : "There is already an active transaction");
+    Value sql = str_lit(th, what), r = db_exec(th, db.m, sql, YES);
+    drop(th, sql);
+    return r;
 }
-STD(pdo_begin) { return db_turn(th, DB(v[0]), false, "BEGIN"); }
-STD(pdo_commit) { return db_turn(th, DB(v[0]), true, "COMMIT"); }
-STD(pdo_back) { return db_turn(th, DB(v[0]), true, "ROLLBACK"); }
-STD(pdo_in) { return BOOL(!sqlite3_get_autocommit(DB(v[0])->db)); }
+STD(pdo_begin) { return db_turn(th, v[0], false, "BEGIN"); }
+STD(pdo_commit) { return db_turn(th, v[0], true, "COMMIT"); }
+STD(pdo_back) { return db_turn(th, v[0], true, "ROLLBACK"); }
+STD(pdo_in) { return BOOL(DB(v[0])->of->in(DB(v[0]))); }
 STD(pdo_quote) {
     if (memchr(v[1].s->s, 0, v[1].s->len)) RAISE("PDOException", "SQLite PDO.quote does not support null bytes");
     Str *s = str_new(th, "'", 1);
@@ -750,42 +923,44 @@ STD(pdo_quote) {
 STD(pdo_get) {
     switch (v[1].i) {
     case 3: return INT(2);
-    case 4: case 5: return str_lit(th, sqlite3_libversion());
-    case 16: return str_lit(th, "sqlite");
+    case 4: case 5: return str_lit(th, DB(v[0])->of->version());
+    case 16: return str_lit(th, DB(v[0])->of->name);
     case 19: return INT(DB(v[0])->mode);
     }
     RAISE("PDOException", "SQLSTATE[IM001]: Driver does not support this function: driver does not support that attribute");
 }
 STD(pdo_set) { return db_set(th, DB(v[0]), v[1].i, v + 2); }
 
+#define IDLE(q, v) Query *q = QUERY(v); if (q->busy) RAISE("Error", "another coroutine is using this statement")
 STD(st_execute) {
-    Query *q = QUERY(v[0]);
-    if (q->at == SQLITE_ROW) sqlite3_reset(q->s);
+    IDLE(q, v[0]);
+    if (q->at == A_ROW) DRIVER(q)->reset(q);
     q->at = 0;
     if (v[1].t == T_ARR) EACH(v[1].a, i, x) {
         Value k = key_at(v[1].a, i), e = query_bind(th, q, k.t == T_INT ? INT(k.i + 1) : k, x, 2);
         if (th->failed) return e;
     }
-    return query_run(th, q);
+    return run(th, copy(v[0]), NULL, 0, YES);
 }
-STD(st_bind) { Query *q = QUERY(v[0]); if (q->at == SQLITE_ROW) { sqlite3_reset(q->s); q->at = SQLITE_DONE; } return query_bind(th, q, v[1], v + 2, v[3].i); }
+STD(st_bind) { IDLE(q, v[0]); if (q->at == A_ROW) { DRIVER(q)->reset(q); q->at = NO_MORE; } return query_bind(th, q, v[1], v + 2, v[3].i); }
 static Value query_fetch(Th *th, Query *q, i64 mode) {
-    if (q->at != SQLITE_ROW) return NO;
-    if ((mode & 0xFFFF) == ONE_COLUMN && (q->column < 0 || q->column >= sqlite3_column_count(q->s))) RAISE("ValueError", "Invalid column index");
+    const Driver *of = DRIVER(q);
+    if (q->at != A_ROW) return NO;
+    if ((mode & 0xFFFF) == ONE_COLUMN && (q->column < 0 || q->column >= of->columns(q))) RAISE("ValueError", "Invalid column index");
     Value r;
     if ((mode & 0xFFFF) == PAIRS) {
-        if (sqlite3_column_count(q->s) != 2) RAISE("PDOException", "SQLSTATE[HY000]: General error: PDO.FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns.");
+        if (of->columns(q) != 2) RAISE("PDOException", "SQLSTATE[HY000]: General error: PDO.FETCH_KEY_PAIR fetch mode requires the result set to contain exactly 2 columns.");
         i64 k; Str *s;
-        Value name = query_value(th, q, 0);
+        Value name = of->value(th, q, 0);
         if (name.t != T_INT) set(th, &name, STR(to_str(th, &name)));
         key_norm(&name, &k, &s);
         r = ARR(arr_new(th));
-        set(th, arr_slot(th, r.a, k, s), query_value(th, q, 1));
+        set(th, arr_slot(th, r.a, k, s), of->value(th, q, 1));
         drop(th, name);
     } else r = query_row(th, q, mode & 0xFFFF, 0);
     if (query_step(q)) return r;
     drop(th, r);
-    return db_wrong(th, sqlite3_db_handle(q->s));
+    return db_wrong(th, DB(MEM(q->db)));
 }
 STD(st_fetch) {
     i64 mode = v[1].i;
@@ -809,8 +984,8 @@ STD(st_mode) {
     return BOOL(1);
 }
 STD(st_rows) { return INT(QUERY(v[0])->changed); }
-STD(st_columns) { return INT(QUERY(v[0])->at ? sqlite3_column_count(QUERY(v[0])->s) : 0); }
-STD(st_close) { Query *q = QUERY(v[0]); sqlite3_reset(q->s); q->at = SQLITE_DONE; return BOOL(1); }
+STD(st_columns) { return INT(QUERY(v[0])->at ? DRIVER(QUERY(v[0]))->columns(QUERY(v[0])) : 0); }
+STD(st_close) { IDLE(q, v[0]); DRIVER(q)->reset(q); q->at = NO_MORE; return BOOL(1); }
 
 // ------------------------------------------------------------------- files, sockets, processes: the functions of PHP, on libuv
 

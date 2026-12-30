@@ -8,8 +8,8 @@ fn ask($path, $o = []) { // status, text
     return curl_getinfo($c, CURLINFO_HTTP_CODE) ~ " " ~ ($r === false ? preg_replace("/^.*stream \\d+/", "stream", curl_error($c)) : $r) ~ "\n";
 }
 fn trial($version, $options) {
-    $s = stream_socket_server("tcp://127.0.0.1:0"); $globals.at = stream_socket_get_name($s, false); $globals.version = $version; $globals.log = channel(9);
-    $t = runco http_serve($s, fn($req) {
+    $globals.version = $version; $globals.log = channel(9);
+    $page = fn($req) {
         switch ($req.path) {
             case "/big": echo str_repeat("0123456789", 100000); break;
             case "/pieces": foreach ([1, 2, 3] as $i) { echo "piece $i;"; flush(); } break;
@@ -22,7 +22,11 @@ fn trial($version, $options) {
             case "/slow": sleep(0.05); echo $req.query.n; break;
             default: unset($req.headers.accept, $req.headers.host); echo json_encode($req, JSON_UNESCAPED_SLASHES);
         }
-    }, $options);
+    };
+    while (true) { // the port is any that is free, but HTTP/3 wants the same one for UDP too, and Windows keeps some for itself
+        $s = stream_socket_server("tcp://127.0.0.1:0"); $globals.at = stream_socket_get_name($s, false); $t = runco http_serve($s, $page, $options);
+        try { $t.wait(0.01); } catch (TimeoutError $e) { break; } catch (Error $e) {}
+    }
     if ($options.threads === 1) {
         echo ask("/a%20b?x=1&y[]=2"), ask("/form", [CURLOPT_POSTFIELDS: "a=1&b[]=2", CURLOPT_COOKIE: "q=1; r=2", CURLOPT_HTTPHEADER: ["X-Mine: 1", "X-Mine: 2"]]), ask("/put", [CURLOPT_CUSTOMREQUEST: "PUT", CURLOPT_POSTFIELDS: str_repeat("x", 20)]);
         echo ask("/pieces"), ask("/none"), ask("/error"), ask("/fail"), ask("/head", [CURLOPT_NOBODY: true]), ask("/a", [CURLOPT_POSTFIELDS: str_repeat("x", 200000)]), ask("/a", [CURLOPT_HTTPHEADER: array_map(fn($i) => "X-$i: " ~ str_repeat("x", 15000), range(1, 5))]);

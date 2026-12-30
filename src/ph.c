@@ -5904,6 +5904,7 @@ static Fn *std_make(Th *th, const Std *std) {
                 s += n;
             }
         } else if (!f->more) f->nmin = (u16)(f->nparams + 1);
+        fix(&p->def, false); // threads can be here already
         f->nparams++;
         if (*s == ',') s += 2;
     }

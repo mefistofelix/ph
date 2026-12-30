@@ -606,7 +606,30 @@ warnings the reason is in `error_get_last()`. Wrong arguments, a closed stream, 
 `curl_exec`, that is written in ph, empties it. So those functions can wait, throw and use anything, and the transfer stops by itself while they are slow. The names of the
 `CURLOPT_*` and what each one wants are asked to curl, so a new version brings its own.
 
-**Databases.** `PDO` with SQLite. `execute` binds each value with its own type, while PHP makes them all texts. The default of `fetch` is `FETCH_BOTH`, as in PHP: every column twice,
+**Databases.** `PDO` with two drivers: `sqlite:file.db` and `turso:file.db`, both with `:memory:`. [Turso](https://github.com/tursodatabase/turso) is SQLite done again in Rust: the same language, the same files, and two things more:
+`pragma journal_mode = 'mvcc'` with `begin concurrent`, that is many who write together, and its `step` that can stop in the middle. A driver is one row of functions (`Driver` in `stdlibx.c`), and the rest of PDO does not know which one it has.
+
+- *Who finds the file taken waits alone.* If somebody is writing, the coroutine waits, up to `PDO.ATTR_TIMEOUT` seconds (60, as in PHP), and the others of its thread go on: a handler that sleeps, as everybody does with SQLite,
+  would stop the very coroutine that has to commit. After 1, 3, 7… 63 ms it tries again. With Turso also a long query lets the others go on, each 2 ms, while it reads from the disk.
+- *They are asked here, not in another thread*: most answers take less than the way there and back.
+- *A connection is of a thread*, and each thread opens its own. Another process can open the same file with SQLite, not with Turso, that keeps it for itself.
+- *A commit*: SQLite is compiled with `synchronous = normal`, that with `journal_mode = wal` can lose the last commits if the power goes, never the file; Turso begins with `full`. With the same choice they cost the same: 300 commits 5 ms or 105 ms.
+
+| ms, file of 300 thousand rows, median of three | SQLite 3.53.2 | Turso 0.8.4 |
+|---|---|---|
+| 300 thousand `insert` in a transaction | 226 | 710 |
+| `create index` | 82 | 421 |
+| `sum` over all the rows | 41 | 48 |
+| 100 thousand `select` by index | 774 | 700 |
+| 100 thousand `select` by id | 308 | 126 |
+| 200 thousand rows to an array | 66 | 70 |
+| `order by` without an index | 27 | 85 |
+| `group by` | 95 | 171 |
+| `update` of 100 thousand rows with an index | 751 | 1384 |
+
+So SQLite stays the one to begin with, and Turso is for many who write together.
+
+`execute` binds each value with its own type, while PHP makes them all texts. The default of `fetch` is `FETCH_BOTH`, as in PHP: every column twice,
 by name and by number: `FETCH_ASSOC` takes a quarter less. `foreach` on a statement takes all the rows first; `fetch` takes one at a time.
 
 **YAML.** `yaml_parse`, `yaml_emit` and those for files, with the rules of the extension of PHP, that are those of YAML 1.1: `no` is false, `1:30` is 90, and `yaml_emit` puts quotes around the texts
@@ -766,7 +789,7 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
 | TLS | AWS-LC | done; `openssl_*` not yet |
-| SQL | SQLite, turso | SQLite done |
+| SQL | SQLite, turso | done |
 | HTML and its DOM, CSS selectors | Lexbor | |
 | YAML | libyaml | done |
 | JSONata | jsonata | |
@@ -805,7 +828,12 @@ The only thing to install is Task. In an empty folder, `task -t https://raw.gith
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
 4. NASM, only to build *for* Windows on x86-64, from any system: AWS-LC gives its assembler for the others in the language that the compiler reads by itself, and for that one only in the language of NASM. It is compiled by zig from its sources: ready there is not one for each system.
 5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
-6. rustup, when the first library in Rust comes, with zig as the linker.
+6. Rust, by rustup, for Turso: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
+
+**A library in Rust** is the only one built with its own build system, cargo: nothing else resolves its crates. It gives one static archive (72 MB, of which 14 end in ph), its C is compiled by zig, and zig links it with the rest, so neither
+Visual Studio nor gcc are needed. For Windows the archive is made for the target `gnullvm`, the ABI of zig, by a compiler for `gnu`, the only one that has a linker of its own for the programs that cargo runs on the way; on Linux that linker is zig.
+Turso is taken from its official C interface (`sdk-kit`), with two changes made by the recipe: without `build.rs`, that wants `windres` for a DLL, and without the line that at each new run of a statement forgets the values bound to it, that SQLite and PHP keep.
+Whole-program optimization takes 3 minutes more and gives 5% less; the profile for size gives 3 MB less, and inserts take 30% more: neither is used. A second library in Rust will have to be in the same archive, or the library of Rust would be there twice.
 
 What is on the computer already is used if the variables `ZIG`, `HX` and `NASM` say where it is.
 
@@ -819,7 +847,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2 and HTTP/3: **done**. Then HTML, turso.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2, HTTP/3, Turso: **done**. Then HTML, JSONata.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

@@ -7,6 +7,7 @@
 #
 # Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The rest comes the first time it is needed: curl or
 # wget, of the system, take hx; hx takes and unpacks the compiler, in tools/, and the sources of ph and of the libraries, in deps/. The build system of a library is never used: its files and its options are written here.
+# Only for Turso, that is in Rust, there is cargo.
 version: '3'
 set: [errexit, nounset, pipefail]
 
@@ -15,26 +16,30 @@ vars:
   ZIG_VERSION: 0.17.1
   HX_VERSION: 1.0.24
   NASM_VERSION: '3.02' # or it would be a number
+  RUST_VERSION: 1.101.0
+  RUSTUP_VERSION: 1.29.4
   HX_SHA256: '{{if eq OS "windows"}}600ad92f63e5773f362acf17d8787c7102498ec1bb870d522f6a702a6ad1f291{{else}}95b9735de2e34fb8d8ab8ff526e44eec57964dc93fb52a00887fc8855d95be95{{end}}'
   CPU: '{{if eq ARCH "amd64"}}x86_64{{else}}aarch64{{end}}'
   SYSTEM: '{{if eq OS "darwin"}}macos{{else}}{{OS}}{{end}}'
   ZIG: '{{.ZIG | default (printf "tools/zig-%s-%s-%s/zig%s" .CPU .SYSTEM .ZIG_VERSION exeExt)}}'
   HX: '{{.HX | default (printf "tools/hx-%s%s" .HX_VERSION exeExt)}}'
   NASM: '{{.NASM | default (printf "tools/nasm-%s%s" .NASM_VERSION exeExt)}}'
+  RUST_HOST: '{{.CPU}}-{{if eq OS "windows"}}pc-windows-gnu{{if eq ARCH "arm64"}}llvm{{end}}{{else if eq OS "darwin"}}apple-darwin{{else}}unknown-linux-gnu{{end}}'
   HOST: '{{.CPU}}-{{.SYSTEM}}{{if eq OS "windows"}}-gnu{{else if eq OS "linux"}}-gnu.2.28{{end}}'
   TARGET: '{{.TARGET | default .HOST}}'
+  RUST: 'export RUSTUP_HOME="$PWD/tools/rust" CARGO_HOME="$PWD/tools/rust" RUSTUP_TOOLCHAIN={{.RUST_VERSION}}-{{.RUST_HOST}}'
   B: 'build/{{.TARGET}}' # what is made on the way, for each target
   O: 'out{{if ne .TARGET .HOST}}/{{.TARGET}}{{end}}'
   EXE: '{{if contains "windows" .TARGET}}.exe{{end}}'
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/turso.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} {{.B}}/CoreFoundation.tbd{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, libuv, curl, llhttp, libyaml]
+    deps: [stencils, timelib, pcre2, sqlite, turso, libuv, curl, llhttp, libyaml]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -136,6 +141,39 @@ tasks:
           OPTIONS: >-
             -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
             -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
+
+  turso: # databases: SQLite done again in Rust. cargo is the only build system in use, since for a Rust library there is no other way: its C goes to zig
+    internal: true
+    label: turso for {{.TARGET}}
+    deps: [rust]
+    status: ['test -s {{.B}}/turso.a']
+    vars:
+      TO: '{{index (splitList "-" .TARGET) 0}}-{{if .WIN}}pc-windows-gnullvm{{else if contains "macos" .TARGET}}apple-darwin{{else}}unknown-linux-{{if contains "musl" .TARGET}}musl{{else}}gnu{{end}}{{end}}'
+    cmds:
+      - '"{{.HX}}" -delpathseg 1 https://github.com/tursodatabase/turso/releases/download/v0.8.4/source.tar.gz deps/turso > /dev/null'
+      - rm -f deps/turso/sdk-kit/build.rs # it wants windres, for a DLL
+      - f=deps/turso/sdk-kit/src/rsapi.rs; s=$(cat $f); echo "${s/stmt.clear_bindings();/}" > $f # in SQLite, and in PHP, a statement that starts again keeps its values
+      - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
+      - >-
+        {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow
+        CFLAGS="-target {{.TARGET}} -O3 -fno-sanitize=all" {{if ne OS "windows"}}CARGO_TARGET_{{.RUST_HOST | upper | replace "-" "_"}}_LINKER="$PWD/tools/rust/cc"{{end}} &&
+        tools/rust/bin/cargo rustc --locked --quiet --manifest-path deps/turso/Cargo.toml --target-dir build/rust -p turso_sdk_kit --profile lib-release --crate-type staticlib --target {{.TO}}
+      - if: '{{contains "macos" .TARGET}}' # what the system has and zig does not know, for the name of the time zone
+        cmd: >-
+          printf '%s\n' '--- !tapi-tbd' 'tbd-version: 4' 'targets: [arm64-macos, x86_64-macos]' "install-name: '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'" 'exports:' '  - targets: [arm64-macos, x86_64-macos]'
+          '    symbols: [_CFRelease, _CFStringGetBytes, _CFStringGetCStringPtr, _CFStringGetLength, _CFTimeZoneCopySystem, _CFTimeZoneGetName, _CFTimeZoneResetSystem]' '...' > {{.B}}/CoreFoundation.tbd
+      - cp build/rust/{{.TO}}/lib-release/libturso_sdk_kit.a {{.B}}/turso.a
+
+  rust: # its compiler, in tools/ with all it has: what is on the computer is not touched
+    internal: true
+    run: once
+    deps: [zig, hx]
+    status: ['test -f tools/rust/bin/cargo{{exeExt}}']
+    vars: {NAME: 'tools/rustup-init{{exeExt}}'}
+    cmds:
+      - '"{{.HX}}" -do 1 https://static.rust-lang.org/rustup/archive/{{.RUSTUP_VERSION}}/{{.RUST_HOST}}/rustup-init{{exeExt}} {{.NAME}} > /dev/null && chmod +x {{.NAME}}'
+      - '{{.RUST}} && export RUSTUP_INIT_SKIP_PATH_CHECK=yes && {{.NAME}} -y -q --no-modify-path --profile minimal --default-host {{.RUST_HOST}} --default-toolchain $RUSTUP_TOOLCHAIN'
+      - printf '#!/bin/sh\nexec "%s" cc "$@"\n' "$PWD/{{.ZIG}}" > tools/rust/cc && chmod +x tools/rust/cc # who links what cargo runs on the way. Windows does not need it
 
   libuv: # files, sockets, processes
     internal: true

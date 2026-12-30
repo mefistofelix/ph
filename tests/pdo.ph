@@ -1,7 +1,8 @@
-// PDO on SQLite: what PHP gives
+// PDO: what PHP gives, on SQLite and on Turso
 fn show($x) { echo json_encode($x, 1024 + 256), "\n"; }
 fn try_it($f) { try { show($f()); } catch (Error $e) { echo $e.type, ": ", $e.message, "\n"; } }
-$db = PDO("sqlite::memory:");
+foreach (["sqlite", "turso"] as $driver) {
+$db = PDO("$driver::memory:");
 show($db.exec("create table t (id integer primary key, name text unique, price real, data blob); create table u (a, b)"));
 $s = $db.prepare("insert into t (name, price, data) values (?, ?, ?)");
 foreach ([["one", 1.5, null], ["two", 2, "x"], ["three", null, "è"]] as $row) show([$s.execute($row), $s.rowCount(), $db.lastInsertId()]);
@@ -17,7 +18,7 @@ show($db.query("select name from t order by 1").fetchAll(PDO.FETCH_COLUMN));
 show($db.query("select id, name from t").fetchAll(PDO.FETCH_COLUMN, 1));
 show($db.query("select 1, 'a' as x, 2.5 as x, null as '7'").fetchAll(PDO.FETCH_ASSOC));
 show($db.query("select 1, 'a' as x, 2.5 as x, null as '7'").fetch(PDO.FETCH_BOTH));
-$s = $db.prepare("select name from t where id = :id or name = :name");
+$s = $db.prepare("select name from t where id = :id or name = :name order by id desc");
 $s.bindValue("id", 2, PDO.PARAM_INT); $s.bindValue(":name", "one"); show($s.execute()); show($s.fetchAll(PDO.FETCH_COLUMN));
 show($s.execute([":id": 3, "name": "two"])); show($s.fetchColumn()); show($s.fetchColumn()); show($s.fetchColumn());
 $s.execute([":id": 1, "name": "?"]); $s.setFetchMode(PDO.FETCH_NUM); foreach ($s as $row) show($row);
@@ -29,7 +30,8 @@ show($db.query("select 9223372036854775807, -1, 1e300, '', x'410042'").fetch(PDO
 try_it(fn() => $db.commit()); try_it(fn() => $db.query("select * from nothing")); try_it(fn() => $db.exec("insert into t (name) values ('one')"));
 try_it(fn() => $db.prepare("select")); try_it(fn() => $db.prepare("select ?").execute(["a", "b"])); try_it(fn() => $db.prepare("select :a").execute(["c": 1])); try_it(fn() => $db.query(""));
 try_it(fn() => $db.query("select 1").fetchAll(PDO.FETCH_COLUMN, 4)); try_it(fn() => $db.query("select 1").fetchAll(PDO.FETCH_KEY_PAIR)); try_it(fn() => $db.query("select 1").fetchColumn(3));
-try_it(fn() => PDO("sqlite:/no/such/dir/x.db")); try_it(fn() => PDO("nothing:x")); try_it(fn() => $db.exec([]));
+try_it(fn() => PDO("$driver:/no/such/dir/x.db")); try_it(fn() => PDO("nothing:x")); try_it(fn() => $db.exec([]));
 $db.beginTransaction(); try_it(fn() => $db.beginTransaction()); $db.rollBack();
 $db.exec("insert into u values (1, 2), (3, 4)"); foreach ($db.query("select * from u") as $i: $row) show([$i, $row]);
 show($db.prepare("select ?, ?").execute([1, 2])); show($db.query("select a from u where a > 5").fetchAll()); show($db.query("select a from u where a > 5").fetch());
+}
