@@ -633,8 +633,13 @@ The names and the options are those of PHP: `tls://`, `ssl://`, `tlsv1.2://`, `t
 Where it is different from PHP: only TLS 1.2 and 1.3; an option that is not there (`peer_fingerprint`, `capture_peer_cert`) stops instead of being ignored, since it is about security; a context may be the last argument of
 `stream_socket_enable_crypto`; TLS stays until the stream is closed.
 
-Measured (2026-12-30), one thread, a client written in ph on the same computer, in a second, plain and with TLS: a small page 45,000 and 39,000 on Windows, 158,000 and 132,000 on Linux; 100 KB 18,000 and 11,900, 52,000 and 30,600;
-a new connection each time, with TLS and a page, asked by `openssl s_time`: 2,050 on Windows, 4,170 on Linux.
+Measured (2026-12-30) with [oha](https://github.com/hatoo/oha) on the same computer, one thread for the server, requests a second:
+
+| | Windows | with TLS | Linux | with TLS |
+|---|---:|---:|---:|---:|
+| a small page, 64 connections | 41,500 | 37,800 | 67,500 | 59,100 |
+| 100 KB, 16 connections | 20,800 | 12,400 | 33,200 | 20,300 |
+| a new connection each time, 32 at once | 5,800 | 2,000 | 24,500 | 5,100 |
 
 ### HTTP server and WebSocket [done]
 
