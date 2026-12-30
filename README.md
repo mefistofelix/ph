@@ -8,7 +8,7 @@ The name is provisional and everything can still change.
     $pages = [runco file_get_contents("https://example.com"), runco file_get_contents("https://example.org")]; // both at once
     foreach ($pages as $p) echo strlen($p.wait()), "\n";
 
-- The arrays, the conversions and the library of PHP: strings, dates, `preg_*`, files, streams, curl, PDO with SQLite and Turso, YAML.
+- The arrays, the conversions and the library of PHP: strings, dates, `preg_*`, files, streams, curl, PDO with SQLite and Turso, YAML, HTML and XML with CSS selectors and XPath 3.1.
 - A call that waits stops only its coroutine. Threads and channels, `http_serve`, WebSocket and TLS are inside.
 - C libraries are called from their header, without glue.
 - One executable without dependencies, for Windows, Linux and macOS.

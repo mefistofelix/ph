@@ -583,8 +583,9 @@ It is checked against the real PHP: random calls, with arguments of every type, 
 
 ### Things of C [done]
 
-A database, an open file, a transfer are a value too: a pointer with a type, that is shared and never copied, is equal only to itself, has no fields, and closes when
-nobody has it any more. `PDO(...)` without `new`: ph has no classes, and a function is enough. The methods are lines of the same table, `"PDO.exec(object $this, ...)"`.
+A database, an open file, a transfer are a value too: a pointer with a type, that is shared and never copied, is equal only to itself, and closes when
+nobody has it any more. A type of C may have fields, with two functions that read and write one: `$node.textContent = "x"` is a call, and works at any depth of a path, also after a call, `$d.querySelector("p").id = "a"`.
+To write inside an array that a field gave is an error, since it would change only the copy. `PDO(...)` without `new`: ph has no classes, and a function is enough. The methods are lines of the same table, `"PDO.exec(object $this, ...)"`.
 `gettype` says `object` for all of them, also where PHP still says `resource`; `get_debug_type` says which one. `STDIN`, `STDOUT` and `STDERR` are the numbers 0, 1 and 2.
 
 ### What waits, and where [done]
@@ -649,6 +650,36 @@ up to its tree, and there the work that remains is most of ours.
 
 **JSONata.** `jsonata($expression, $data, $bindings)` for values; `jsonata_json` for a text that is already JSON and for an answer that stays JSON, without making values on the way. What is in `$bindings` is a variable of the expression, and a function of ph is a function: it cannot wait, because the
 expression is on the stack of Rust. Expressions already compiled are kept, 256 for each thread. On a big text, and only without functions of ph, the library can take more threads for itself while it works. Numbers are floats of 64 bits, as JSONata says.
+
+### HTML, XML, CSS selectors and XPath [done]
+
+    $page = HTMLDocument.createFromString($html);                 // createFromFile, createEmpty; XMLDocument has the same three
+    foreach ($page.querySelectorAll("ul > li:not(.old)") as $li) $li.classList.add("seen");
+    $page.body.append($page.createElement("hr"), "the end");
+    $links = XPath($page).evaluate('for $a in //a[@href] return concat($a, " ", $a/@href)');
+    echo $page.saveHtml();
+
+It is the new DOM of PHP (`Dom\HTMLDocument` and the others of 8.4) without `Dom\`, `new` and `->`: the same names, the same results, the same errors. A node is one thing: `$a.parentNode === $b.parentNode`. A tree that was taken out of the page
+lives as long as somebody has one of its nodes. HTML is parsed as browsers do, its encoding is found as PHP finds it. The whole tree and what works on it are in Rust: ph has a pointer to a node, and nothing is copied.
+
+What is not as in PHP:
+- **lists are arrays**: `count($l)` and `$l[0]`, not `$l.length` and `$l.item(0)`. They are what was there at that moment, and do not change with the page;
+- **XPath is 3.1**, not 1.0: `for`, `if`, `=>`, sequences, regular expressions, `string-join`, dates. A name without a prefix is one of HTML in a page of HTML, so `//p` works; in XML the prefixes of the document are known. `query` always
+  gives an array, and so does `evaluate` for nodes, even one or none; of the values, one comes alone, none or many are an array. Where 1.0 took the first of many nodes in silence, 3.1 says it is an error: `string((//a)[1])`. Maps and arrays do not come out: `?*` takes what is inside. No functions of ph in an expression;
+- a document has no node for its `<!DOCTYPE>`, that is kept and written again; CDATA becomes text; what is in a `<template>` is a child of it like any other, so selectors and XPath find it too, and those of PHP and of browsers do not;
+- not there: `compareDocumentPosition`, `Attr` made by itself, canonical XML, the validation of a DTD or a schema, the old `DOMDocument`, SimpleXML. A document can have 65,536 different names at most.
+
+The best of several runs, in ms, Windows x86-64, against PHP 8.6 (lexbor and libxml2, all in C):
+
+| | news, 31 KB | documentation, 162 KB | encyclopedia, 1.3 MB | a specification, 2.6 MB |
+|---|---:|---:|---:|---:|
+| parse | 1.3 / 0.5 | 2.9 / 1.3 | 28 / 23 | 55 / 39 |
+| write | 0.2 / 0.3 | 0.4 / 1.2 | 5 / 14 | 11 / 27 |
+| `a[href]` | 0.04 / 0.03 | 0.06 / 0.03 | 0.6 / 0.4 | 2.2 / 1.3 |
+| `//a[contains(@href, "http")]` | 1.9 / 0.1 | 3.5 / 0.2 | 34 / 2 | 115 / 11 |
+
+XPath costs 1 to 2 ms for a thousand nodes each time it goes down with `//`, and 6 ms more the first time in a program. A selector is much faster where it is enough. Parentheses and calls inside each other cost double at each level in its parser: 12 levels are 27 ms, 16 are half a second,
+once for each expression, since those already compiled are kept, 256 for each thread. An expression cannot read files, the environment or the network. Even so it must not come from outside: a text from outside goes in it through `XPath.quote`.
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
@@ -806,7 +837,8 @@ A library is taken only if it is well maintained, well known and used by importa
 | WebSocket, server and client | our own, 100 lines on the streams | done |
 | TLS | AWS-LC | done; `openssl_*` not yet |
 | SQL | SQLite, turso | done |
-| HTML and its DOM, CSS selectors | Lexbor | |
+| HTML, XML and their DOM, CSS selectors | html5ever, selectors, xot | done |
+| XPath 3.1 | xee | done |
 | YAML | libyaml | done |
 | JSONata | jsonata-rs | done |
 | Passwords, encryption | libsodium | |
@@ -820,6 +852,11 @@ and no JIT. ICU would only add its data, tens of megabytes.
 a server too. ngtcp2 and nghttp3 are by the same author, only C, without dependencies, and are what curl uses for HTTP/3: one library for both sides. quiche is Rust, lsquic wants BoringSSL, msquic has no HTTP/3.
 
 **Why jsonata-rs.** It passes the whole suite of the language, 2,006 cases of 2,006, and a page of 5 MB takes 6 to 33 ms. [jsonata-cpp](https://github.com/rayokota/jsonata-cpp) is 60 to 80 times slower and stopped on some of the cases; the original is JavaScript.
+
+**Why html5ever, selectors, xot and xee.** [html5ever](https://github.com/servo/html5ever) is the parser of Servo, [selectors](https://crates.io/crates/selectors) the engine of Firefox: nothing in use is more tried. [xee](https://github.com/Paligo/xee) is XPath 3.1,
+92% of the cases of the W3C by its own count, and it works on the tree of [xot](https://github.com/Paligo/xot): the page is parsed straight into that tree, so one tree serves all three and nothing is copied. Its limits are those written above, speed first; they are accepted, because its sources are not changed.
+Left out: Lexbor, the one of PHP, faster but without XPath; libxml2 and pugixml, with XPath 1.0 only; Blitz, Ladybird and the XPath of Servo, that bring a browser along; two trees, one for HTML and one for XPath, because of the copy. ph is 6 MB larger.
+150,000 random expressions gave a value or an error, and never stopped the program. Even so a library in Rust has hundreds of places where it may give up (`panic`): for JSONata and the documents that is an error of ph like the others, not the end of a server. This is 2.8 MB more in the executable, for all the libraries in Rust.
 
 **Why AWS-LC.** The same interface as OpenSSL, that curl and the others know, and what QUIC asks for. OpenSSL makes a part of its sources with Perl, here it is made already. It is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks)
 recommends for speed. Each new connection of a server is one signature. LibreSSL, that was here before, and AWS-LC on the same computer, in a second, on Windows and on Linux:
@@ -846,7 +883,7 @@ The only thing to install is Task. In an empty folder, `task -t https://raw.gith
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
 4. NASM, only to build *for* Windows on x86-64, from any system: AWS-LC gives its assembler for the others in the language that the compiler reads by itself, and for that one only in the language of NASM. It is compiled by zig from its sources: ready there is not one for each system.
 5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
-6. Rust, by rustup, for Turso and JSONata: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
+6. Rust, by rustup, for Turso, JSONata and the documents: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
 
 **A library in Rust** is the only one built with its own build system, cargo: nothing else resolves its crates. It gives one static archive, its C is compiled by zig, and zig links it with the rest, so neither
 Visual Studio nor gcc are needed. For Windows the archive is made for the target `gnullvm`, the ABI of zig, by a compiler for `gnu`, the only one that has a linker of its own for the programs that cargo runs on the way; on Linux that linker is zig.
@@ -865,7 +902,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2, HTTP/3, Turso, JSONata: **done**. Then HTML and XPath.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2, HTTP/3, Turso, JSONata, HTML and XPath: **done**.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

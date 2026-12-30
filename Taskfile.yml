@@ -151,6 +151,7 @@ tasks:
     vars:
       TO: '{{index (splitList "-" .TARGET) 0}}-{{if .WIN}}pc-windows-gnullvm{{else if contains "macos" .TARGET}}apple-darwin{{else}}unknown-linux-{{if contains "musl" .TARGET}}musl{{else}}gnu{{end}}{{end}}'
     cmds:
+      - rm -f {{.B}}/rust.a # one that is stopped half way starts again
       - '"{{.HX}}" -delpathseg 1 https://github.com/tursodatabase/turso/releases/download/v0.8.4/source.tar.gz deps/turso > /dev/null'
       - '"{{.HX}}" github://Stedi/jsonata-rs?ref=v0.16.1 deps/jsonata > /dev/null'
       - >- # its own Cargo.toml makes a DLL too, with a tool of Windows: this one takes the same sources and makes only what we link
@@ -160,11 +161,12 @@ tasks:
         'tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }' 'tracing-appender = "0.2.3"' 'parking_lot = { version = "0.12.4", features = ["send_guard"] }' > build/rust/turso/Cargo.toml
       - >-
         mkdir -p build/rust && cp deps/turso/Cargo.lock build/rust/ && printf '%s\n' '[package]' 'name = "stdlibx"' 'version = "0.0.0"' 'edition = "2024"' '[lib]' 'path = "../../src/stdlibx.rs"' 'crate-type = ["staticlib"]' '[dependencies]'
-        'turso_sdk_kit = { path = "turso" }' 'jsonata-rs = { path = "../../deps/jsonata" }' 'serde_json = { version = "1", features = ["preserve_order"] }' '[profile.release]' 'panic = "abort"' > build/rust/Cargo.toml
+        'turso_sdk_kit = { path = "turso" }' 'jsonata-rs = { path = "../../deps/jsonata" }' 'serde_json = { version = "1", features = ["preserve_order"] }' 'html5ever = "0.40.1"' 'selectors = "0.44.0"' 'cssparser = "0.38.0"' 'precomputed-hash = "0.1.1"' 'encoding_rs = "0.8.44"'
+        'xot = "0.31.2"' 'xee-xpath-compiler = "0.1.5"' > build/rust/Cargo.toml
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
-        {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow
-        CFLAGS="-target {{.TARGET}} -O3 -fno-sanitize=all" {{if ne OS "windows"}}CARGO_TARGET_{{.RUST_HOST | upper | replace "-" "_"}}_LINKER="$PWD/tools/rust/cc"{{end}} &&
+        {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};$PWD/tools/rust/toolchains/$RUSTUP_TOOLCHAIN/lib/rustlib/{{.RUST_HOST}}/bin/self-contained;{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow
+        CFLAGS="-O3 -fno-sanitize=all" TARGET_CFLAGS="-target {{.TARGET}}" HOST_CFLAGS="{{if eq .TO .RUST_HOST}}-target {{.TARGET}}{{end}}" {{if ne OS "windows"}}CARGO_TARGET_{{.RUST_HOST | upper | replace "-" "_"}}_LINKER="$PWD/tools/rust/cc"{{end}} &&
         tools/rust/bin/cargo build --quiet --manifest-path build/rust/Cargo.toml --target-dir build/rust --release --target {{.TO}}
       - if: '{{contains "macos" .TARGET}}' # what the system has and zig does not know, for the name of the time zone
         cmd: >-

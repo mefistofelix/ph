@@ -703,7 +703,7 @@ static Mem *mem_copy(Th *th, u8 *p, Type *type, Value extra) {
 // has it. Its methods are in the tables of the library, "PDO.exec". each: the array that foreach goes through, or an error with th->failed.
 [[maybe_unused]] static Type *thing_type(Th *th, const char *name, void (*end)(Th *, void *), Value (*each)(Th *, void *), const char *(*cross)(Th *, void *)) {
     names_lock(th, true);
-    for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->end == end) { Type *t = th->vm->types[i]; names_lock(th, false); return t; } // another thread made it
+    for (u32 i = 0; i < th->vm->ntypes; i++) if (th->vm->types[i]->end == end && !strcmp(th->vm->types[i]->name, name)) { Type *t = th->vm->types[i]; names_lock(th, false); return t; } // another thread made it
     Type *t = type_new(th, name, K_MEMORY);
     t->known = true; t->each = each; t->cross = cross;
     t->ct = keep(th, sizeof(Ctype));
@@ -712,6 +712,7 @@ static Mem *mem_copy(Th *th, u8 *p, Type *type, Value extra) {
     names_lock(th, false);
     return t;
 }
+static Ctype ph_field = {.name = "field", .kind = C_VOID}; // of a thing of C that has get and put
 [[maybe_unused]] static Value thing(Th *th, Type *t, void *p) { Value v = MEM(mem_new(th, t)); THING(v) = p; return v; }
 static bool mem_field(u8 **p, Ctype **t, i64 i, Str *s) { // from a struct or an array to one of its elements
     if ((*t)->kind == C_ARRAY && !s && (u64)i < (*t)->n) { *t = (*t)->of; *p += i * (*t)->size; return true; }
@@ -826,7 +827,24 @@ static int mem_point(Th *th, bool load) { // th->ref becomes the field at th->at
     }
     return set(th, &th->cell, v);
 }
-API int ph_store(Th *th, Ins *pc, Value *v) { return mem_store(th, pc, th->at.p, th->at.t, v, NULL); }
+#define HAS_FIELDS(v) ((v)->t == T_MEM && (v)->m->type->get)
+static bool thing_point(Th *th, Str *s, bool load) { // th->ref becomes a field of the thing it is on: what is written there goes to its put. False: there is no such field
+    Value v = load ? th->ref->m->type->get(th, th->ref, s) : NIL;
+    bool there = v.t != T_UNDEF;
+    set(th, th->owner, copy(*th->ref));
+    rc_up(&s->rc); set(th, th->owner + 1, STR(s));
+    th->at.t = &ph_field;
+    th->ref = &th->cell;
+    set(th, &th->cell, there ? v : NIL);
+    return there;
+}
+API int ph_store(Th *th, Ins *pc, Value *v) {
+    if (th->at.t != &ph_field) return mem_store(th, pc, th->at.p, th->at.t, v, NULL);
+    Value e = th->owner->m->type->put(th, th->owner, th->owner[1].s, v);
+    bool failed = th->failed;
+    th->failed = 0;
+    return failed ? ph_throw(th, pc, e) : 0;
+}
 static u32 base_of(Th *th, Type *t) { u32 i = 0; while (i < T_MEM && th->vm->base[i] != t) i++; return i; } // T_MEM: not a base type
 static bool cast(Th *th, Value *a, u32 to) { // to a base type, by the rules of the fields of a layout
     Value x;
@@ -1109,6 +1127,10 @@ static void adopt(Th *th, Arr *a, Value *v, Str *s) {
 }
 API int ph_get(Th *th, Ins *pc, Value *a, Value *b, Value *c) { // what is missing is null, never an error
     i64 i; Str *s;
+    if (HAS_FIELDS(b)) {
+        Value v = key_norm(c, &i, &s) && s ? b->m->type->get(th, b, s) : NIL;
+        return set(th, a, v.t == T_UNDEF ? NIL : v);
+    }
     if (b->t == T_MEM || b->t == T_UNDEF) {
         bool lent = b->t == T_UNDEF;
         u8 *p = lent ? b->p : b->m->data;
@@ -1146,7 +1168,13 @@ API int ph_next(Th *th, Value *b, Value *c) { // foreach over deleted elements
 API int ph_index(Th *th, Ins *pc, Value *key) {
     i64 i; Str *s;
     if (!key_norm(key, &i, &s)) return THROW("TypeError", "%s cannot be a key", type_names[key->t]);
-    if (th->ref->t == T_MEM || th->ref == &th->cell) {
+    if (HAS_FIELDS(th->ref)) {
+        u32 then = base_op[pc[1].op];
+        if (!s) return THROW("Error", "%s has no element %lld", th->ref->m->type->name, (long long)i);
+        thing_point(th, s, then != O_LPUT);
+        return th->cell.t == T_ARR && (then == O_LIDX || then == O_LAPP) ? THROW("Error", "%s.%s gives an array: changing that would change nothing", th->owner->m->type->name, s->s) : 0;
+    }
+    if (th->ref->t == T_MEM || (th->ref == &th->cell && th->at.t != &ph_field)) {
         Mem *whole;
         if (mem_enter(th, key, i, s, &whole)) return mem_point(th, pc[1].op == O_LGET || pc[1].op == O_LPOP);
         if (!whole || th->at.t->kind != C_STRUCT) return s ? THROW("Error", "%s has no field %s", th->at.t->name, s->s)
@@ -1170,7 +1198,11 @@ API int ph_append(Th *th, Ins *pc) {
 API int ph_find(Th *th, Value *key, bool del) {
     i64 i; Str *s;
     Value *p = th->ref;
-    if (p && key_norm(key, &i, &s) && (p->t == T_MEM || p == &th->cell)) {
+    if (p && HAS_FIELDS(p)) {
+        if (del || !key_norm(key, &i, &s) || !s || !thing_point(th, s, true)) th->ref = NULL;
+        return 0;
+    }
+    if (p && key_norm(key, &i, &s) && (p->t == T_MEM || (p == &th->cell && th->at.t != &ph_field))) {
         Mem *whole;
         if (mem_enter(th, key, i, s, &whole)) {
             mem_point(th, !del);
@@ -1965,11 +1997,11 @@ typedef struct { Task *was; u8 th[offsetof(Th, nstate)]; } Inside;
 static void inside(Th *th, Inside *x) { // C goes back into ph. It may have been called by a compiled loop, that still needs what it left in th
     memcpy(x->th, th, sizeof x->th);
     x->was = th->now;
-    th->cell = NIL;
+    th->cell = th->owner[0] = th->owner[1] = NIL;
     if (x->was) put_away(th);
 }
 static void outside(Th *th, Inside *x) {
-    drop(th, th->cell);
+    drop(th, th->cell); drop(th, th->owner[0]); drop(th, th->owner[1]);
     memcpy(th, x->th, sizeof x->th);
     if (x->was) take_up(th, x->was); else th->out = th->screen;
 }
@@ -2924,8 +2956,9 @@ static void lvalue(Parser *p, Node *n) { // checks that it can be assigned and m
         for (Node *i = n->a; i; i = i->next) lvalue(p, i->b);
         return;
     }
+    Node *all = n;
     n = root(n);
-    if (n->kind == N_STATE) return;
+    if (n->kind == N_STATE || (n->kind == N_CALL && n != all)) return; // f().x = 1: f gives a thing of C, or it was for nothing
     if (n->kind != N_VAR) fail(p, n->line, "this expression cannot be assigned");
     p->scope->vars[n->op].assigned = true;
     if (n->op == 0) p->scope->writes = true;
@@ -2961,9 +2994,10 @@ static Value *find(Parser *p, const char *name) { // A.B.c, from the names of th
         memcpy(part, name, n);
         Value *v = in ? names_get(in, part) : names_get(p->unit->names, part);
         if (!v && !in) v = names_get(p->th->vm->root, part);
-        if (!v && !in && !name[n]) v = std_get(p->th, part);
-        if (!v || !name[n]) return v;
-        if (!(in = as_type(v))) return NULL;
+        if (v && !name[n]) return v;
+        Type *t = as_type(v);
+        if (!t) return in ? NULL : (v = names_get(p->th->vm->root, name)) ? v : std_get(p->th, name); // XPath.quote is one name of the library
+        in = t;
         name += n + 1;
     }
 }
@@ -4700,9 +4734,10 @@ static void branch(Gen *g, Node *n, bool want, int *list) {
     g->top = top;
 }
 
-typedef struct { u32 slot, n; bool state; Node *key[32]; u32 reg[32]; int k[32]; } Path;
+typedef struct { u32 slot, n; bool state, own; Node *key[32]; u32 reg[32]; int k[32]; } Path; // own: the slot is a temporary, with what a call gave
 static void path_keys(Gen *g, Node *n, Path *p) { // evaluates the keys, left to right
-    if (n->kind == N_VAR || n->kind == N_STATE) { p->slot = (u32)n->op; p->state = n->kind == N_STATE; p->n = 0; return; }
+    if (n->kind == N_VAR || n->kind == N_STATE) { p->slot = (u32)n->op; p->state = n->kind == N_STATE; p->own = false; p->n = 0; return; }
+    if (n->kind == N_CALL) { p->slot = ex(g, n, (int)reserve(g, 1)); p->state = false; p->own = true; p->n = 0; return; }
     path_keys(g, n->a, p);
     if (p->n == 32) fail(g->p, n->line, "path too deep");
     p->key[p->n] = n->b;
@@ -4719,7 +4754,10 @@ static void path_ref(Gen *g, Path *p, int last) { // last: O_LIDX creates, O_LFI
         else fail(g->p, g->line, "[] cannot be read");
     }
 }
-static void path_free(Gen *g, Path *p) { for (u32 i = 0; i < p->n; i++) if (p->key[i]) free_operand(g, p->key[i], p->reg[i], p->k[i]); }
+static void path_free(Gen *g, Path *p) {
+    for (u32 i = 0; i < p->n; i++) if (p->key[i]) free_operand(g, p->key[i], p->reg[i], p->k[i]);
+    if (p->own) emit(g, O_FREE, p->slot, 0, 0);
+}
 
 static void assign_from(Gen *g, Node *target, u32 reg) { // reg holds the value and still belongs to the caller
     Node value = {.kind = N_REG, .op = (int)reg, .line = target->line};
@@ -6013,7 +6051,7 @@ static Value *std_get(Th *th, const char *name) { // it comes into being now
     EACH_STD(fns, std) {
         const char *s = std->sig + (*std->sig == '!');
         if (!std->fn) s += 3; // fn name(
-        if (*s != *name || strncmp(s, name, n) || s[n] != '(') continue;
+        if (*s != *name || strncmp(s, name, n) || s[n] != '(' || !strncmp(s + n, "(object $this", 13)) continue; // a method is only of its things
         if (std->fn) define(th, th->vm->root, strcpy(keep(th, n + 1), name), std_make(th, std));
         else {
             Unit *u = keep(th, sizeof *u);
@@ -6270,7 +6308,7 @@ static Th *ph_new(void) { // a program without functions, yet, and its first thr
 }
 static void th_end(Th *th) { // what a thread had, but for the memory: other values may be there
     drop(th, th->err);
-    drop(th, th->cell);
+    drop(th, th->cell); drop(th, th->owner[0]); drop(th, th->owner[1]);
     drop(th, th->kept);
     backs_left(th, true);
     while (atomic_load(&th->sys->in)) done_take(th); // who asked something gets zero, and goes on; the jobs that nobody waited for

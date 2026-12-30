@@ -33,7 +33,7 @@
 #include "ngtcp2/ngtcp2_crypto_boringssl.h"
 #include "nghttp3/nghttp3.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; char *burst; struct Http *soon, *next; }; // what each thread has. eyes: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket, *node, *tokens, *xpath; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; char *burst; struct Http *soon, *next; }; // what each thread has. eyes: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -1437,7 +1437,7 @@ static Value file_over(Th *th, PhJob *j) { // what the function gives
 static Value file_job(Th *th, void (*work)(PhJob *), Value *path, Value *data, FileJob how) {
     FileJob *f = take(th, sizeof *f);
     *f = how;
-    f->j.work = work; f->j.after = file_over;
+    f->j.work = work; if (!f->j.after) f->j.after = file_over;
     f->path = path->s->s;
     f->hold = ARR(arr_new(th)); // until it ends, also if who asked is gone
     arr_push(th, f->hold.a, copy(*path));
@@ -4214,6 +4214,158 @@ static Value jsonata(Th *th, Value *v, bool decode) { // $expression, $data, $bi
 STD(jsonata) { return jsonata(th, v, true); }
 STD(jsonata_json) { return jsonata(th, v, false); }
 
+// ---- documents: HTML, XML, CSS selectors and XPath. The tree is in Rust, see stdlibx.rs: a node here is a thing that has the pointer it gave
+typedef struct { int t; i64 i; Text s; void *n; } NodeArg; // t: 0 null, 1 bool, 2 int, 4 text, 5 a node
+typedef struct { void *(*f)(void *, void *, const Text *, int, i64, Text); void *to; } Say;
+void dom_new(Say say, bool html, const Text *text, Text label, Text url), dom_do(Say say, void *node, int how, Text name, const NodeArg *args, size_t n), dom_end(void *node);
+typedef struct { Th *th; Value out; } Said;
+static void node_end(Th *th, void *p) { dom_end(p); }
+static void tokens_end(Th *th, void *p) {} // the node is in extra: it lives as long as they do
+static void xpath_end(Th *th, void *p) {}
+static Value node_get(Th *th, Value *v, Str *s), node_put(Th *th, Value *v, Str *s, Value *x), tokens_each(Th *th, void *p);
+static Value node_new(Th *th, const char *name, void (*end)(Th *, void *), void *p, Value extra) { // a node, or what goes with it
+    struct Stdx *x = stdx_of(th);
+    Type **t = end == node_end ? &x->node : end == tokens_end ? &x->tokens : &x->xpath;
+    if (!*t) { *t = thing_type(th, name, end, end == tokens_end ? tokens_each : NULL, NULL); (*t)->get = node_get; (*t)->put = node_put; }
+    Value v = thing(th, *t, p);
+    v.m->extra = extra;
+    return v;
+}
+static void *dom_said(void *to, void *in, const Text *key, int kind, i64 i, Text t) { // one value, for the array in or for who asked
+    Said *a = to;
+    Th *th = a->th;
+    Value v = kind == 1 ? BOOL(i) : kind == 2 ? INT(i) : kind == 3 ? (Value){.i = i, .t = T_FLT} : kind == 4 ? STR(str_new(th, t.s, t.len)) : kind == 5 ? node_new(th, "Node", node_end, (void *)i, NIL)
+        : kind == 6 ? copy(MEM((Mem *)i)) : kind == 7 ? ARR(arr_make(th, (u32)i)) : kind == 9 ? (Value){.t = T_UNDEF} : NIL;
+    if (kind == 8) {
+        v = error_new(th, i > 0 ? "DOMException" : i ? "ValueError" : "Error", "%.*s", (int)t.len, t.s);
+        if (i > 0) arr_put(th, v.a, "code", INT(i));
+        th->failed = true;
+    }
+    if (!in) a->out = v;
+    else if (!key) arr_push(th, in, v);
+    else { Value k = STR(str_new(th, key->s, key->len)); i64 at; Str *s; key_norm(&k, &at, &s); set(th, arr_slot(th, in, at, s), v); drop(th, k); }
+    return v.p;
+}
+static Text text_of(Value *v) { return v->t == T_STR ? (Text){v->s->s, v->s->len} : (Text){NULL, 0}; }
+static Value dom_ask(Th *th, Value *of, int how, const char *name, int n, Value *v) { // how: 0 a field, 1 to write it, 2 a method
+    Said a = {.th = th};
+    size_t size = sizeof(NodeArg) * (size_t)n;
+    NodeArg few[4], *arg = n > 4 ? take(th, size) : few;
+    for (int i = 0; i < n; i++) {
+        bool node = v[i].t == T_MEM && v[i].m->type->end == node_end;
+        if (v[i].t > T_STR && !node) { if (n > 4) give(th, arg, size); RAISE("TypeError", "%s(): Argument #%d must be a node or a string, %s given", name, i + 1, v[i].t == T_MEM ? v[i].m->type->name : type_names[v[i].t]); }
+        if (v[i].t == T_FLT) set(th, v + i, STR(to_str(th, v + i)));
+        arg[i] = (NodeArg){node ? 5 : v[i].t == T_STR ? 4 : v[i].t == T_NULL ? 0 : v[i].t == T_BOOL ? 1 : 2, v[i].t == T_STR ? truth(v + i) : v[i].i, text_of(v + i), node ? THING(v[i]) : NULL};
+    }
+    dom_do((Say){dom_said, &a}, THING(*of), how, (Text){name, strlen(name)}, arg, (size_t)n);
+    if (n > 4) give(th, arg, size);
+    return a.out;
+}
+static Value node_get(Th *th, Value *v, Str *s) {
+    void (*end)(Th *, void *) = v->m->type->end;
+    if (end == xpath_end) return !strcmp(s->s, "document") ? copy(v->m->extra.a->v[0]) : (Value){.t = T_UNDEF};
+    if (end == tokens_end) {
+        if (!strcmp(s->s, "value")) return dom_ask(th, v, 0, "className", 0, NULL);
+        if (strcmp(s->s, "length")) return (Value){.t = T_UNDEF};
+        Value all = tokens_each(th, THING(*v)), n = INT(all.a->count);
+        drop(th, all);
+        return n;
+    }
+    if (!strcmp(s->s, "classList")) return node_new(th, "TokenList", tokens_end, THING(*v), copy(*v));
+    Value r = dom_ask(th, v, 0, s->s, 0, NULL);
+    if (th->failed) { th->failed = 0; set(th, &r, NIL); } // reading is never an error
+    return r;
+}
+static Value node_put(Th *th, Value *v, Str *s, Value *x) {
+    bool list = v->m->type->end == tokens_end;
+    if (x->t > T_STR) RAISE("TypeError", "%s.%s must be of type string, %s given", v->m->type->name, s->s, x->t == T_MEM ? x->m->type->name : type_names[x->t]);
+    Value t = x->t == T_NULL ? STR(str_new(th, "", 0)) : STR(to_str(th, x)), r = {.t = T_UNDEF};
+    if (v->m->type->end == node_end || (list && !strcmp(s->s, "value"))) r = dom_ask(th, v, 1, list ? "className" : s->s, 1, &t);
+    drop(th, t);
+    if (r.t != T_UNDEF) return r;
+    r = node_get(th, v, s);
+    bool none = r.t == T_UNDEF;
+    drop(th, r);
+    RAISE("Error", none ? "%s has no field %s" : "%s.%s cannot be written", v->m->type->name, s->s);
+}
+static Value tokens_each(Th *th, void *p) { Said a = {.th = th}; dom_do((Say){dom_said, &a}, p, 2, (Text){"classList.all", 13}, NULL, 0); return a.out; }
+#define NODE_CALLS(X) \
+    X(hasChildNodes, "): bool") X(getRootNode, "): object") X(contains, ", ?object $other): bool") X(isSameNode, ", ?object $otherNode): bool") X(isEqualNode, ", ?object $otherNode): bool") X(cloneNode, ", bool $deep = false): object") \
+    X(normalize, "): void") X(appendChild, ", object $node): object") X(insertBefore, ", object $node, ?object $child): object") X(replaceChild, ", object $node, object $child): object") X(removeChild, ", object $child): object") \
+    X(append, ", mixed ...$nodes): void") X(prepend, ", mixed ...$nodes): void") X(replaceChildren, ", mixed ...$nodes): void") X(before, ", mixed ...$nodes): void") X(after, ", mixed ...$nodes): void") X(replaceWith, ", mixed ...$nodes): void") X(remove, "): void") \
+    X(querySelector, ", string $selectors): ?object") X(querySelectorAll, ", string $selectors): array") X(matches, ", string $selectors): bool") X(closest, ", string $selectors): ?object") X(getElementById, ", string $elementId): ?object") \
+    X(getElementsByTagName, ", string $qualifiedName): array") X(getElementsByTagNameNS, ", ?string $namespace, string $localName): array") X(getElementsByClassName, ", string $classNames): array") \
+    X(hasAttributes, "): bool") X(getAttributeNames, "): array") X(getAttribute, ", string $qualifiedName): ?string") X(getAttributeNS, ", ?string $namespace, string $localName): ?string") X(getAttributeNode, ", string $qualifiedName): ?object") \
+    X(getAttributeNodeNS, ", ?string $namespace, string $localName): ?object") X(hasAttribute, ", string $qualifiedName): bool") X(hasAttributeNS, ", ?string $namespace, string $localName): bool") X(removeAttribute, ", string $qualifiedName): void") \
+    X(removeAttributeNS, ", ?string $namespace, string $localName): void") X(setAttribute, ", string $qualifiedName, string $value): void") X(setAttributeNS, ", ?string $namespace, string $qualifiedName, string $value): void") \
+    X(toggleAttribute, ", string $qualifiedName, ?bool $force = null): bool") X(insertAdjacentElement, ", string $where, object $element): ?object") X(insertAdjacentText, ", string $where, string $data): void") X(insertAdjacentHTML, ", string $where, string $string): void") \
+    X(rename, ", ?string $namespaceURI, string $qualifiedName): void") X(getNodePath, "): string") X(lookupNamespaceURI, ", ?string $prefix): ?string") X(lookupPrefix, ", ?string $namespace): ?string") \
+    X(substringData, ", int $offset, int $count): string") X(appendData, ", string $data): void") X(insertData, ", int $offset, string $data): void") X(deleteData, ", int $offset, int $count): void") X(replaceData, ", int $offset, int $count, string $data): void") \
+    X(splitText, ", int $offset): object") X(createElement, ", string $localName): object") X(createElementNS, ", ?string $namespace, string $qualifiedName): object") X(createTextNode, ", string $data): object") X(createCDATASection, ", string $data): object") \
+    X(createComment, ", string $data): object") X(createDocumentFragment, "): object") X(createProcessingInstruction, ", string $target, string $data): object") X(importNode, ", object $node, bool $deep = false): object") \
+    X(saveHtml, ", ?object $node = null): string") X(saveXml, ", ?object $node = null, int $options = 0): string")
+#define TOKEN_CALLS(X) \
+    X(contains, ", string $token): bool") X(add, ", string ...$tokens): void") X(remove, ", string ...$tokens): void") X(toggle, ", string $token, ?bool $force = null): bool") X(replace, ", string $token, string $newToken): bool")
+#define X(name, sig) static Value d_##name(Th *th, int n, Value *v) { return dom_ask(th, v, 2, #name, n - 1, v + 1); }
+NODE_CALLS(X)
+#undef X
+#define X(name, sig) static Value t_##name(Th *th, int n, Value *v) { return dom_ask(th, v, 2, "classList." #name, n - 1, v + 1); }
+TOKEN_CALLS(X)
+#undef X
+static Value dom_make(Th *th, bool html, Value *text, Text label, Text url) {
+    Said a = {.th = th};
+    Text t;
+    if (text) t = text_of(text);
+    dom_new((Say){dom_said, &a}, html, text ? &t : NULL, label, url);
+    return a.out;
+}
+static Value dom_empty(Th *th, bool html, Value *label) { Value d = dom_make(th, html, NULL, (Text){}, (Text){}), r = dom_ask(th, &d, 1, "charset", 1, label); if (th->failed) { drop(th, d); return r; } return d; }
+STD(html_empty) { return dom_empty(th, true, v); }
+STD(xml_empty) { return dom_empty(th, false, v + 1); }
+STD(html_string) { return dom_make(th, true, v, text_of(v + 2), (Text){}); }
+STD(xml_string) { return dom_make(th, false, v, text_of(v + 2), (Text){}); }
+static Value dom_loaded(Th *th, PhJob *j) { // the file is here
+    FileJob *f = (FileJob *)j;
+    Value path = copy(f->hold.a->v[0]), label = copy(f->hold.a->v[1]);
+    bool html = f->most == -2;
+    Value text = file_over(th, j), r = text.t == T_STR ? dom_make(th, html, &text, text_of(&label), text_of(&path)) : (th->failed = true, error_new(th, "Exception", "Cannot open file '%s'", path.s->s));
+    drop(th, text); drop(th, path); drop(th, label);
+    return r;
+}
+static Value dom_file(Th *th, Value *v, bool html) { Value label = v[2].t == T_STR ? copy(v[2]) : STR(str_new(th, "", 0)), r = file_job(th, file_take, v, &label, (FileJob){.j.after = dom_loaded, .most = html ? -2 : -1, .flags = -1}); drop(th, label); return r; }
+STD(html_file) { return dom_file(th, v, true); }
+STD(xml_file) { return dom_file(th, v, false); }
+static Value dom_save(Th *th, const char *how, Value *v) {
+    Value none[2] = {}, t = dom_ask(th, v, 2, how, 2, none);
+    if (th->failed) return t;
+    Value r = file_job(th, file_give, v + 1, &t, (FileJob){});
+    drop(th, t);
+    return r;
+}
+STD(save_html) { return dom_save(th, "saveHtml", v); }
+STD(save_xml) { return dom_save(th, "saveXml", v); }
+STD(XPath) { // the namespaces it was told are lines, prefix=address
+    if (v->m->type->end != node_end) RAISE("TypeError", "(): Argument #1 ($document) must be a node");
+    Value own = ARR(arr_new(th));
+    arr_push(th, own.a, copy(*v)); arr_push(th, own.a, STR(str_new(th, "", 0)));
+    return node_new(th, "XPath", xpath_end, THING(*v), own);
+}
+STD(xpath_name) { Value *l = v->m->extra.a->v + 1; Str *s = str_new(th, l->s->s, l->s->len); s = str_puts(th, str_text(th, str_puts(th, str_text(th, s, v + 1), "="), v + 2), "\n"); set(th, l, STR(s)); return YES; }
+static Value dom_path(Th *th, const char *how, Value *v) { Value a[2] = {v[1], v->m->extra.a->v[1]}; return dom_ask(th, v[2].t == T_MEM && v[2].m->type->end == node_end ? v + 2 : v, 2, how, 2, a); }
+STD(xpath_quote) { // a text as XPath writes it: no quote can be inside its own quotes
+    const char *s = v->s->s, *end = s + v->s->len;
+    bool many = memchr(s, '\'', v->s->len) && memchr(s, '"', v->s->len), first = true;
+    Str *o = str_new(th, many ? "concat(" : "", many ? 7 : 0);
+    do {
+        const char *a = memchr(s, '\'', (size_t)(end - s)), *b = memchr(s, '"', (size_t)(end - s)), *q = (a ? a : end) >= (b ? b : end) ? "'" : "\"", *to = *q == '"' ? b ? b : end : a ? a : end;
+        o = str_puts(th, str_add(th, str_puts(th, str_puts(th, o, first ? "" : ","), q), s, (size_t)(to - s)), q);
+        s = to; first = false;
+    } while (s < end);
+    return STR(many ? str_puts(th, o, ")") : o);
+}
+STD(xpath_query) { return dom_path(th, "query", v); }
+STD(xpath_evaluate) { return dom_path(th, "evaluate", v); }
+
 // ---- processes
 
 typedef struct { uv_process_t h; Th *th; bool over; i64 code; int sig; PhTicket who; u32 left; Value command; } Proc;
@@ -5155,6 +5307,21 @@ static const Std stdx_fns[] = {
         return $last
     }),
     PH(fn passthru($command, ref $result_code = null) { $p = _piped($command); if (!$p) return false; fpassthru($p[1]); $result_code = proc_close($p[0]); return null }),
+    // documents
+#define X(name, sig) {"!Node." #name "(object $this" sig, d_##name},
+    NODE_CALLS(X)
+#undef X
+#define X(name, sig) {"!TokenList." #name "(object $this" sig, t_##name},
+    TOKEN_CALLS(X)
+#undef X
+    {"!Node.saveHtmlFile(object $this, path $filename): int|false", f_save_html}, {"!Node.saveXmlFile(object $this, path $filename): int|false", f_save_xml},
+    {"!HTMLDocument.createEmpty(string $encoding = \"UTF-8\"): object", f_html_empty}, {"!XMLDocument.createEmpty(string $version = \"1.0\", string $encoding = \"UTF-8\"): object", f_xml_empty},
+    {"!HTMLDocument.createFromString(string $source, int $options = 0, ?string $overrideEncoding = null): object", f_html_string}, {"!XMLDocument.createFromString(string $source, int $options = 0, ?string $overrideEncoding = null): object", f_xml_string},
+    {"!HTMLDocument.createFromFile(path $path, int $options = 0, ?string $overrideEncoding = null): object", f_html_file}, {"!XMLDocument.createFromFile(path $path, int $options = 0, ?string $overrideEncoding = null): object", f_xml_file},
+    {"!XPath(object $document, bool $registerNodeNS = true): object", f_XPath}, {"!XPath.registerNamespace(object $this, string $prefix, string $namespace): bool", f_xpath_name},
+    {"!XPath.quote(string $str): string", f_xpath_quote},
+    {"!XPath.query(object $this, string $expression, ?object $contextNode = null, bool $registerNodeNS = true): array", f_xpath_query},
+    {"!XPath.evaluate(object $this, string $expression, ?object $contextNode = null, bool $registerNodeNS = true): mixed", f_xpath_evaluate},
     // PDO
     {"!PDO(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null): mixed", f_PDO}, {"!PDO.exec(object $this, string $statement): int", f_pdo_exec},
     {"!PDO.query(object $this, string $query, ?int $fetchMode = null, mixed $arg = null): mixed", f_pdo_query}, {"!PDO.prepare(object $this, string $query, array $options = []): mixed", f_pdo_prepare},

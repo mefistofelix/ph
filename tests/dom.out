@@ -1,0 +1,135 @@
+13 #document a b UTF-8 about:blank html
+<!DOCTYPE html><html><head><title> a  b </title></head><body class="x y"><p id="q">uno<b>due</b></p><!--c--><noscript><i>n</i></noscript><template><u>t</u></template><svg xlink:href="#a" viewBox="0 0 1 1"><foreignObject></foreignObject></svg><script>1<2&&3</script></body></html>
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title> a  b </title></head><body class="x y"><p id="q">uno<b>due</b></p><!--c--><noscript><i>n</i></noscript><template><u>t</u></template><svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" xlink:href="#a" viewBox="0 0 1 1"><foreignObject/></svg><script>1&lt;2&amp;&amp;3</script></body></html>
+P p /html/body/p uno<b>due</b> <p id="q">uno<b>due</b></p>
+-- the same node is the same thing
+[true,true,false,true,true,true]
+-- what cannot be done
+DOMException 3 Hierarchy Request Error
+DOMException 8 Not Found Error
+DOMException 8 Not Found Error
+DOMException 3 Cannot have more than one element child in a document
+DOMException 3 Cannot insert text as a child of a document
+DOMException 5 Invalid Character Error
+DOMException 5 Invalid Character Error
+DOMException 12 Invalid selector (p[): Basic(EndOfInput)
+DOMException 12 Invalid selector (:foo): Custom(UnsupportedPseudoClassOrElement)
+TypeError - append(): Argument #1 must be a node or a string, array given
+ValueError - HTMLDocument.createFromString(): Argument #3 ($overrideEncoding) must be a valid document encoding
+Error - Node.tagName cannot be written
+Error - Node has no field zzz
+null
+DOMException 12 XML fragment is not well-formed: Unclosed tag
+Exception - Cannot open file '/nono.html'
+-- attributes
+[null,"q",["xlink:href","viewBox"],"svg","foreignObject"]
+k m 2 m
+false
+DOMException 5 The token must not contain any ASCII whitespace
+DOMException 12 The empty string is not a valid token
+true
+"z"
+id=q 2 ok
+title=<"&'>  2 ok
+class=z 2 ok
+new new alone <p id="q" class="z">uno<b>due</b></p>
+true
+false
+false
+-- writing
+<p id="q" class="z">x &amp; <b>y</b></p>
+<p id="q" class="z">a&lt;b&amp;c&nbsp;</p>
+<p id="q2" class="z">straight</p>
+a<hr>b<p id="q2" class="z">1 straight!<b>due</b></p><svg xlink:href="#a" viewBox="0 0 1 1"><foreignObject></foreignObject></svg><!--c--><noscript><i>n</i></noscript><template><u>t</u></template><script>1<2&&3</script>
+<p id="q2" class="z"><i>z</i>1 straight!B&lt;</p> out
+<p id="q2" class="z"><!--k-->f</p> empty
+new <p id="c" class="z"><!--k-->f</p> out other
+-aff|è!|2|last|f-affè!
+-- what is out of the tree lives as long as somebody has it
+<ul><li>0</li><li>1</li><li>2</li></ul>
+2
+-- CSS
+li: LI,1 LI,2 LI,3
+ul > li:nth-child(2n+1): LI,1 LI,3
+.b:not(.a): LI,3
+li[data-k]: LI,1
+li[data-k='1'], em: LI,1 EM,y
+ul:has(> .b): UL,123
+p:empty: 
+li + li: LI,2 LI,3
+li ~ .b: LI,3
+:checked: INPUT,
+input:disabled: INPUT,
+:link: A,l
+:is(em, .a): UL,123 LI,1 EM,y
+LI: LI,1 LI,2 LI,3
+.A: UL,123 LI,1
+.a.b: LI,1
+*:root: HTML,123lnxy
+div p:last-child em: EM,y
+DIV yes 3 2 3 null
+-- XPath 3.1
+[3]
+["1"]
+["class=a ba b"]
+["LI=2","LI=3"]
+[1.5]
+["1-2-3"]
+[2,4,6]
+["1","2","3"]
+[true]
+Error - XPath: XPST0003 Parse error.
+Error - XPath: XPST0081 Unknown namespace prefix.
+["#text=22"]
+[]
+Error - XPath: a map, an array or a function cannot come out: take what is inside with ?*
+[1,2,3]
+["LI=2"]
+[true]
+2 ok
+4
+'' ok
+'ab' ok
+"a'b" ok
+'a"b' ok
+concat("a'b",'"c') ok
+concat('"',"'") ok
+concat("'",'"',"'",'"') ok
+concat("x''y",'""z',"'") ok
+Error - the library gave up: not yet implemented
+4
+Error - Node.attributes gives an array: changing that would change nothing
+Error - Node.attributes gives an array: changing that would change nothing
+<em>1.52 1</em>
+<em class="after a call">1.52 1</em> set no nobody
+-- XML
+9 <?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE r SYSTEM "a.dtd">
+<r xmlns:p="urn:p" xmlns="urn:d"><p:a z="1" p:w="2">t&lt;c&gt;</p:a><b/><?pi data?></r>
+["p:a","p","a","urn:p","2","2",["z","p:w"],"urn:p","p","pi","t&lt;c&gt;","<p:a xmlns:p=\"urn:p\" xmlns=\"urn:d\" z=\"1\" p:w=\"2\">t&lt;c&gt;</p:a>"]
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE r SYSTEM "a.dtd">
+<r xmlns:p="urn:p" xmlns="urn:d"><p:a z="1" p:w="2">t&lt;c&gt;<q:n xmlns:q="urn:q" p:v="1"/></p:a><b><p:in/>2</b><?pi data?></r>
+DOMException 12 XML fragment is not well-formed
+1
+1
+Error - XPath: XPTY0004 Type error.
+<?xml version="1.0" encoding="UTF-8"?>
+<r>
+  <a>1</a>
+  <b c="1"/>
+  <d>
+    <e/>
+  </d>
+</r>
+-- between documents
+DOMException 4 Wrong Document Error
+<r><p:a xmlns:p="urn:p" z="1" p:w="2">t&lt;c&gt;<q:n xmlns:q="urn:q" p:v="1"/></p:a></r> same
+-- encodings, files, empty ones
+windows-1252 caffè 66e83c2f703e3c2f626f64793e3c2f68746d6c3e
+same ok
+<html><head></head><body></body></html>||<?xml version="1.0" encoding="UTF-8"?>
+|
+200098890 2

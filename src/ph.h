@@ -81,6 +81,7 @@ struct Type {
     Type **list; u32 nlist;
     Ctype *ct;    // null: no layout
     void (*end)(Th *, void *); Value (*each)(Th *, void *); const char *(*cross)(Th *, void *); // of a thing of C, see thing() and cross()
+    Value (*get)(Th *, Value *, Str *), (*put)(Th *, Value *, Str *, Value *); // its fields: T_UNDEF if there is none; the error to throw, with th->failed
 };
 enum { SLOTS = 40 };
 
@@ -183,6 +184,7 @@ struct Th {
     i64 slot[SLOTS + 1];    // of the values of a loop that have no register
     Value cell;             // where ref points while it is on a field of a layout, which is not a Value: see LPUT
     struct { u8 *p; Ctype *t; } at; // the field behind cell
+    Value owner[2];         // if it is of a thing of C: which one, and the name. at.t is then ph_field
     Regs regs;              // arguments of the C function being called
     bool raised;            // an error is crossing a call with ref arguments: they go back first, see LAND
     // Up to here it is put back when C calls ph and returns: see inside
