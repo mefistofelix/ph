@@ -615,6 +615,27 @@ works, and a wrong key stops instead of being skipped. The argument with the cal
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
+### TLS [done]
+
+    $c = stream_socket_client("tls://example.com:443");
+    $s = stream_socket_server("tls://0.0.0.0:8443", ref $no, ref $why, 12, ["ssl": ["local_cert": "site.pem", "local_pk": "site.key"]]);
+
+The names and the options are those of PHP: `tls://`, `ssl://`, `tlsv1.2://`, `tlsv1.3://`, `stream_socket_enable_crypto` for who begins with plain text (STARTTLS), and in the context `local_cert`, `local_pk`, `passphrase`,
+`cafile`, `capath`, `verify_peer`, `verify_peer_name`, `peer_name`, `allow_self_signed`, `verify_depth`, `ciphers`, `crypto_method`, `alpn_protocols`, `SNI_server_certs`. `stream_get_meta_data($c).crypto` says what the two sides agreed.
+
+- **It is between the stream and its socket.** What comes is opened in the one place where a stream reads, what goes is closed in the one where it writes, so `fgets`, `http_serve`, WebSocket and all the rest do not know about it.
+  The library never touches the socket: it reads from the buffer that the loop has just filled and writes in one that goes out with a single write.
+- **Who accepts does not wait for the two sides to agree**, or one that connects and says nothing would stop all the others. Only who reads or writes waits for that, with the time limit of the stream: closing right after a write loses nothing.
+- A client looks at the certificate and at its name, a server asks for one only with `verify_peer`. A wrong one closes the connection, and the message says why.
+- What a client sends in plain text right after `STARTTLS` is not taken for something said under TLS: it goes to the library, that refuses it.
+- `stream_socket_enable_crypto` on the socket that listens changes the certificate for who comes from then on, without stopping: the threads share it.
+
+Where it is different from PHP: only TLS 1.2 and 1.3; an option that is not there (`peer_fingerprint`, `capture_peer_cert`) stops instead of being ignored, since it is about security; a context may be the last argument of
+`stream_socket_enable_crypto`; TLS stays until the stream is closed.
+
+Measured (2026-12-30), one thread, a client written in ph on the same computer, in a second, plain and with TLS: a small page 38,700 and 36,400 on Windows, 152,000 and 130,000 on Linux; 100 KB 18,200 and 9,300, 52,000 and 16,000;
+**a new connection each time 4,600 and 340, 15,000 and 400**. The last one is the library: see below.
+
 ### HTTP server and WebSocket [done]
 
     http_serve(8080, fn($req) { echo "hello ", $req.query.name ?? "you"; });
@@ -623,7 +644,7 @@ works, and a wrong key stops instead of being skipped. The argument with the cal
 behind a web server, so a page of PHP is a function here. There is no object for the answer. How it works: the output of a coroutine is a buffer, its children write in the same one, and that
 buffer knows its request. `header()` finds it there, wherever it is called from, and `ob_start` changes nothing.
 
-- **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`. The names are built by the same code as `parse_str`.
+- **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`, `scheme`. The names are built by the same code as `parse_str`.
 - **A coroutine for each request**, with a copy of the `$globals` of the server. A connection has none: it is a struct that is always at one of four points (a request comes, the function runs, the answer goes, all has gone) and goes on when
   the loop says so. One that waits takes 2.5 KB: what it reads goes in a buffer that all share, and it has its own only if something is left there.
 - The answer goes when the function ends, with its length and in one write, and at once if the function never waited: so one big buffer, that the next page takes, is enough for all. With 64 requests at once a page of 100 KB went from
@@ -635,10 +656,12 @@ buffer knows its request. `header()` finds it there, wherever it is called from,
 Where it is different from PHP: `exit` ends the request, not the server; the files of a form are in memory, `["name", "type", "size", "data"]`, not on the disk, since `max_body` limits them already;
 a header that cannot be set any more gives nothing, and the reason is in `error_get_last()`.
 
-`$ws = websocket($req)` makes the request a WebSocket, `websocket("ws://host/path")` asks for one: the same value, with `send`, `recv` (null at the end), `binary`, `close`, `closed`. `recv` in a `while` instead of
+`$ws = websocket($req)` makes the request a WebSocket, `websocket("ws://host/path")`, or `wss://`, asks for one: the same value, with `send`, `recv` (null at the end), `binary`, `close`, `closed`. `recv` in a `while` instead of
 `on_message`, since a coroutine can wait. `send` waits only when a megabyte is still on its way. Dropping the value closes it.
 
-Not there yet: TLS (`https`, `wss`), HTTP/2, compressed answers, ranges of a file. A proxy in front does all of them today.
+With TLS it is `https` and `wss`: `http_serve(443, $page, ["ssl": ["local_cert": "site.pem", "local_pk": "site.key"]])`.
+
+Not there yet: HTTP/2, HTTP/3, compressed answers, ranges of a file. A proxy in front does all of them today.
 
 Measured with one thread, 64 connections and the client on the same computer (2026-12-29), in requests a second; next to it TrueAsync 1.2.6, a PHP with coroutines and a server in C, with its JIT and one worker:
 
@@ -707,10 +730,10 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | Dates | timelib, the one of PHP | done |
 | Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
 | Processes, sockets, files, DNS | libuv | done |
-| HTTP client | libcurl + nghttp2 | done |
-| HTTP server | llhttp; nghttp2 for HTTP/2 | done for HTTP/1 |
-| WebSocket, server and client | our own, 100 lines on the streams | done, without TLS |
-| TLS | LibreSSL | done for curl; sockets and `openssl_*` not yet |
+| HTTP client | libcurl + nghttp2; ngtcp2 + nghttp3 for HTTP/3 | done, HTTP/3 not yet |
+| HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done for HTTP/1 |
+| WebSocket, server and client | our own, 100 lines on the streams | done |
+| TLS | LibreSSL, then AWS-LC | done; `openssl_*` not yet |
 | SQL | SQLite, turso | SQLite done |
 | HTML and its DOM, CSS selectors | Lexbor | |
 | YAML | libyaml | done |
@@ -722,10 +745,15 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 `mb_strtoupper`, `mb_strtolower` and `mb_convert_case` need. RE2 is C++ and has neither backreferences nor lookaround. The one of QuickJS has the rules of JavaScript
 and no JIT. ICU would only add its data, tens of megabytes.
 
-**Why LibreSSL.** The same interface as OpenSSL, that curl and the others know, but its sources are ready to compile: OpenSSL makes a part of its own with Perl.
-On x86-64 it has AES in assembler; on ARM64 it does not, and there TLS is slower.
+**Why llhttp, nghttp2, ngtcp2 and nghttp3.** llhttp is strict and is the parser of Node; reading a request is a small part of the 3 µs of our own code in a small page, out of 22, so a faster one would not be seen. nghttp2 is inside already, for curl, and has
+a server too. ngtcp2 and nghttp3 are by the same author, only C, without dependencies, and are what curl uses for HTTP/3: one library for both sides. quiche is Rust, lsquic wants BoringSSL, msquic has no HTTP/3.
 
-Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, ngtcp2 + nghttp3, libssh2, a webview. MySQL and Redis protocols can be written in ph.
+**Why LibreSSL, and why not for long.** The same interface as OpenSSL, that curl and the others know, but its sources are ready to compile: OpenSSL makes a part of its own with Perl. It is slow, though.
+On the same computer, signatures in a second and GB of AES a second, LibreSSL (Windows, Linux) and OpenSSL 3: P-256 690, 1,270 and 55,000; RSA-2048 180, 380 and 4,000; AES-128-GCM 3.4 and 13.4. Each new connection of a server is one signature.
+[AWS-LC](https://github.com/aws/aws-lc) is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks) recommends for speed; it needs no Perl either, since what it generates is already in its sources, and has what QUIC asks for.
+The code of `src/stdlibx.c` uses only functions that both have. The price: its TLS half is C++, and its assembler for Windows wants NASM or objects made by them.
+
+Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, libssh2, a webview. MySQL and Redis protocols can be written in ph.
 Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are checked before anything goes in.
 
 ### Building
@@ -746,7 +774,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML: **done**. Then HTML, TLS for sockets, turso.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS: **done**. Then AWS-LC, HTTP/2 and HTTP/3 for the server, HTML, turso.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

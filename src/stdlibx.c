@@ -11,8 +11,21 @@
 #include "zlib.h"
 #include "llhttp.h"
 #include "yaml.h"
+#ifdef _WIN32
+#include <wincrypt.h>
+#undef X509_NAME // of OpenSSL is another thing
+#undef X509_EXTENSIONS
+#undef PKCS7_ISSUER_AND_SERIAL
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
+#endif
+#pragma clang diagnostic ignored "-W#warnings"
+#include "openssl/ssl.h"
+#include "openssl/err.h"
+#include "openssl/x509v3.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare; size_t nspare; }; // what each thread has. eyes: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; }; // what each thread has. eyes: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -815,6 +828,7 @@ typedef struct Stream {
     char mode[8];
     struct Http *http; struct Ws *ws; struct Door *door; struct Site *site; // site: that takes the connections of a pipe
     struct StreamJob *line;                  // of a file: who writes while another does. They go in order
+    struct Tls *tls; SSL_CTX *keys; Value name; // keys: the certificates and what we want from the other, for TLS. name: of the other, for a client
 } Stream;
 
 // Sockets by themselves, without libuv: see Door
@@ -849,6 +863,16 @@ static uv_os_sock_t sock_accept(uv_os_sock_t s) { // accept() here looks if some
     WSASetLastError(e == WSA_OPERATION_ABORTED ? WSAEWOULDBLOCK : e);
     return INVALID_SOCKET;
 }
+static void roots_add(X509_STORE *to) { // whom the system trusts
+    HCERTSTORE s = CertOpenSystemStoreW(0, L"ROOT");
+    for (PCCERT_CONTEXT c = NULL; s && (c = CertEnumCertificatesInStore(s, c));) {
+        const u8 *p = c->pbCertEncoded;
+        X509 *x = d2i_X509(NULL, &p, (long)c->cbCertEncoded);
+        if (x) X509_STORE_add_cert(to, x);
+        X509_free(x);
+    }
+    if (s) CertCloseStore(s, 0);
+}
 static bool sock_file(const char *path) { // the file of a Unix socket: for libuv it is an error
     WCHAR w[1024];
     WIN32_FIND_DATAW d;
@@ -872,6 +896,14 @@ static int sock_given(int fd) { return fd; }
 #define sock_accept(s) accept(s, NULL, NULL)
 #define sock_limit(s, t) setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &(struct timeval){(time_t)t, (int)((t - (double)(time_t)t) * 1e6) + 1}, sizeof(struct timeval))
 #define sock_again(s) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) // after a restart
+static const char *roots_file(void) { // whom the system trusts: each one has its own place
+    static const char *const places[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"};
+    const char *own = getenv("SSL_CERT_FILE");
+    for (u32 i = 0; !own && i < sizeof places / sizeof *places; i++) if (!access(places[i], R_OK)) own = places[i];
+    return own;
+}
+#define ROOTS_DIR "/system/etc/security/cacerts" // Android
+static void roots_add(X509_STORE *to) { X509_STORE_load_locations(to, roots_file(), access(ROOTS_DIR, R_OK) ? NULL : ROOTS_DIR); }
 #endif
 
 static const char *io_text(int e) { // of an error of libuv, in the words of C, as in PHP
@@ -1239,7 +1271,9 @@ STD(copy) { return file_job(th, file_copy, v, v + 1, (FileJob){}); }
 
 // ---- streams
 
-static void stream_free(Stream *s) { if (--s->left) return; free(s->b); give(s->th, s, sizeof *s); }
+typedef struct Tls { SSL *ssl; const char *in; size_t left; Str *out; Value early; PhTicket who; u32 told; bool ready; } Tls; // in: what came. out: what has to go. early: what was written before they agreed. who: waits for that. told: what it will hear if it was writing, or 0
+static void tls_free(Stream *s), tls_bye(Stream *s);
+static void stream_free(Stream *s) { if (--s->left) return; tls_free(s); free(s->b); give(s->th, s, sizeof *s); }
 static void stream_closed(uv_handle_t *h) { stream_free(h->data); }
 static void door_shut(struct Door *d);
 static void door_end(struct Door *d);
@@ -1247,6 +1281,9 @@ static void http_shut(Stream *s), http_came(Stream *s), http_free(Th *th, struct
 static void stream_shut(Stream *s) {
     if (!atomic_exchange(&s->open, false)) return;
     if (s->kind == S_DOOR) { door_shut(s->door); return; }
+    tls_bye(s);
+    Task *w = s->tls ? task_at(s->th, s->tls->who) : NULL;
+    if (w) task_end(s->th, w, NO, false);
     if (s->kind == S_UV) uv_close(&s->h, stream_closed); else if (s->kind == S_FILE && s->fd > 2) FS(close(NULL, &r, s->fd, NULL));
     Task *t = task_at(s->th, s->reader);
     if (t) task_end(s->th, t, NO, false);
@@ -1263,7 +1300,7 @@ static const char *stream_cross(Th *th, void *p) { return ((Stream *)p)->kind ==
 static const char *sock_kind(Stream *s);
 static Stream *stream_new(Th *th, int kind) {
     Stream *s = take(th, sizeof *s);
-    *s = (Stream){.th = th, .kind = kind, .fd = -1, .open = true, .timeout = -1, .left = 1, .read = true, .write = true, .mode = "r+"};
+    *s = (Stream){.th = th, .kind = kind, .fd = -1, .open = true, .timeout = -1, .left = 1, .read = true, .write = true, .mode = "r+", .name = NIL};
     return s;
 }
 static Type *stream_type(Th *th) {
@@ -1307,7 +1344,8 @@ static void uv_end(Th *th) { // the values are gone already: what is left is our
     uv_run(x->uv, UV_RUN_DEFAULT);
     uv_loop_close(x->uv);
     looks_over(x);
-    free(x->spare);
+    free(x->spare); free(x->wire);
+    X509_STORE_free(x->roots);
 }
 static Stream *stream_uv(Th *th, int type) { // a socket, or a pipe
     Stream *s = stream_new(th, S_UV);
@@ -1413,20 +1451,265 @@ static Value stream_job(Th *th, Stream *s, Value of, void (*work)(PhJob *), Valu
     w->j.who = ph_waits(th, -1);
     return NIL;
 }
-static void uv_room(uv_handle_t *h, size_t n, uv_buf_t *b) {
-    Stream *s = h->data;
+static int address(const char *host, i64 port, struct sockaddr_storage *to);
+static void uv_room(uv_handle_t *h, size_t n, uv_buf_t *b), uv_came(uv_stream_t *h, ssize_t n, const uv_buf_t *b);
+// ---- TLS: between a stream and its socket. What comes is opened in uv_came, what goes is closed in uv_put, and nobody else knows about it. The two sides agree while they go: who accepts
+// does not wait for that, or one that connects and says nothing would stop all the others. Only functions that LibreSSL, BoringSSL and AWS-LC have in common.
+
+typedef struct Way { char name[256]; u8 alpn[256]; u32 nalpn, n; bool any; struct Other { char *name; SSL_CTX *keys; } *all; } Way; // what SSL_CTX has no place for. name: the one that the other must have, or any. all: other certificates, by the name that is asked
+static BIO_METHOD *tls_bio;
+static int tls_way;
+static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
+static const PhTicket nobody = {UINT32_MAX, 0};
+static Value uv_send(Th *th, Stream *s, Str *t, Str *more, size_t queue, u32 len);
+
+static int tls_in(BIO *b, char *p, int n) {
+    Tls *t = ((Stream *)BIO_get_data(b))->tls;
+    BIO_clear_retry_flags(b);
+    if (!t->left) { BIO_set_retry_read(b); return -1; }
+    if ((size_t)n > t->left) n = (int)t->left;
+    memcpy(p, t->in, (size_t)n);
+    t->in += n; t->left -= (size_t)n;
+    return n;
+}
+static int tls_out(BIO *b, const char *p, int n) {
+    Stream *s = BIO_get_data(b);
+    if (!s->tls->out) s->tls->out = str_new(s->th, "", 0);
+    s->tls->out = str_add(s->th, s->tls->out, p, (size_t)n);
+    return n;
+}
+static long tls_ask(BIO *b, int what, long n, void *p) { return what == BIO_CTRL_FLUSH; }
+static void way_free(void *of, void *p, CRYPTO_EX_DATA *a, int i, long n, void *x) {
+    Way *w = p;
+    if (!w) return;
+    for (u32 k = 0; k < w->n; k++) { free(w->all[k].name); SSL_CTX_free(w->all[k].keys); }
+    free(w->all); free(w);
+}
+static void tls_begin(void) {
+    tls_way = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, way_free);
+    tls_bio = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "ph");
+    BIO_meth_set_read(tls_bio, tls_in); BIO_meth_set_write(tls_bio, tls_out); BIO_meth_set_ctrl(tls_bio, tls_ask);
+}
+static const char *tls_text(void) { const char *t = ERR_reason_error_string(ERR_peek_error()); return t ? t : "it does not follow the protocol"; }
+static int tls_alpn(SSL *ssl, const u8 **out, u8 *n, const u8 *in, unsigned len, void *x) { Way *w = x; return SSL_select_next_proto((u8 **)(uintptr_t)out, n, w->alpn, w->nalpn, in, len) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK; }
+static int tls_site(SSL *ssl, int *alert, void *x) { // which name was asked
+    Way *w = x;
+    const char *is = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name), *rest = is ? strchr(is, '.') : NULL;
+    for (u32 i = 0; is && i < w->n; i++) {
+        const char *n = w->all[i].name, *a = *n == '*' ? rest : is;
+        n += *n == '*';
+        if (a && !cmp_text(a, strlen(a), n, strlen(n), true)) { SSL_set_SSL_CTX(ssl, w->all[i].keys); break; }
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+static int tls_word(char *b, int size, int w, void *x) { return snprintf(b, (size_t)size, "%s", x ? (char *)x : ""); }
+static int tls_self(int ok, X509_STORE_CTX *c) { return ok || X509_STORE_CTX_get_error(c) == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT; }
+
+static SSL_CTX *tls_keys(Th *th, Value *o, bool server, Value *no) { // of the options "ssl" of a context, as in PHP. NULL: no says why
+    struct Stdx *x = stdx_of(th);
+    pthread_once(&tls_once, tls_begin);
+    SSL_CTX *c = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    Way *w = calloc(1, sizeof *w);
+    SSL_CTX_set_ex_data(c, tls_way, w);
+    bool peer = !server, self = false;
+    i64 method = 96, depth = -1;
+    const char *cert = NULL, *key = NULL, *word = NULL, *file = NULL, *dir = NULL, *bad = NULL;
+    *no = NIL;
+    if (o->t == T_ARR) EACH(o->a, i, v) {
+        Value k = key_at(o->a, i);
+        const char *n = k.t == T_STR ? k.s->s : "", *t = v->t == T_STR ? v->s->s : NULL;
+        #define OPT(name) !strcmp(n, name)
+        if (v->t == T_NULL) continue;
+        if (OPT("verify_peer")) peer = truth(v); else if (OPT("verify_peer_name")) w->any = !truth(v); else if (OPT("allow_self_signed")) self = truth(v);
+        else if (OPT("crypto_method") && v->t == T_INT) method = v->i; else if (OPT("verify_depth") && v->t == T_INT) depth = v->i;
+        else if (OPT("local_cert") && t) cert = t; else if (OPT("local_pk") && t) key = t; else if (OPT("passphrase") && t) word = t; else if (OPT("cafile") && t) file = t; else if (OPT("capath") && t) dir = t;
+        else if (OPT("peer_name") && t && v->s->len < sizeof w->name) strcpy(w->name, t);
+        else if (OPT("ciphers") && t) { if (!SSL_CTX_set_cipher_list(c, t)) bad = "ciphers"; }
+        else if (OPT("alpn_protocols") && t && v->s->len < sizeof w->alpn) for (const char *p = t; *p; p += *p == ',') { size_t k = strcspn(p, ","); w->alpn[w->nalpn++] = (u8)k; memcpy(w->alpn + w->nalpn, p, k); w->nalpn += (u32)k; p += k; }
+        else if (OPT("SNI_server_certs") && v->t == T_ARR) EACH(v->a, j, y) {
+            Value name = key_at(v->a, j), one = ARR(arr_new(th));
+            if (y->t == T_ARR) drop(th, one), one = copy(*y); else arr_put(th, one.a, "local_cert", copy(*y));
+            SSL_CTX *s = name.t == T_STR ? tls_keys(th, &one, true, no) : NULL;
+            drop(th, one);
+            if (!s) { if (!no->t) bad = n; break; }
+            w->all = realloc(w->all, (w->n + 1) * sizeof *w->all);
+            w->all[w->n++] = (struct Other){strdup(name.s->s), s};
+        }
+        else if (!OPT("SNI_enabled") && !OPT("disable_compression") && !OPT("honor_cipher_order") && !OPT("security_level")) bad = n; // what these ask is always so. To ignore another one would be worse than to stop
+        #undef OPT
+        if (bad || no->t) break;
+    }
+    if (no->t) { SSL_CTX_free(c); return NULL; }
+    if (bad || !(method & 96)) {
+        *no = bad ? error_new(th, "ValueError", "the ssl option %s is not there in ph, or has a wrong value", bad) : error_new(th, "ValueError", "only TLS 1.2 and 1.3 are there");
+        th->failed = true;
+        SSL_CTX_free(c);
+        return NULL;
+    }
+    ERR_clear_error();
+    SSL_CTX_set_min_proto_version(c, method & 32 ? TLS1_2_VERSION : TLS1_3_VERSION); SSL_CTX_set_max_proto_version(c, method & 64 ? TLS1_3_VERSION : TLS1_2_VERSION);
+    SSL_CTX_set_mode(c, SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_options(c, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
+#ifdef SSL_OP_NO_CLIENT_RENEGOTIATION
+    SSL_CTX_set_options(c, SSL_OP_NO_CLIENT_RENEGOTIATION); // it makes the server work for nothing
+#endif
+    SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF); // each thread and process would have its own: who comes back has a ticket
+    SSL_CTX_set_default_passwd_cb(c, tls_word); SSL_CTX_set_default_passwd_cb_userdata(c, (void *)(uintptr_t)word); // without one it would ask on the console
+    const char *what = NULL;
+    if (cert && !SSL_CTX_use_certificate_chain_file(c, cert)) what = cert;
+    else if (cert && (!SSL_CTX_use_PrivateKey_file(c, key ? key : cert, SSL_FILETYPE_PEM) || !SSL_CTX_check_private_key(c))) what = key ? key : cert;
+    else if (peer && (file || dir) && !SSL_CTX_load_verify_locations(c, file, dir)) what = file ? file : dir;
+    SSL_CTX_set_default_passwd_cb_userdata(c, NULL);
+    if (what || (server && !cert)) {
+        *no = what ? io_wrong(th, 0, "SSL: unable to use %s: %s", what, tls_text()) : io_wrong(th, 0, "SSL: a server needs local_cert, the file of its certificate");
+        SSL_CTX_free(c);
+        return NULL;
+    }
+    if (peer && !file && !dir) {
+        if (!x->roots) roots_add(x->roots = X509_STORE_new());
+        X509_STORE_up_ref(x->roots);
+        SSL_CTX_set_cert_store(c, x->roots);
+    }
+    if (server && peer && file) SSL_CTX_set_client_CA_list(c, SSL_load_client_CA_file(file));
+    if (server) SSL_CTX_set_session_id_context(c, (const u8 *)"ph", 2);
+    if (depth >= 0) SSL_CTX_set_verify_depth(c, (int)depth);
+    SSL_CTX_set_verify(c, peer ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT : SSL_VERIFY_NONE, self ? tls_self : NULL);
+    if (w->nalpn && server) SSL_CTX_set_alpn_select_cb(c, tls_alpn, w); else if (w->nalpn) SSL_CTX_set_alpn_protos(c, w->alpn, w->nalpn);
+    if (w->n) { SSL_CTX_set_tlsext_servername_callback(c, tls_site); SSL_CTX_set_tlsext_servername_arg(c, w); }
+    return c;
+}
+
+static void stream_own(Stream *s) { // a buffer, the one that nobody has now
     struct Stdx *x = stdx_of(s->th);
     if (!s->b) { s->b = x->spare; s->room = x->nspare; x->spare = NULL; x->nspare = 0; }
+}
+static void tls_send(Th *th, Stream *s) { // what the two sides say to each other
+    Str *o = s->tls->out;
+    s->tls->out = NULL;
+    if (!o) return;
+    if (!s->broken) drop(th, uv_send(th, s, o, NULL, SIZE_MAX, 0));
+    drop(th, STR(o));
+}
+static Value tls_put(Th *th, Stream *s, Str *t, Str *more, size_t queue, u32 len) {
+    Tls *l = s->tls;
+    if (!l->ready && !s->broken) { // it goes when they have agreed, and who writes waits for it, or closing right after would lose it
+        Str *e = l->early.t ? l->early.s : str_new(th, "", 0);
+        e = str_add(th, e, t->s, t->len);
+        l->early = STR(more ? str_add(th, e, more->s, more->len) : e);
+        if (queue == SIZE_MAX || task_at(th, l->who)) return INT(len);
+        l->told = len; l->who = ph_waits(th, s->timeout);
+        return NIL;
+    }
+    struct { const char *p; u32 n; } all[2] = {{t->s, t->len}, {more ? more->s : NULL, more ? more->len : 0}};
+    if (more && len <= 16384) { // the head of an answer and a small page go together. Nobody else uses wire now
+        char *b = stdx_of(th)->wire;
+        memcpy(b, t->s, t->len); memcpy(b + t->len, more->s, more->len);
+        all[0].p = b; all[0].n = len; all[1].n = 0;
+    }
+    ERR_clear_error();
+    if (!l->out) { l->out = str_new(th, NULL, len + len / 256 + 64); l->out->len = 0; }
+    for (int i = 0; i < 2 && !s->broken; i++) for (u32 at = 0, n; at < all[i].n; at += n) {
+        n = all[i].n - at < 1u << 30 ? all[i].n - at : 1u << 30;
+        if (SSL_write(l->ssl, all[i].p + at, (int)n) <= 0) { s->broken = true; break; }
+    }
+    Str *o = l->out;
+    l->out = NULL;
+    Value r = uv_send(th, s, o, NULL, queue, len);
+    drop(th, STR(o));
+    return r;
+}
+static void tls_over(Stream *s, const char *why) { // nothing more can come, before they agreed or for an error
+    Tls *t = s->tls;
+    if (!t->ready) { s->broken = true; drop(s->th, t->early); t->early = NIL; ends(s->th, t->who, io_wrong(s->th, 0, "SSL: %s", why)); t->who = nobody; }
+}
+static void tls_came(Stream *s, const char *p, size_t n) {
+    Th *th = s->th;
+    Tls *t = s->tls;
+    int got, e;
+    size_t was;
+    t->in = p; t->left = n;
+    ERR_clear_error();
+    stream_own(s);
+    do {
+        was = t->left;
+        stream_room(s, 16384);
+        if ((got = SSL_read(t->ssl, s->b + s->len, 16384)) > 0) s->len += (size_t)got;
+        e = SSL_get_error(t->ssl, got);
+    } while (got > 0 || (e == SSL_ERROR_WANT_READ && t->left && t->left < was)); // LibreSSL asks for more as soon as they agree, also if it has it
+    long cert = SSL_get_verify_result(t->ssl);
+    t->left = 0;
+    tls_send(th, s); // if it did not go well, this says why
+    if (e == SSL_ERROR_ZERO_RETURN) s->eof = true; // it said goodbye
+    else if (e != SSL_ERROR_WANT_READ) { s->eof = true; s->wrong = UV_EPROTO; tls_over(s, cert != X509_V_OK ? X509_verify_cert_error_string(cert) : tls_text()); s->broken = true; }
+    if (t->ready || s->broken || !SSL_is_init_finished(t->ssl)) return;
+    t->ready = true;
+    Value all = t->early, r = all.t ? tls_put(th, s, all.s, NULL, t->told && task_at(th, t->who) ? 0 : SIZE_MAX, t->told) : NIL;
+    t->early = NIL;
+    drop(th, all);
+    if (r.t || !t->told) ends(th, t->who, t->told ? r : YES); // or uv_send has it: it goes on when all is gone
+    t->who = nobody;
+}
+static void tls_bye(Stream *s) { // so the other knows that this is really the end
+    if (!s->tls || !s->tls->ready || s->broken) return;
+    ERR_clear_error();
+    SSL_shutdown(s->tls->ssl);
+    tls_send(s->th, s);
+}
+static void tls_free(Stream *s) {
+    Tls *t = s->tls;
+    SSL_CTX_free(s->keys);
+    drop(s->th, s->name);
+    if (!t) return;
+    SSL_free(t->ssl);
+    if (t->out) drop(s->th, STR(t->out));
+    drop(s->th, t->early);
+    give(s->th, t, sizeof *t);
+}
+static const char *tls_start(Th *th, Stream *s, bool server, i64 method) { // or why not
+    struct Stdx *x = stdx_of(th);
+    if (!x->wire) x->wire = malloc(65536);
+    Way *w = SSL_CTX_get_ex_data(s->keys, tls_way);
+    const char *name = *w->name ? w->name : s->name.t ? s->name.s->s : "";
+    struct sockaddr_storage at;
+    bool ip = address(name, 0, &at), any = server || w->any || SSL_CTX_get_verify_mode(s->keys) == SSL_VERIFY_NONE;
+    if (!any && !*name) return "peer_name is missing, the name that the other side must have";
+    Tls *t = s->tls = take(th, sizeof *t);
+    BIO *b = BIO_new(tls_bio);
+    BIO_set_data(b, s); BIO_set_init(b, 1);
+    *t = (Tls){.ssl = SSL_new(s->keys), .early = NIL, .who = nobody};
+    SSL_set_bio(t->ssl, b, b);
+    if (method) { SSL_set_min_proto_version(t->ssl, method & 32 ? TLS1_2_VERSION : TLS1_3_VERSION); SSL_set_max_proto_version(t->ssl, method & 64 ? TLS1_3_VERSION : TLS1_2_VERSION); }
+    if (server) SSL_set_accept_state(t->ssl);
+    else {
+        if (*name && !ip) SSL_set_tlsext_host_name(t->ssl, name);
+        if (!any && ip) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name); else if (!any) X509_VERIFY_PARAM_set1_host(SSL_get0_param(t->ssl), name, 0);
+        SSL_set_connect_state(t->ssl);
+        SSL_do_handshake(t->ssl);
+        tls_send(th, s);
+    }
+    char *old = s->b; // who asked to pass to TLS may have read already where it begins. What came before is not text any more: nobody can slip it in
+    size_t from = s->at, n = s->len - s->at;
+    s->b = NULL; s->at = s->len = s->room = 0;
+    if (n) tls_came(s, old + from, n);
+    free(old);
+    if (!s->on && !s->eof && !uv_read_start(&s->s, uv_room, uv_came)) s->on = true;
+    return NULL;
+}
+
+static void uv_room(uv_handle_t *h, size_t n, uv_buf_t *b) {
+    Stream *s = h->data;
+    if (s->tls) { *b = uv_buf_init(stdx_of(s->th)->wire, 65536); return; } // it is opened before anybody else reads
+    stream_own(s);
     stream_room(s, 65536);
     *b = uv_buf_init(s->b + s->len, 65536);
 }
 static void uv_came(uv_stream_t *h, ssize_t n, const uv_buf_t *b) {
     Stream *s = h->data;
-    if (n > 0) s->len += (size_t)n;
-    if (n < 0) { s->eof = true; s->wrong = n == UV_EOF ? 0 : (int)n; }
+    if (n > 0 && s->tls) tls_came(s, b->base, (size_t)n); else if (n > 0) s->len += (size_t)n;
+    if (n < 0) { s->eof = true; s->wrong = n == UV_EOF ? 0 : (int)n; if (s->tls) tls_over(s, "the other side closed"); }
     bool waits = task_at(s->th, s->reader);
     if (waits && stream_has(s)) ends(s->th, s->reader, stream_take(s->th, s));
-    if (n < 0 || (!waits && s->len - s->at > 1 << 18)) { uv_read_stop(h); s->on = false; } // who sends has to wait
+    if (s->eof || (!waits && s->len - s->at > 1 << 18)) { uv_read_stop(h); s->on = false; } // who sends has to wait
     http_came(s);
     if (s->at < s->len || !s->b) return;
     struct Stdx *x = stdx_of(s->th); // nothing is left there: who comes next can use it. A connection that waits has none
@@ -1456,12 +1739,11 @@ static void uv_wrote(uv_write_t *r, int e) {
     give(w->th, w, sizeof *w);
     http_came(s);
 }
-static Value uv_put(Th *th, Stream *s, Str *t, Str *more, size_t queue) { // more: goes right after t, or NULL. queue: how much may be on its way before who writes has to wait
+static Value uv_send(Th *th, Stream *s, Str *t, Str *more, size_t queue, u32 len) { // as it is. len: what who writes will hear
     uv_buf_t b[2] = {{.base = t->s, .len = t->len}};
     if (more) b[1] = (uv_buf_t){.base = more->s, .len = more->len};
-    u32 len = (u32)(b[0].len + b[1].len);
     int n = s->broken ? UV_EPIPE : uv_try_write(&s->s, b, more ? 2 : 1);
-    if (n >= 0 && (u32)n == len) return INT(len);
+    if (n >= 0 && (size_t)n == b[0].len + b[1].len) return INT(len);
     if (n < 0 && n != UV_EAGAIN && n != UV_ENOSYS) { s->broken = true; return io_wrong(th, n, "fwrite(): Send of %u bytes failed", len); }
     if (n < 0) n = 0;
     for (int i = 0; i < 2; i++) { u32 gone = (u32)n < b[i].len ? (u32)n : (u32)b[i].len; b[i].base += gone; b[i].len -= gone; n -= (int)gone; }
@@ -1470,9 +1752,14 @@ static Value uv_put(Th *th, Stream *s, Str *t, Str *more, size_t queue) { // mor
     int e = uv_write(&w->r, &s->s, b, more ? 2 : 1, uv_wrote);
     if (e) { drop(th, w->text); drop(th, w->more); give(th, w, sizeof *w); return io_wrong(th, e, "fwrite(): Send of %u bytes failed", len); }
     if (uv_stream_get_write_queue_size(&s->s) < queue) return INT(len);
-    w->who = ph_waits(th, s->timeout);
+    w->who = s->tls && task_at(th, s->tls->who) ? s->tls->who : ph_waits(th, s->timeout);
     return NIL;
 }
+static Value uv_put(Th *th, Stream *s, Str *t, Str *more, size_t queue) { // more: goes right after t, or NULL. queue: how much may be on its way before who writes has to wait
+    u32 len = t->len + (more ? more->len : 0);
+    return s->tls ? tls_put(th, s, t, more, queue, len) : uv_send(th, s, t, more, queue, len);
+}
+static void uv_text(Stream *s, const char *t) { Value x = str_lit(s->th, t); drop(s->th, uv_put(s->th, s, x.s, NULL, SIZE_MAX)); drop(s->th, x); }
 static Value stream_write(Th *th, Value *v, Str *t) {
     Value wrong;
     Stream *s = stream_of(th, v, &wrong, true);
@@ -1565,6 +1852,16 @@ STD(stream_get_meta_data) {
     arr_put(th, a, "timed_out", BOOL(0)); arr_put(th, a, "blocked", BOOL(1)); arr_put(th, a, "eof", BOOL(s->eof && s->at == s->len));
     arr_put(th, a, "stream_type", str_lit(th, s->kind == S_MEMORY ? "MEMORY" : s->kind == S_FILE ? "STDIO" : s->kind == S_DOOR || s->h.type == UV_TCP ? sock_kind(s) : s->h.type == UV_TTY ? "tty" : "pipe"));
     arr_put(th, a, "mode", str_lit(th, s->mode)); arr_put(th, a, "unread_bytes", INT((i64)(s->len - s->at))); arr_put(th, a, "seekable", BOOL(s->kind < S_UV && s->pos >= 0));
+    if (s->tls && s->tls->ready) {
+        Arr *c = arr_new(th);
+        const SSL_CIPHER *k = SSL_get_current_cipher(s->tls->ssl);
+        const u8 *p; unsigned n;
+        arr_put(th, c, "protocol", str_lit(th, SSL_get_version(s->tls->ssl))); arr_put(th, c, "cipher_name", str_lit(th, SSL_CIPHER_get_name(k))); arr_put(th, c, "cipher_bits", INT(SSL_CIPHER_get_bits(k, NULL)));
+        arr_put(th, c, "cipher_version", str_lit(th, SSL_get_version(s->tls->ssl)));
+        SSL_get0_alpn_selected(s->tls->ssl, &p, &n);
+        if (n) arr_put(th, c, "alpn_protocol", TXT((char *)p, n));
+        arr_put(th, a, "crypto", ARR(c));
+    }
     return ARR(a);
 }
 STD(fputcsv) { // $stream, $fields, $separator, $enclosure, $escape, $eol
@@ -1664,7 +1961,7 @@ STD(_connect) { // to an address, or, without a port, to a path
 }
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
-typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone; _Atomic u32 turn, parts; } Door; // turn, parts: see site_tick. eyes: that still look at the socket. gone: no value stands for it
+typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone, tls; SSL_CTX *keys; _Atomic u32 turn, parts; } Door; // turn, parts: see site_tick. eyes: that still look at the socket. gone: no value stands for it. tls: who comes speaks it. keys: with these
 #ifdef _WIN32
 typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
 #else
@@ -1676,7 +1973,7 @@ static void door_less(Door *d) { // with the lock, that it leaves
     if (over && d->fd != NO_SOCKET) { sock_close(d->fd); d->fd = NO_SOCKET; }
     over &= d->gone;
     pthread_mutex_unlock(&d->lock);
-    if (over) { pthread_mutex_destroy(&d->lock); free(d); }
+    if (over) { pthread_mutex_destroy(&d->lock); SSL_CTX_free(d->keys); free(d); }
 }
 static void door_came(Eye *e, int bad);
 static void handle_free(uv_handle_t *h) { free(h); }
@@ -1783,14 +2080,24 @@ static Value sock_stream(Th *th, uv_os_sock_t got, const char *who) { // a conne
     uv_tcp_nodelay(&c->tcp, 1);
     return stream_value(th, c);
 }
-static Value door_next(Th *th, uv_os_sock_t got) { return sock_stream(th, got, "stream_socket_accept(): Accept failed"); }
+static Value door_next(Th *th, Door *d, uv_os_sock_t got) {
+    Value v = sock_stream(th, got, "stream_socket_accept(): Accept failed");
+    if (v.t != T_MEM) return v;
+    Stream *s = THING(v);
+    pthread_mutex_lock(&d->lock);
+    if ((s->keys = d->keys)) SSL_CTX_up_ref(s->keys);
+    bool tls = d->tls;
+    pthread_mutex_unlock(&d->lock);
+    if (tls) tls_start(th, s, true, 0);
+    return v;
+}
 static void door_take(Eye *e, int bad) { // unless another thread was faster
     Th *th = e->j.th;
     uv_os_sock_t got = bad ? NO_SOCKET : sock_accept(e->d->fd);
     int no = bad ? bad : got == NO_SOCKET ? SOCK_WRONG : 0;
     if (no == UV_EAGAIN || no == UV_EINTR || no == UV_ECONNABORTED || no == UV_ECONNRESET) { look_at(th, e); return; }
-    if (e->site) { if (no) look_rest(e); else look_at(th, e); site_came(th, e->site, no ? io_wrong(th, no, "http_serve(): Accept failed") : door_next(th, got)); return; }
-    ends(th, e->j.who, no ? io_wrong(th, no, "stream_socket_accept(): Accept failed") : door_next(th, got));
+    if (e->site) { if (no) look_rest(e); else look_at(th, e); site_came(th, e->site, no ? io_wrong(th, no, "http_serve(): Accept failed") : door_next(th, e->d, got)); return; }
+    ends(th, e->j.who, no ? io_wrong(th, no, "stream_socket_accept(): Accept failed") : door_next(th, e->d, got));
 }
 static void door_came(Eye *e, int bad) { // somebody is there
     if (!e->site && !task_at(e->j.th, e->j.who)) return;
@@ -1821,7 +2128,7 @@ static Value door_wait(Th *th, Door *d, double limit) {
     if (e->site || task_at(th, e->j.who)) RAISE("Error", "another coroutine is using this stream");
     if (!limit) { // only if somebody is there already. The socket is open as long as we have an eye on it
         uv_os_sock_t got = sock_accept(d->fd);
-        if (got != NO_SOCKET) return door_next(th, got);
+        if (got != NO_SOCKET) return door_next(th, d, got);
         RAISE("TimeoutError", "it took too long");
     }
     e->only = false;
@@ -1932,6 +2239,33 @@ STD(stream_socket_get_name) {
     snprintf(b, sizeof b, a.ss_family == AF_INET6 ? "[%s]:%d" : "%s:%d", ip, ntohs(a.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port));
     return str_lit(th, b);
 }
+STD(_tls) { // $stream, $options or null for those it has, $server, $how: 0 only the options, 1 begins, 2 waits until the two sides agree; $name of the other, $timeout, $method
+    STREAM(s, 0);
+    if (s->kind != S_DOOR && (s->kind != S_UV || !s->read || !s->write)) RAISE("TypeError", "(): Argument #1 ($stream) must be a socket");
+    bool door = s->kind == S_DOOR, server = v[2].i || door;
+    SSL_CTX **keys = door ? &s->door->keys : &s->keys;
+    if (v[4].s->len) set(th, &s->name, copy(v[4]));
+    if (s->tls) return YES;
+    if (v[1].t == T_ARR || (v[3].i && !*keys)) { // what is open already goes on with the old ones
+        Value no;
+        SSL_CTX *c = tls_keys(th, v + 1, server, &no), *old;
+        if (!c) return no;
+        if (door) pthread_mutex_lock(&s->door->lock);
+        old = *keys; *keys = c;
+        if (door) pthread_mutex_unlock(&s->door->lock);
+        SSL_CTX_free(old);
+    }
+    if (!v[3].i) return YES;
+    if (door) { pthread_mutex_lock(&s->door->lock); s->door->tls = true; pthread_mutex_unlock(&s->door->lock); return YES; }
+    if (v[6].i && !(v[6].i & 96)) RAISE("ValueError", "only TLS 1.2 and 1.3 are there");
+    if (task_at(th, s->reader)) RAISE("Error", "another coroutine is using this stream");
+    const char *no = tls_start(th, s, server, v[6].i);
+    if (no) return io_wrong(th, 0, "SSL: %s", no);
+    if (v[3].i < 2 || s->tls->ready) return YES;
+    if (s->broken || s->eof) return NO;
+    s->tls->who = ph_waits(th, v[5].t == T_FLT ? v[5].d : -1);
+    return NIL;
+}
 static void uv_said(uv_shutdown_t *r, int e) { free(r); }
 STD(stream_socket_shutdown) { // the other reads the end, and can still write
     STREAM(s, 0);
@@ -1939,6 +2273,7 @@ STD(stream_socket_shutdown) { // the other reads the end, and can still write
     if (!v[1].i) return YES;
     uv_shutdown_t *r = malloc(sizeof *r);
     s->write = false;
+    tls_bye(s);
     if (!uv_shutdown(r, &s->s, uv_said)) return YES;
     free(r);
     return NO;
@@ -1986,7 +2321,7 @@ static int http_head(llhttp_t *p) { // all of them are
     if (p->http_minor && !arr_get(h->heads, "host")) return http_no(h, 400);
     if (p->content_length > h->most) return http_no(h, 413);
     Value *x = arr_get(h->heads, "expect");
-    if (x && !cmp_text(x->s->s, x->s->len, "100-continue", 12, true)) uv_try_write(&h->s->s, &(uv_buf_t){.base = "HTTP/1.1 100 Continue\r\n\r\n", .len = 25}, 1);
+    if (x && !cmp_text(x->s->s, x->s->len, "100-continue", 12, true)) uv_text(h->s, "HTTP/1.1 100 Continue\r\n\r\n");
     return 0;
 }
 static int http_body(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; if (h->body->len + n > h->most) return http_no(h, 413); h->body = str_add(h->s->th, h->body, at, n); return 0; }
@@ -2068,8 +2403,8 @@ static Value http_request(Th *th, Stream *s) { // null: there are no more
     Http *h = s->http;
     if (h->wrong) {
         char b[200], t[48];
-        int n = snprintf(b, sizeof b, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", h->wrong, http_reason(t, h->wrong));
-        uv_try_write(&s->s, &(uv_buf_t){.base = b, .len = (u32)n}, 1);
+        snprintf(b, sizeof b, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", h->wrong, http_reason(t, h->wrong));
+        uv_text(s, b);
     }
     if (h->wrong || !h->done) { h->keep = false; return NIL; }
     Arr *a = arr_new(th);
@@ -2101,6 +2436,7 @@ static Value http_request(Th *th, Stream *s) { // null: there are no more
     arr_put(th, a, "headers", ARR(h->heads)); arr_put(th, a, "cookies", cookies); arr_put(th, a, "post", post); arr_put(th, a, "files", files); arr_put(th, a, "body", STR(h->body));
     struct sockaddr_storage peer; char ip[80] = ""; int size = sizeof peer;
     if (s->h.type == UV_TCP && !uv_tcp_getpeername(&s->tcp, (struct sockaddr *)&peer, &size)) uv_ip_name((struct sockaddr *)&peer, ip, sizeof ip);
+    arr_put(th, a, "scheme", str_lit(th, s->tls ? "https" : "http"));
     arr_put(th, a, "ip", str_lit(th, strncmp(ip, "::ffff:", 7) ? ip : ip + 7));
     h->heads = NULL;
     h->out = out_new(th, NULL);
@@ -2168,7 +2504,6 @@ typedef struct Site {
     u32 turn, shed;                           // shed: how many connections have to go to others
     double every, was, late, flat; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
 } Site;
-static const PhTicket nobody = {UINT32_MAX, 0};
 static uv_timer_t *timer_new(Th *th, void *x) { uv_timer_t *t = malloc(sizeof *t); uv_timer_init(uv(th), t); t->data = x; return t; }
 static void timer_end(uv_timer_t *t) { if (t) uv_close((uv_handle_t *)t, handle_free); }
 static u64 ms(double s) { return s > 0 ? (u64)(s * 1000) + 1 : 1; }
@@ -2203,6 +2538,7 @@ static void http_shut(Stream *s) { // somebody closed it
 static void http_leave(Th *th, Http *h) { // no other request. To close at once would throw away what is still going
     Stream *s = h->s;
     uv_shutdown_t *r = NULL;
+    tls_bye(s);
     if (!s->broken && !h->up && !s->eof && s->open && uv_shutdown(r = malloc(sizeof *r), &s->s, uv_said)) { free(r); r = NULL; }
     if (!r || (!s->on && uv_read_start(&s->s, uv_room, uv_came))) { http_end(th, h); return; }
     s->on = true;
@@ -3131,11 +3467,8 @@ static void curl_ways(Curl *c) { // what is not up to the program
 #ifdef _WIN32
     SET(SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
 #else
-    static const char *const places[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"}; // each system has its own
-    const char *own = getenv("SSL_CERT_FILE");
-    for (u32 i = 0; !own && i < sizeof places / sizeof *places; i++) if (!access(places[i], R_OK)) own = places[i];
-    if (own) SET(CAINFO, own);
-    if (!access("/system/etc/security/cacerts", R_OK)) SET(CAPATH, "/system/etc/security/cacerts"); // Android
+    if (roots_file()) SET(CAINFO, roots_file());
+    if (!access(ROOTS_DIR, R_OK)) SET(CAPATH, ROOTS_DIR);
 #endif
 }
 static Value curl_begin(Th *th, Curl *c) {
@@ -3432,6 +3765,8 @@ static const StdConst stdx_consts[] = {
     K(STDIN, 0), K(STDOUT, 1), K(STDERR, 2), K(SEEK_SET, 0), K(SEEK_CUR, 1), K(SEEK_END, 2), K(FILE_USE_INCLUDE_PATH, 1), K(FILE_IGNORE_NEW_LINES, 2), K(FILE_SKIP_EMPTY_LINES, 4), K(FILE_APPEND, 8), K(LOCK_SH, 1), K(LOCK_EX, 2), K(LOCK_UN, 3), K(LOCK_NB, 4),
     K(PATHINFO_DIRNAME, 1), K(PATHINFO_BASENAME, 2), K(PATHINFO_EXTENSION, 4), K(PATHINFO_FILENAME, 8), K(PATHINFO_ALL, 15), K(SCANDIR_SORT_ASCENDING, 0), K(SCANDIR_SORT_DESCENDING, 1), K(SCANDIR_SORT_NONE, 2), K(FNM_NOESCAPE, 1), K(FNM_PATHNAME, 2), K(FNM_PERIOD, 4), K(FNM_CASEFOLD, 16),
     K(GLOB_MARK, 8), K(GLOB_NOCHECK, 16), K(GLOB_NOSORT, 32), K(GLOB_BRACE, 128), K(GLOB_ONLYDIR, 1073741824), K(STREAM_CLIENT_CONNECT, 4), K(STREAM_SERVER_BIND, 4), K(STREAM_SERVER_LISTEN, 8), K(STREAM_SHUT_RD, 0), K(STREAM_SHUT_WR, 1), K(STREAM_SHUT_RDWR, 2),
+    K(STREAM_CRYPTO_METHOD_ANY_CLIENT, 127), K(STREAM_CRYPTO_METHOD_TLS_CLIENT, 121), K(STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT, 33), K(STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT, 65),
+    K(STREAM_CRYPTO_METHOD_ANY_SERVER, 126), K(STREAM_CRYPTO_METHOD_TLS_SERVER, 120), K(STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, 32), K(STREAM_CRYPTO_METHOD_TLSv1_3_SERVER, 64),
     {"PHP_BINARY", {.t = T_FN}, "_binary"}, {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
@@ -3596,18 +3931,22 @@ static const Std stdx_fns[] = {
     {"!_resolve(path $host, int $family = 0): array", f__resolve}, {"!_connect(path $host, int $port, ?float $timeout): mixed", f__connect}, {"!_listen(path $host, int $port): mixed", f__listen},
     {"!_accept(resource $socket, ?float $timeout): mixed", f__accept}, {"!stream_socket_get_name(resource $socket, bool $remote): string|false", f_stream_socket_get_name},
     {"!stream_socket_shutdown(resource $stream, int $mode): bool", f_stream_socket_shutdown},
+    {"!_tls(resource $stream, ?array $options, bool $server, int $how, string $name = \"\", ?float $timeout = null, int $method = 0): mixed", f__tls},
     PH(fn _address($a) {
         $p = strpos($a, "://"); $kind = $p === false ? "tcp" : substr($a, 0, $p); $a = $p === false ? $a : substr($a, $p + 3);
-        if ($kind === "unix") return [$a, -1];
-        $c = strrpos($a, ":");
-        return $kind === "tcp" && $c !== false ? [trim(substr($a, 0, $c), "[]"), intval(substr($a, $c + 1))] : null
+        if ($kind === "unix") return [$a, -1, 0];
+        $c = strrpos($a, ":"); $tls = ["tcp": 0, "tls": 96, "ssl": 96, "tlsv1.2": 32, "tlsv1.3": 64][$kind] ?? null; // which versions
+        return $tls !== null && $c !== false ? [trim(substr($a, 0, $c), "[]"), intval(substr($a, $c + 1)), $tls] : null
     }),
     PH(fn stream_socket_client($address, ref $error_code = null, ref $error_message = null, $timeout = null, $flags = 4, $context = null) {
         $error_code = 0; $error_message = "";
-        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port or unix://path"];
+        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port, tls://host:port or unix://path"];
         foreach (!$to ? [] : ($to[1] < 0 ? [$to[0]] : _resolve($to[0])) as $ip) {
             try { $r = _connect($ip, $to[1], $timeout) } catch (TimeoutError $e) { $r = [110, "Connection timed out"] }
-            if (is_object($r)) return $r
+            if (!is_object($r)) continue;
+            if ($to[1] < 0) return $r;
+            try { if (_tls($r, $context.ssl ?? null, false, $to[2] ? 2 : 0, $to[0], $timeout, $to[2] % 96)) return $r; $r = [0, error_get_last().message] } catch (TimeoutError $e) { $r = [110, "Connection timed out"] }
+            break
         }
         $error_code = $r[0]; $error_message = $r[1];
         return _wrong("stream_socket_client(): Unable to connect to $address ($error_message)")
@@ -3615,10 +3954,11 @@ static const Std stdx_fns[] = {
     PH(fn fsockopen($hostname, $port = -1, ref $error_code = null, ref $error_message = null, $timeout = null) => stream_socket_client($port < 0 ? $hostname : "$hostname:$port", ref $error_code, ref $error_message, $timeout)),
     PH(fn stream_socket_server($address, ref $error_code = null, ref $error_message = null, $flags = 12, $context = null) {
         $error_code = 0; $error_message = "";
-        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port or unix://path"];
+        $to = _address($address); $r = [0, $to ? "the name has no address" : "expected tcp://host:port, tls://host:port or unix://path"];
         $ip = !$to ? null : ($to[1] < 0 ? $to[0] : (_resolve($to[0])[0] ?? null));
         if ($ip !== null) $r = _listen($ip, $to[1]);
-        if (is_object($r)) return $r;
+        $ssl = $context.ssl ?? null; if ($to && $to[2] % 96) $ssl = [...($ssl ?? []), "crypto_method": $to[2]];
+        if (is_object($r)) { if ((!$ssl && !$to[2]) || _tls($r, $ssl, true, $to[2] ? 1 : 0)) return $r; $r = [0, error_get_last().message] }
         $error_code = $r[0]; $error_message = $r[1];
         return _wrong("stream_socket_server(): Unable to connect to $address ($error_message)")
     }),
@@ -3626,6 +3966,11 @@ static const Std stdx_fns[] = {
         try { $s = _accept($socket, $timeout) } catch (TimeoutError $e) { return _wrong("stream_socket_accept(): Accept failed: Connection timed out") }
         if ($s) $peer_name = stream_socket_get_name($s, true);
         return $s
+    }),
+    // $context is ours: for a socket that was made without. For one that listens it changes the certificate of who comes from now on
+    PH(fn stream_socket_enable_crypto($stream, $enable, $crypto_method = null, $session_stream = null, $context = null) {
+        if (!$enable) return _wrong("stream_socket_enable_crypto(): it stays until the stream is closed");
+        try { return _tls($stream, $context.ssl ?? null, $crypto_method !== null && !($crypto_method & 1), 2, "", 60.0, $crypto_method ?? 0) } catch (TimeoutError $e) { return _wrong("stream_socket_enable_crypto(): SSL: Connection timed out") }
     }),
     PH(fn gethostbynamel($hostname) { $r = _resolve($hostname, 4); return $r ? array_values(array_unique($r)) : false }),
     PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
@@ -3635,13 +3980,13 @@ static const Std stdx_fns[] = {
     {"!headers_sent(): bool", f_headers_sent}, {"!http_response_code(int $response_code = 0): int|false", f_http_response_code},
     // $where: a port, an address, a socket that listens, or a connection. If a parent gave us a socket that is the one, whatever the address: the program works alone and under it
     PH(fn http_serve($where, $fn, $options = []) {
-        $s = $where;
+        $s = $where; $why = null; $ssl = $options.ssl ?? null; if ($ssl) $ssl = ["alpn_protocols": "http/1.1", ...$ssl];
         if (!is_object($where)) {
             if (($n = getenv("OOTH_LISTEN_HANDLE")) !== false) { putenv("OOTH_LISTEN_HANDLE"); $where = "php://handle/$n"; $s = fopen($where, "r+"); }
             else if (getenv("LISTEN_FDS") && in_array(getenv("LISTEN_PID"), [false, (string)getmypid()])) { putenv("LISTEN_FDS"); $where = "php://fd/3"; $s = fopen($where, "r+"); }
-            else $s = stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why);
+            else $s = stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why, 12, $ssl ? ["ssl": $ssl] : null);
         }
-        if (!$s) throw error("Error", "http_serve(): unable to listen on $where (" ~ ($why ?? error_get_last().message) ~ ")");
+        if (!$s || ($ssl && !_tls($s, $why === "" ? null : $ssl, true, 1))) throw error("Error", "http_serve(): unable to listen on " ~ (is_object($where) ? "the socket" : $where) ~ " (" ~ ($why ?: error_get_last().message) ~ ")");
         _http_serve($s, $fn, $options)
     }),
     PH(fn setrawcookie($name, $value = "", $expires_or_options = 0, $path = "", $domain = "", $secure = false, $httponly = false) {
@@ -3662,11 +4007,11 @@ static const Std stdx_fns[] = {
     {"!_ws_accept(array $request): object", f__ws_accept}, {"!_ws_open(resource $stream): object", f__ws_open}, {"_ws_key(string $key): string", f__ws_key},
     {"!WebSocket.send(object $this, string $data, bool $binary = false): bool", f_ws_send}, {"!WebSocket.recv(object $this, ?float $timeout = null): ?string", f_ws_recv},
     {"!WebSocket.close(object $this, int $code = 1000, string $reason = \"\"): void", f_ws_close}, {"!WebSocket.binary(object $this): bool", f_ws_binary}, {"!WebSocket.closed(object $this): ?array", f_ws_closed},
-    PH(fn websocket($from, $headers = []) {
+    PH(fn websocket($from, $headers = [], $context = null) {
         if (is_array($from)) return _ws_accept($from);
-        $u = parse_url($from); $host = $u.host ?? ""; $port = $u.port ?? 80;
-        if (($u.scheme ?? "") !== "ws") throw error("ValueError", "websocket(): expected ws://host/path");
-        $c = stream_socket_client("$host:$port", ref $code, ref $why, 30.0);
+        $u = parse_url($from); $host = $u.host ?? ""; $tls = ($u.scheme ?? "") === "wss"; $port = $u.port ?? ($tls ? 443 : 80);
+        if (!$tls && ($u.scheme ?? "") !== "ws") throw error("ValueError", "websocket(): expected ws://host/path or wss://host/path");
+        $c = stream_socket_client(($tls ? "tls://" : "") ~ "$host:$port", ref $code, ref $why, 30.0, 4, $context);
         if (!$c) throw error("Error", "websocket(): unable to connect to $from ($why)");
         $key = base64_encode(random_bytes(16));
         $h = "GET " ~ ($u.path ?? "/") ~ (isset($u.query) ? "?" ~ $u.query : "") ~ " HTTP/1.1\r\nHost: $host" ~ (isset($u.port) ? ":$port" : "")

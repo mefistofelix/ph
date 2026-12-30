@@ -5947,11 +5947,11 @@ static Clo *fn_called(Th *th, const char *name) { // a function given by its nam
     return f;
 }
 static bool std_as(Th *th, u32 kinds, Value *v) { // converts as PHP does
-    enum { I = 1 << T_INT, F = 1 << T_FLT, S = 1 << T_STR, B = 1 << T_BOOL };
+    enum { I = 1 << T_INT, F = 1 << T_FLT, S = 1 << T_STR, B = 1 << T_BOOL, RESOURCE = 1 << T_MEM | I };
     Value x = *v;
     u32 t = v->t;
     if (t == T_NULL && !(kinds & (I | F | S | B))) return false;
-    if (t > T_STR) return false;
+    if (t > T_STR || (kinds & ~(1u << T_NULL)) == RESOURCE) return false; // or the false of an fopen that failed would be 0, that is STDIN
     if (t != T_NULL && kinds & (I | F)) {
         bool good = t != T_STR || str_num(v->s, &x) == 2;
         if (x.t == T_BOOL) x.t = T_INT;

@@ -1,0 +1,52 @@
+-- both sides
+HELLO TLSv1.3
+HELLO TLSv1.3
+SSL: self signed certificate
+HELLO TLSv1.3
+SSL: Hostname mismatch
+HELLO TLSv1.3
+HELLO TLSv1.2
+HELLO TLSv1.3
+HELLO TLSv1.3
+1000001 1000001
+["",true]
+true
+it took too long
+9 written
+9 read
+1000001 written
+1000001 read
+false to who goes away
+[false,110,"Connection timed out"]
+-- http_serve
+https GET 0
+3000000
+piece 1;piece 2;piece 3;
+https POST 100000
+https GET 0
+https GET 0, https GET 0, connections: 0
+HELLO 200000
+a.second.it: ok
+second.it: SSL: self signed certificate
+localhost: ok
+http/1.1
+https GET 0 while two say nothing
+true the certificate changes: SSL: self signed certificate, who had one goes on: https GET 0
+-- who comes shows who it is
+false
+"welcome\n"
+false
+-- from text to TLS
+STARTTLS true
+true TLSv1.2
+secret a
+STARTTLS false
+220 go
+false
+-- wrong ways
+false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: a server needs local_cert, the file of its certificate)
+false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: unable to use nowhere.pem: No such file or directory)
+false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: unable to use two: key values mismatch)
+the ssl option peer_fingerprint is not there in ph, or has a wrong value
+only TLS 1.2 and 1.3 are there
+http_serve(): unable to listen on 127.0.0.1:0 (SSL: a server needs local_cert, the file of its certificate)

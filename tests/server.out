@@ -2,9 +2,9 @@
 ## requests
 HTTP/1.1 200 OK
 Content-Type: text/html; charset=UTF-8
-Content-Length: 163
+Content-Length: 179
 
-{"method":"GET","path":"\/show","query":{"a":{"0":"1","k":"2"},"b_c":"&","d":""},"uri":"\/show?a[]=1&a[k]=2&b.c=%26&d","cookies":[],"post":[],"files":[],"body":""}
+{"method":"GET","path":"\/show","query":{"a":{"0":"1","k":"2"},"b_c":"&","d":""},"uri":"\/show?a[]=1&a[k]=2&b.c=%26&d","cookies":[],"post":[],"files":[],"body":"","scheme":"http"}
 HTTP/1.1 404 Not Found
 Content-Type: text/html; charset=UTF-8
 Content-Length: 21
@@ -12,9 +12,9 @@ Content-Length: 21
 no POST /show me/../x
 HTTP/1.1 200 OK
 Content-Type: text/html; charset=UTF-8
-Content-Length: 154
+Content-Length: 170
 
-{"method":"POST","path":"\/show","query":[],"uri":"\/show","cookies":{"a":"1","b":"x y","c":"3"},"post":{"x":"1","y":["2"]},"files":[],"body":"x=1&y[]=2"}
+{"method":"POST","path":"\/show","query":[],"uri":"\/show","cookies":{"a":"1","b":"x y","c":"3"},"post":{"x":"1","y":["2"]},"files":[],"body":"x=1&y[]=2","scheme":"http"}
 HTTP/1.1 200 OK
 Content-Type: text/html; charset=UTF-8
 Content-Length: 40
@@ -250,8 +250,8 @@ half
 
 HTTP/1.1 200 OK
 Content-Type: text/html; charset=UTF-8
-Content-Length: 102
+Content-Length: 118
 
-{"method":"GET","path":"\/show","query":[],"uri":"\/show","cookies":[],"post":[],"files":[],"body":""}
+{"method":"GET","path":"\/show","query":[],"uri":"\/show","cookies":[],"post":[],"files":[],"body":"","scheme":"http"}
 the task was cancelled
 bool(false)

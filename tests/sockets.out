@@ -6,7 +6,7 @@ true
 [4096000,4096000]
 closed: stream_socket_accept(): Accept failed: Connection timed out
 [false,true,"Connection refused",true]
-[false,"expected tcp://host:port or unix://path",false,"the name has no address","127.0.0.1","no.such.name.invalid",true]
+[false,"expected tcp://host:port, tls://host:port or unix://path",false,"the name has no address","127.0.0.1","no.such.name.invalid",true]
 [false,"Connection refused"]
 false
 TimeoutError: it took too long
@@ -14,4 +14,7 @@ Error: another coroutine is using this stream
 TimeoutError
 2500000
 20
+"fgets(): Argument #1 ($stream) must be of type resource, false given"
+"fgets(): Argument #1 ($stream) must be of type resource, null given"
+"fgets(): Argument #1 ($stream) must be of type resource, string given"
 [10000,10000]

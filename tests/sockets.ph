@@ -23,7 +23,8 @@ $c = stream_socket_client("tcp://$at"); stream_set_timeout($c, 0, 50000); try { 
 $r = runco fgets($c); sleep(0.01); try { fgets($c); } catch (Error $e) { echo $e.type, ": ", $e.message, "\n"; } try { $r.wait(); } catch (Error $e) { echo $e.type, "\n"; }
 
 // files read by many at the same time
-$f = sys_get_temp_dir() ~ "/ph_many"; $all = []; for ($i = 0; $i < 20; $i++) $all[] = runco file_put_contents("$f$i", str_repeat("$i ", 50000)); $n = 0; foreach ($all as $t) $n += $t.wait(); show($n);
+$f = sys_get_temp_dir() ~ "/ph_many" ~ getmypid() ~ "_"; $all = []; for ($i = 0; $i < 20; $i++) $all[] = runco file_put_contents("$f$i", str_repeat("$i ", 50000)); $n = 0; foreach ($all as $t) $n += $t.wait(); show($n);
 $all = []; for ($i = 0; $i < 20; $i++) $all[] = runco file_get_contents("$f$i"); $n = 0; foreach ($all as $i: $t) $n += $t.wait() === str_repeat("$i ", 50000); show($n); for ($i = 0; $i < 20; $i++) unlink("$f$i");
 fn count_lines($f) { $h = fopen($f, "r"); $n = 0; while (fgets($h) !== false) $n++; return $n; }
+foreach ([false, null, "0"] as $x) try { fgets($x); } catch (TypeError $e) { show($e.message); } // not STDIN
 file_put_contents($f, str_repeat("a line\n", 10000)); $a = runco count_lines($f); $b = runco count_lines($f); show([$a.wait(), $b.wait()]); unlink($f);
