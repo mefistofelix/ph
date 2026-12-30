@@ -1182,7 +1182,7 @@ static Value formatted(Th *th, Str *f, u32 n, Value *v) {
         }
         default:
             d = f_floatval(th, 1, x).d;
-            if (isnan(d) || isinf(d)) { const char *t = isnan(d) ? "NaN" : d < 0 ? "-Inf" : plus ? "+Inf" : "Inf"; s = aligned(th, s, t, strlen(t), width, pad, left, false); break; }
+            if (isnan(d) || isinf(d)) { s = str_puts(th, s, isnan(d) ? "NaN" : d < 0 ? "-INF" : plus ? "+INF" : "INF"); break; }
             if (digits < 0) digits = digits == -1 && strchr("gGhH", *p) && p[-1] == '*' ? 17 : 6;
             if (digits > 500) digits = 500;
             if (plus && d >= 0) b[len++] = '+';
@@ -1293,21 +1293,39 @@ STD(var_export) { Str *s = source(th, str_new(th, "", 0), v, 0); if (v[1].i) ret
 
 // ---- JSON
 enum { J_TAG = 1, J_AMP = 2, J_APOS = 4, J_QUOT = 8, J_OBJECT = 16, J_NUMERIC = 32, J_SLASHES = 64, J_PRETTY = 128, J_UNICODE = 256, J_PARTIAL = 512, J_FRACTION = 1024, J_BIGINT = 2, J_IGNORE = 1 << 20, J_SUBSTITUTE = 1 << 21, J_THROW = 1 << 22 };
-enum { J_DEPTH = 1, J_CTRL = 3, J_SYNTAX = 4, J_UTF8 = 5, J_INF = 7, J_TYPE = 8, J_UTF16 = 10 };
+enum { J_DEPTH = 1, J_STATE = 2, J_CTRL = 3, J_SYNTAX = 4, J_UTF8 = 5, J_INF = 7, J_TYPE = 8, J_UTF16 = 10 };
 static const char *json_message(int e) {
     static const char *const m[] = {"No error", "Maximum stack depth exceeded", "State mismatch (invalid or malformed JSON)", "Control character error, possibly incorrectly encoded", "Syntax error", "Malformed UTF-8 characters, possibly incorrectly encoded",
         "Recursion detected", "Inf and NaN cannot be JSON encoded", "Type is not supported", "The decoded property name is invalid", "Single unpaired high surrogate in Unicode escape"};
     return m[e];
 }
-typedef struct { Th *th; Str *s; i64 flags; int error; i64 depth, in; const char *p, *end; } Json;
+typedef struct { Th *th; Str *s; i64 flags; int error; i64 depth, in; const char *p, *end; Str *of; } Json; // of: where p is
+typedef u8 Bytes __attribute__((ext_vector_type(16)));
+typedef bool Bits __attribute__((ext_vector_type(16)));
+static u32 json_odd(Str *t, u32 at, u8 also) { // the first byte from at that is not an ASCII character that stays as it is, or the end. A text has always room for 16 bytes more
+    for (u32 i = at & ~15u; i < t->len; i += 16) {
+        Bytes b;
+        memcpy(&b, t->s + i, 16);
+        u32 m = __builtin_bit_cast(u16, __builtin_convertvector((b < 32) | (b > 127) | (b == '"') | (b == '\\') | (b == also), Bits));
+        if (i < at) m &= ~0u << (at - i);
+        if (m) { i += (u32)__builtin_ctz(m); return i < t->len ? i : t->len; }
+    }
+    return t->len;
+}
 static void json_puts(Json *j, const char *t) { j->s = str_puts(j->th, j->s, t); }
 static void json_line(Json *j) { if (j->flags & J_PRETTY) { json_puts(j, "\n"); j->s = str_fill(j->th, j->s, ' ', j->in * 4); } }
-static void json_text(Json *j, Str *t) {
+static void json_put(Json *j, Value *v);
+static void json_text(Json *j, Str *t, const char *bad) { // bad: what a wrong text becomes
     Value x;
-    if (j->flags & J_NUMERIC && str_num(t, &x) == 2) { j->s = str_text(j->th, j->s, &x); return; }
+    if (j->flags & J_NUMERIC && str_num(t, &x) == 2 && isfinite(dbl(x))) { json_put(j, &x); return; }
     u32 start = j->s->len;
+    bool fast = !(j->flags & (J_TAG | J_AMP | J_APOS));
     json_puts(j, "\"");
     for (const char *p = t->s, *end = p + t->len; p < end; ) {
+        if (fast) {
+            u32 at = (u32)(p - t->s), to = json_odd(t, at, j->flags & J_SLASHES ? '"' : '/');
+            if (to > at) { j->s = str_add(j->th, j->s, p, to - at); p = t->s + to; continue; }
+        }
         u32 c, k = utf8(p, end, &c);
         char b[16];
         if (!k) {
@@ -1316,7 +1334,7 @@ static void json_text(Json *j, Str *t) {
             if (j->flags & J_SUBSTITUTE) { json_puts(j, j->flags & J_UNICODE ? "\xEF\xBF\xBD" : "\\ufffd"); continue; }
             j->error = J_UTF8;
             j->s->len = start;
-            json_puts(j, "null");
+            json_puts(j, bad);
             return;
         }
         const char *e = c == '"' ? (j->flags & J_QUOT ? "\\u0022" : "\\\"") : c == '\\' ? "\\\\" : c == '/' && !(j->flags & J_SLASHES) ? "\\/" : c == '\b' ? "\\b" : c == '\f' ? "\\f" : c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t"
@@ -1342,7 +1360,7 @@ static void json_put(Json *j, Value *v) {
         if (j->flags & J_FRACTION && !strpbrk(j->s->s + at, ".N")) json_puts(j, ".0");
         return;
     }
-    if (v->t == T_STR) { json_text(j, v->s); return; }
+    if (v->t == T_STR) { json_text(j, v->s, "null"); return; }
     if (v->t == T_MEM) { Value a = ARR(mem_arr(j->th, v->m)); json_put(j, &a); drop(j->th, a); return; }
     if (v->t != T_ARR) { j->error = J_TYPE; json_puts(j, "null"); return; }
     bool list = !(j->flags & J_OBJECT), first = true;
@@ -1358,7 +1376,7 @@ static void json_put(Json *j, Value *v) {
             Value k = key_at(v->a, i), t = STR(to_str(j->th, &k));
             i64 flags = j->flags;
             j->flags &= ~(i64)J_NUMERIC;
-            json_text(j, t.s);
+            json_text(j, t.s, "\"\"");
             j->flags = flags;
             json_puts(j, flags & J_PRETTY ? ": " : ":");
             drop(j->th, t);
@@ -1385,18 +1403,24 @@ STD(json_encode) {
 }
 static u32 json_hex(Json *j) { u32 c = 0; for (int i = 0; i < 4; i++) { int d = j->p < j->end ? digit16(*j->p) : -1; if (d < 0) { j->error = J_SYNTAX; return 0; } c = c << 4 | (u32)d; j->p++; } return c; }
 static Str *json_string(Json *j) { // after the quote
-    Str *s = str_new(j->th, "", 0);
+    Str *s = NULL;
     while (!j->error) {
         const char *from = j->p;
         u32 c = 0, k = 1;
-        while (j->p < j->end && *j->p != '"' && *j->p != '\\' && (u8)*j->p >= 32 && (k = utf8(j->p, j->end, &c))) j->p += k;
-        s = str_add(j->th, s, from, (size_t)(j->p - from));
-        if (j->p >= j->end) { j->error = J_CTRL; break; }
-        if (!k) { j->error = J_UTF8; break; }
+        while ((j->p = j->of->s + json_odd(j->of, (u32)(j->p - j->of->s), '"')) < j->end && (u8)*j->p > 127 && (k = utf8(j->p, j->end, &c))) j->p += k;
+        s = s ? str_add(j->th, s, from, (size_t)(j->p - from)) : str_new(j->th, from, (size_t)(j->p - from));
+        if (j->p >= j->end) { j->error = J_SYNTAX; break; }
+        if (!k) {
+            if (!(j->flags & (J_IGNORE | J_SUBSTITUTE))) { j->error = J_UTF8; break; }
+            j->p++; // one for each byte, here
+            if (!(j->flags & J_IGNORE)) s = str_add(j->th, s, "\xEF\xBF\xBD", 3);
+            continue;
+        }
         if (*j->p == '"') { j->p++; break; }
         if ((u8)*j->p < 32) { j->error = J_CTRL; break; }
         char e = ++j->p < j->end ? *j->p++ : 0, b[4];
-        const char *known = e ? strchr("\"\"\\\\//b\bf\fn\nr\rt\t", e) : NULL;
+        static const char pairs[] = "\"\"\\\\//b\bf\fn\nr\rt\t";
+        const char *known = (u8)e >= 32 ? strchr(pairs, e) : NULL;
         if (e == 'u') {
             c = json_hex(j);
             if (c >= 0xD800 && c < 0xDC00) { if (j->end - j->p > 5 && j->p[0] == '\\' && j->p[1] == 'u') { j->p += 2; u32 d = json_hex(j); if (d >= 0xDC00 && d < 0xE000) c = 0x10000 + ((c & 1023) << 10) + (d & 1023); else j->error = J_UTF16; } else j->error = J_UTF16; }
@@ -1408,6 +1432,12 @@ static Str *json_string(Json *j) { // after the quote
     return s;
 }
 static void json_space(Json *j) { while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++; }
+static void json_wrong(Json *j, char other) { // what comes here cannot be here: it says why, as PHP. other: the closing of the other kind, where one can be
+    json_space(j);
+    char c = j->p < j->end ? *j->p : ' ';
+    if (c == '"') { j->p++; drop(j->th, STR(json_string(j))); }
+    if (!j->error) j->error = (u8)c < 32 ? J_CTRL : other && c == other ? J_STATE : (u8)c < 128 || utf8(j->p, j->end, &(u32){0}) ? J_SYNTAX : J_UTF8;
+}
 static Value json_get(Json *j) {
     Th *th = j->th;
     json_space(j);
@@ -1421,23 +1451,25 @@ static Value json_get(Json *j) {
         j->p++;
         json_space(j);
         if (j->p < j->end && *j->p == (list ? ']' : '}')) { j->p++; j->in--; return a; }
+        if (j->p < j->end && *j->p == (list ? '}' : ']')) { j->error = J_STATE; return a; }
         while (!j->error) {
             Value k = NIL;
             if (!list) {
                 json_space(j);
-                if (j->p >= j->end || *j->p != '"') { j->error = J_SYNTAX; break; }
+                if (j->p >= j->end || *j->p != '"') { json_wrong(j, 0); break; }
                 j->p++;
                 k = STR(json_string(j));
                 json_space(j);
-                if (!j->error && (j->p >= j->end || *j->p++ != ':')) j->error = J_SYNTAX;
+                if (!j->error) { if (j->p < j->end && *j->p == ':') j->p++; else json_wrong(j, 0); }
             }
             Value x = j->error ? NIL : json_get(j);
             if (list) arr_push(th, a.a, x);
             else { i64 i; Str *s; key_norm(&k, &i, &s); set(th, arr_slot(th, a.a, i, s), x); drop(th, k); }
             json_space(j);
-            char c = j->p < j->end ? *j->p++ : 0;
+            char c = j->error || j->p >= j->end ? 0 : *j->p;
+            j->p += c == ',' || c == (list ? ']' : '}');
             if (j->error || c == (list ? ']' : '}')) break;
-            if (c != ',') j->error = c && (u8)c < 32 ? J_CTRL : J_SYNTAX;
+            if (c != ',') json_wrong(j, list ? '}' : ']');
         }
         j->in--;
         return a;
@@ -1449,28 +1481,25 @@ static Value json_get(Json *j) {
     if (IS("null")) { j->p += 4; return NIL; }
     const char *q = p + (*p == '-');
     bool whole = true;
-    if (*q == '0') q++; else if (is_digit(*q)) while (is_digit(*q)) q++; else { j->error = (u8)*p < 32 ? J_CTRL : utf8(p, j->end, &(u32){0}) ? J_SYNTAX : J_UTF8; return NIL; }
+    if (*q == '0') q++; else if (is_digit(*q)) while (is_digit(*q)) q++; else { json_wrong(j, 0); return NIL; }
     if (*q == '.' && is_digit(q[1])) { whole = false; for (q++; is_digit(*q); ) q++; }
     if (low((u8)*q) == 'e') { const char *e = q + 1; e += *e == '+' || *e == '-'; if (is_digit(*e)) { whole = false; while (is_digit(*e)) e++; q = e; } }
     j->p = q;
-    Str *t = str_new(th, p, (size_t)(q - p));
     Value x = NIL;
-    str_num(t, &x);
-    if (whole && x.t == T_FLT && j->flags & J_BIGINT) return STR(t);
-    if (whole && x.t == T_INT && !x.i && *p == '-') x = FLT(-0.0);
-    drop(th, STR(t));
+    num_read(p, q, &x);
+    if (whole && x.t == T_FLT && j->flags & J_BIGINT) return TXT(p, (size_t)(q - p));
     return x;
 }
 static Value json_read(Json *j) { // the whole text
     Value x = json_get(j);
     json_space(j);
-    if (!j->error && j->p < j->end) j->error = utf8(j->p, j->end, &(u32){0}) ? (u8)*j->p < 32 ? J_CTRL : J_SYNTAX : J_UTF8;
+    if (!j->error && j->p < j->end) json_wrong(j, 0);
     if (j->error) { drop(j->th, x); x = NIL; }
     return x;
 }
 STD(json_decode) { // objects are arrays, as everywhere
     if (v[2].i < 1) RAISE("ValueError", "(): Argument #3 ($depth) must be greater than 0");
-    Json j = {.th = th, .flags = v[3].i, .depth = v[2].i, .p = v->s->s, .end = v->s->s + v->s->len};
+    Json j = {.th = th, .flags = v[3].i, .depth = v[2].i, .p = v->s->s, .end = v->s->s + v->s->len, .of = v->s};
     Value x = json_read(&j);
     if (!(j.flags & J_THROW)) std_of(th)->json = j.error;
     return j.error ? json_failed(th, &j, NIL) : x;
@@ -1478,7 +1507,7 @@ STD(json_decode) { // objects are arrays, as everywhere
 STD(json_validate) {
     if (v[2].i && v[2].i != J_IGNORE) RAISE("ValueError", "(): Argument #3 ($flags) must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE)");
     if (v[1].i < 1) RAISE("ValueError", "(): Argument #2 ($depth) must be greater than 0");
-    Json j = {.th = th, .flags = v[2].i, .depth = v[1].i, .p = v->s->s, .end = v->s->s + v->s->len};
+    Json j = {.th = th, .flags = v[2].i, .depth = v[1].i, .p = v->s->s, .end = v->s->s + v->s->len, .of = v->s};
     drop(th, json_read(&j));
     std_of(th)->json = j.error;
     return BOOL(!j.error);

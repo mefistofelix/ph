@@ -210,9 +210,93 @@ static u32 str_hash(Str *s) { return s->hash ? s->hash : (s->hash = hash_bytes(s
 static bool str_eq(Str *a, Str *b) { return !differ(a, b); }
 
 static bool is_space(char c) { return c == ' ' || (c >= 9 && c <= 13); }
-// 0 not numeric, 1 a number followed by something else, 2 numeric
-static int str_num(Str *s, Value *out) {
-    const char *p = s->s, *end = p + s->len, *q;
+// Numbers with a point and their text, both ways with one table: 10^k in 128 bits, the first one set, rounded up if it goes on.
+enum { TEN_MIN = -348, TEN_MAX = 325 };
+typedef unsigned __int128 u128;
+static u128 tens[TEN_MAX - TEN_MIN + 1];
+static int log2_ten(int k) { return (int)((k * 1741647ll) >> 19); } // of 10^k, rounded down
+static void tens_make(void) { // 5^k, and 2^1279 / 5^k: the bits of 10^k are the same
+    for (int way = 1; way >= -1; way -= 2) {
+        u32 b[40] = {1}; // the last digit first
+        int n = way > 0 ? 1 : 40;
+        if (way < 0) { b[0] = 0; b[39] = 1u << 31; }
+        for (int k = 0; k <= (way > 0 ? TEN_MAX : -TEN_MIN); k++) {
+            if (k) {
+                u64 rest = 0;
+                if (way > 0) { for (int i = 0; i < n; i++) { rest += b[i] * 5ull; b[i] = (u32)rest; rest >>= 32; } if (rest) b[n++] = (u32)rest; }
+                else for (int i = n - 1; i >= 0; i--) { rest = rest << 32 | b[i]; b[i] = (u32)(rest / 5); rest %= 5; }
+                while (!b[n - 1]) n--;
+            }
+            u128 x = 0;
+            int up = __builtin_clz(b[n - 1]);
+            bool more = way < 0 && k;
+            for (int i = 0; i < 4; i++) x = x << 32 | (n - 1 - i >= 0 ? b[n - 1 - i] : 0);
+            u64 next = n >= 5 ? (u64)b[n - 5] << up : 0;
+            for (int i = 0; i < n - 5; i++) more |= b[i] != 0;
+            tens[way * k - TEN_MIN] = (x << up | next >> 32) + (more || (u32)next);
+        }
+    }
+}
+// The shortest digits that are read back as d, and among them the nearest to it: d = digits * 10^*ten. d is positive. Schubfach, by Raffaello Giulietti.
+static u64 flt_digits(double d, int *ten) {
+    u64 bits, c;
+    memcpy(&bits, &d, 8);
+    int q = (int)(bits >> 52);
+    c = bits & ((1ull << 52) - 1);
+    bool even = !(c & 1), close = !c && q > 1; // close: the number before is nearer than the one after
+    if (q) c |= 1ull << 52; else q = 1;
+    q -= 1075;
+    int k = (int)((q * 1262611ll - (close ? 524031 : 0)) >> 22), h = q + log2_ten(-k) + 1;
+    u128 g = tens[-k - TEN_MIN];
+    u64 at[3] = {4 * c - 2 + close, 4 * c, 4 * c + 2}; // where the numbers that are read as d begin, d, where they end
+    for (int i = 0; i < 3; i++) {
+        u128 y = (u128)(u64)(g >> 64) * (at[i] << h) + (u64)((u128)(u64)g * (at[i] << h) >> 64);
+        at[i] = (u64)(y >> 64) | ((u64)y > 1);
+    }
+    u64 from = at[0] + !even, to = at[2] - !even, s = at[1] / 4;
+    if (s >= 10) { // one digit less
+        u64 t = s / 10 * 40;
+        bool down = from <= t, up = t + 40 <= to;
+        if (down != up) { *ten = k + 1; return s / 10 + up; }
+    }
+    bool down = from <= 4 * s, up = 4 * s + 4 <= to;
+    *ten = k;
+    return down != up ? s + up : s + (at[1] > 4 * s + 2 || (at[1] == 4 * s + 2 && s & 1));
+}
+static double flt_near(u128 x, int e) { // x * 2^e, where x has its first bit in one of the first two
+    if (!(x >> 127)) { x <<= 1; e--; }
+    u64 m = (u64)(x >> 75), half = 1ull << 62, bits, rest = (u64)((x & (((u128)1 << 75) - 1)) >> 12) | ((x & 4095) != 0);
+    m += rest > half || (rest == half && m & 1);
+    bits = m + ((u64)(e + 127 + 1022) << 52);
+    double d;
+    memcpy(&d, &bits, 8);
+    return d;
+}
+static double flt_read(const char *p) { // digits, maybe with a point and an exponent. What is between two numbers is given to who is slow and always right
+    const char *all = p;
+    u64 w = 0;
+    int n = 0, e = 0;
+    bool point = false, more = false;
+    for (;; p++) {
+        if (*p == '.' && !point) { point = true; continue; }
+        if (*p < '0' || *p > '9') break;
+        if (n < 19) { w = w * 10 + (u64)(*p - '0'); n += w != 0; e -= point; } else { more |= *p != '0'; e += !point; }
+    }
+    if ((*p | 32) == 'e') { bool neg = *++p == '-'; int x = 0; for (p += neg || *p == '+'; *p >= '0' && *p <= '9'; p++) if (x < 9999) x = x * 10 + *p - '0'; e += neg ? -x : x; }
+    if (!w) return 0;
+    static const double small[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (!more && w < 1ull << 53 && abs(e) < 23) return e < 0 ? (double)w / small[-e] : (double)w * small[e];
+    if (e < -307 || e > 288) return strtod(all, NULL); // near the ends
+    int up = __builtin_clzll(w);
+    u128 t = tens[e - TEN_MIN], x = (u128)(w << up) * (u64)(t >> 64) + ((u128)(w << up) * (u64)t >> 64);
+    int two = log2_ten(e) - 63 - up;
+    double a = flt_near(x - 1, two), b = flt_near(x + 1 + (more ? ((u128)(u64)(t >> 64) + 1) << up : 0), two);
+    return a == b ? a : strtod(all, NULL);
+}
+
+// 0 not numeric, 1 a number followed by something else, 2 numeric. After the end there is something that is not a digit
+static int num_read(const char *p, const char *end, Value *out) {
+    const char *q;
     while (p < end && is_space(*p)) p++;
     q = p + (p < end && (*p == '-' || *p == '+'));
     const char *digits = q;
@@ -234,15 +318,18 @@ static int str_num(Str *s, Value *out) {
     if (!flt) for (const char *d = digits; d < q && !flt; d++)
         flt = __builtin_mul_overflow(v, 10, &v) || (*p == '-' ? __builtin_sub_overflow(v, *d - '0', &v)
                                                               : __builtin_add_overflow(v, *d - '0', &v));
-    *out = flt ? FLT(strtod(p, NULL)) : INT(v);
+    if (flt) { double d = flt_read(digits); *out = FLT(*p == '-' ? -d : d); } else *out = INT(v);
     while (q < end && is_space(*q)) q++;
     return q == end ? 2 : 1;
 }
+static int str_num(Str *s, Value *out) { return num_read(s->s, s->s + s->len, out); }
 
 static const char *int_text(i64 i, char buf[40], u32 *len) {
     char *p = buf + 40;
     u64 v = i < 0 ? -(u64)i : (u64)i;
-    do *--p = (char)('0' + v % 10); while (v /= 10);
+    static const char two[] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    for (; v > 9; v /= 100) { p -= 2; memcpy(p, two + v % 100 * 2, 2); }
+    if (v || p == buf + 40) *--p = (char)('0' + v);
     if (i < 0) *--p = '-';
     *len = (u32)(buf + 40 - p);
     return p;
@@ -250,17 +337,23 @@ static const char *int_text(i64 i, char buf[40], u32 *len) {
 static const char *flt_text(double d, char buf[40], u32 *len) { // the shortest form that reads back as the same number: 0.0001, 1.0E-5, 1.0E+17
     if (fabs(d) < 1e15 && d == (double)(i64)d && (d != 0 || !signbit(d))) return int_text((i64)d, buf, len);
     char t[40], *p = buf;
-    for (int k = fabs(d) < 1e-300 ? 0 : 14; k < 17; k++) { snprintf(t, 40, "%.*e", k, d); if (strtod(t, NULL) == d) break; } // sign, a digit, a point, the others, e, the exponent
-    char *digit = t + (*t == '-'), *e = strchr(t, 'e'), *end = e;
-    int ex = atoi(e + 1);
-    if (digit[1] == '.') { digit[1] = *digit; digit++; }
-    while (end > digit + 1 && end[-1] == '0') end--;
-    int n = (int)(end - digit);
-    if (d < 0 || signbit(d)) *p++ = '-';
-    if (ex < -4 || ex >= 17) p += sprintf(p, "%c.%.*sE%+d", *digit, n > 1 ? n - 1 : 1, n > 1 ? digit + 1 : "0", ex);
-    else if (ex < 0) p += sprintf(p, "0.%.*s%.*s", -ex - 1, "0000", n, digit);
-    else if (n > ex + 1) p += sprintf(p, "%.*s.%.*s", ex + 1, digit, n - ex - 1, digit + ex + 1);
-    else p += sprintf(p, "%.*s%.*s", n, digit, ex + 1 - n, "0000000000000000");
+    int ex = 0;
+    u32 n;
+    const char *digit = int_text(d ? (i64)flt_digits(fabs(d), &ex) : 0, t, &n);
+    ex += (int)n - 1; // of the first digit
+    while (n > 1 && digit[n - 1] == '0') n--;
+    if (signbit(d)) *p++ = '-';
+    #define PUT(s, k) (memcpy(p, s, (size_t)(k)), p += (k))
+    if (ex < -4 || ex >= 17) {
+        *p++ = *digit; *p++ = '.';
+        if (n > 1) PUT(digit + 1, n - 1); else *p++ = '0';
+        *p++ = 'E'; *p++ = ex < 0 ? '-' : '+';
+        u32 m; char x[40]; const char *of = int_text(abs(ex), x, &m);
+        PUT(of, m);
+    } else if (ex < 0) { PUT("0.000", 1 - ex); PUT(digit, n); }
+    else if ((int)n > ex + 1) { PUT(digit, ex + 1); *p++ = '.'; PUT(digit + ex + 1, (int)n - ex - 1); }
+    else { PUT(digit, n); PUT("0000000000000000", ex + 1 - (int)n); }
+    #undef PUT
     *len = (u32)(p - buf);
     return buf;
 }
@@ -848,13 +941,15 @@ API int ph_arith(Th *th, Ins *pc, Value *a, Value *b, Value *c, int op) {
         return set_flt(th, a, dbl(x) / dbl(y));
     case O_POW:
         if (ints && y.i >= 0) {
-            i64 base = x.i, n = y.i;
-            bool over = false;
-            for (v = 1; n && !over; n >>= 1) {
-                if (n & 1) over = __builtin_mul_overflow(v, base, &v);
-                if (n > 1) over |= __builtin_mul_overflow(base, base, &base);
+            i64 base = x.i, n = y.i, to;
+            for (v = 1; n; ) { // when it becomes too big it goes on with floats, in the order of PHP: 10 ** 23 is 1e23
+                bool odd = n & 1;
+                i64 with = odd ? v : base;
+                n = odd ? n - 1 : n / 2;
+                if (__builtin_mul_overflow(with, base, &to)) return set_flt(th, a, odd ? (double)v * (double)base * pow((double)base, (double)n) : (double)v * pow((double)base * (double)base, (double)n));
+                if (odd) v = to; else base = to;
             }
-            if (!over) return set_int(th, a, v);
+            return set_int(th, a, v);
         }
         return set_flt(th, a, pow(dbl(x), dbl(y)));
     }
@@ -6143,6 +6238,8 @@ static Th *ph_new(void) { // a program without functions, yet, and its first thr
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tens_make);
     Vm *vm = calloc(1, sizeof *vm);
     Pool *s = vm->pool = calloc(1, sizeof *s);
     s->last = &s->work;
