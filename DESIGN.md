@@ -633,8 +633,8 @@ The names and the options are those of PHP: `tls://`, `ssl://`, `tlsv1.2://`, `t
 Where it is different from PHP: only TLS 1.2 and 1.3; an option that is not there (`peer_fingerprint`, `capture_peer_cert`) stops instead of being ignored, since it is about security; a context may be the last argument of
 `stream_socket_enable_crypto`; TLS stays until the stream is closed.
 
-Measured (2026-12-30), one thread, a client written in ph on the same computer, in a second, plain and with TLS: a small page 38,700 and 36,400 on Windows, 152,000 and 130,000 on Linux; 100 KB 18,200 and 9,300, 52,000 and 16,000;
-**a new connection each time 4,600 and 340, 15,000 and 400**. The last one is the library: see below.
+Measured (2026-12-30), one thread, a client written in ph on the same computer, in a second, plain and with TLS: a small page 45,000 and 39,000 on Windows, 158,000 and 132,000 on Linux; 100 KB 18,000 and 11,900, 52,000 and 30,600;
+a new connection each time, with TLS and a page, asked by `openssl s_time`: 2,050 on Windows, 4,170 on Linux.
 
 ### HTTP server and WebSocket [done]
 
@@ -733,7 +733,7 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | HTTP client | libcurl + nghttp2; ngtcp2 + nghttp3 for HTTP/3 | done, HTTP/3 not yet |
 | HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done for HTTP/1 |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
-| TLS | LibreSSL, then AWS-LC | done; `openssl_*` not yet |
+| TLS | AWS-LC | done; `openssl_*` not yet |
 | SQL | SQLite, turso | SQLite done |
 | HTML and its DOM, CSS selectors | Lexbor | |
 | YAML | libyaml | done |
@@ -748,10 +748,17 @@ and no JIT. ICU would only add its data, tens of megabytes.
 **Why llhttp, nghttp2, ngtcp2 and nghttp3.** llhttp is strict and is the parser of Node; reading a request is a small part of the 3 µs of our own code in a small page, out of 22, so a faster one would not be seen. nghttp2 is inside already, for curl, and has
 a server too. ngtcp2 and nghttp3 are by the same author, only C, without dependencies, and are what curl uses for HTTP/3: one library for both sides. quiche is Rust, lsquic wants BoringSSL, msquic has no HTTP/3.
 
-**Why LibreSSL, and why not for long.** The same interface as OpenSSL, that curl and the others know, but its sources are ready to compile: OpenSSL makes a part of its own with Perl. It is slow, though.
-On the same computer, signatures in a second and GB of AES a second, LibreSSL (Windows, Linux) and OpenSSL 3: P-256 690, 1,270 and 55,000; RSA-2048 180, 380 and 4,000; AES-128-GCM 3.4 and 13.4. Each new connection of a server is one signature.
-[AWS-LC](https://github.com/aws/aws-lc) is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks) recommends for speed; it needs no Perl either, since what it generates is already in its sources, and has what QUIC asks for.
-The code of `src/stdlibx.c` uses only functions that both have. The price: its TLS half is C++, and its assembler for Windows wants NASM or objects made by them.
+**Why AWS-LC.** The same interface as OpenSSL, that curl and the others know, and what QUIC asks for. OpenSSL makes a part of its sources with Perl, here it is made already. It is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks)
+recommends for speed. Each new connection of a server is one signature. LibreSSL, that was here before, and AWS-LC on the same computer, in a second, on Windows and on Linux:
+
+| | LibreSSL | AWS-LC | OpenSSL 3 |
+|---|---:|---:|---:|
+| P-256, signatures | 690, 1,270 | 61,400, 67,200 | 55,000 |
+| RSA-2048, signatures | 180, 380 | 4,260, 4,040 | 4,000 |
+| AES-128-GCM, GB | 3.3, 3.4 | 7.1, 12.7 | 13.4 |
+
+ph is 0.8 MB larger. Its TLS half is C++ without exceptions, and needs nothing of the C++ library at run time. The sources come from [the package for Rust](https://crates.io/crates/aws-lc-sys), that has no tests and has the list of the files
+for each system: `Taskfile.yml` reads those lists. The entropy that it can take from the timing of the processor is left out: the one of the system is used.
 
 Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, libssh2, a webview. MySQL and Redis protocols can be written in ph.
 Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are checked before anything goes in.
@@ -759,10 +766,16 @@ Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are ch
 ### Building
 
 `Taskfile.yml`, run by [Task](https://taskfile.dev): one program without dependencies whose shell is its own, so the same lines work on every system.
-The only thing to install is Task. It has no way to download, so `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything, and
-`hx` takes the compiler and the sources the first time they are needed, at a fixed version. Everything is compiled by zig, from any system to any other:
-`task TARGET=aarch64-macos`. The Rust libraries will use rustup in the same way, with zig as the linker.
-What is on the computer already is used if the variables `ZIG` and `HX` say where it is.
+The only thing to install is Task. In an empty folder, `task -t https://raw.githubusercontent.com/mefistofelix/ph/main/Taskfile.yml` does all the rest, each thing the first time it is needed and at a fixed version:
+
+1. `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything. From here on it is always `hx`.
+2. The sources of ph, if that file came alone.
+3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
+4. NASM, only for Windows on x86-64, where AWS-LC has assembler in that language. It is compiled by zig from its sources: ready there is not one for each system.
+5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
+6. rustup, when the first library in Rust comes, with zig as the linker.
+
+What is on the computer already is used if the variables `ZIG`, `HX` and `NASM` say where it is.
 
 Compiled this way from Windows, with all the libraries: Linux x86-64 (all the tests pass there too), Linux ARM64 with musl and macOS ARM64 (never run yet). Android and iOS need the headers of
 their system, that zig does not have.
@@ -774,7 +787,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS: **done**. Then AWS-LC, HTTP/2 and HTTP/3 for the server, HTML, turso.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS: **done**. Then HTTP/2 and HTTP/3 for the server, HTML, turso.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

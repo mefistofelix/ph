@@ -3,19 +3,24 @@
 # task aot -- file.ph out/name       -> native executable of a program; with --run it is run once first, to see the types of its loops
 # task test, task test-aot           -> the tests; the second one makes them native executables too
 #
+# task -t https://raw.githubusercontent.com/mefistofelix/ph/main/Taskfile.yml -> all of it, in an empty folder
+#
 # Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The rest comes the first time it is needed: curl or
-# wget, of the system, take hx; hx takes and unpacks the compiler, in tools/, and the sources of the libraries, in deps/. The build system of a library is never used: its files and its options are written here.
+# wget, of the system, take hx; hx takes and unpacks the compiler, in tools/, and the sources of ph and of the libraries, in deps/. The build system of a library is never used: its files and its options are written here.
 version: '3'
 set: [errexit, nounset, pipefail]
 
 vars:
+  SOURCE: '{{.SOURCE | default "github://mefistofelix/ph?ref=main"}}'
   ZIG_VERSION: 0.17.1
   HX_VERSION: 1.0.24
+  NASM_VERSION: '3.02' # or it would be a number
   HX_SHA256: '{{if eq OS "windows"}}600ad92f63e5773f362acf17d8787c7102498ec1bb870d522f6a702a6ad1f291{{else}}95b9735de2e34fb8d8ab8ff526e44eec57964dc93fb52a00887fc8855d95be95{{end}}'
   CPU: '{{if eq ARCH "amd64"}}x86_64{{else}}aarch64{{end}}'
   SYSTEM: '{{if eq OS "darwin"}}macos{{else}}{{OS}}{{end}}'
   ZIG: '{{.ZIG | default (printf "tools/zig-%s-%s-%s/zig%s" .CPU .SYSTEM .ZIG_VERSION exeExt)}}'
   HX: '{{.HX | default (printf "tools/hx-%s%s" .HX_VERSION exeExt)}}'
+  NASM: '{{.NASM | default (printf "tools/nasm-%s%s" .NASM_VERSION exeExt)}}'
   HOST: '{{.CPU}}-{{.SYSTEM}}{{if eq OS "windows"}}-gnu{{else if eq OS "linux"}}-gnu.2.28{{end}}'
   TARGET: '{{.TARGET | default .HOST}}'
   B: 'build/{{.TARGET}}' # what is made on the way, for each target
@@ -24,12 +29,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/libressl/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/libressl.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, libuv, zlib, nghttp2, libressl, curl, llhttp, libyaml]
+    deps: [stencils, timelib, pcre2, sqlite, libuv, curl, llhttp, libyaml]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -159,37 +164,40 @@ tasks:
           HOW: ' '
           OPTIONS: '{{if not .WIN}}-DHAVE_UNISTD_H{{end}}'
 
-  libressl: # keys, certificates, TLS. unix, win and x64 are the files that not all the systems have
+  aws-lc: # keys, certificates, TLS. The package for Rust, since it has the list of the files for each system, that here become one for zig, and not the tests
     internal: true
+    deps: [nasm]
     vars:
-      DIRS: >-
-        aes asn1 bf bio bn buffer bytestring camellia cast chacha cmac cms conf ct curve25519 des dh dsa ec ecdh ecdsa engine err evp hkdf hmac idea kdf lhash md4 md5 mlkem
-        modes objects ocsp pem pkcs12 pkcs7 poly1305 rand rc2 rc4 ripemd rsa sha sm3 sm4 stack ts txt_db ui x509
-      ARCH: '{{if hasPrefix "x86_64" .TARGET}}amd64{{else}}aarch64{{end}}'
-      ASM: '{{if .WIN}}mingw64{{else if contains "macos" .TARGET}}macosx{{else}}elf{{end}}'
-      SYS: '{{if .WIN}}win{{else}}unix{{end}}'
+      KIND: '{{if .WIN}}win{{else if or (contains "macos" .TARGET) (contains "ios" .TARGET)}}apple{{else}}linux{{end}}_{{if hasPrefix "x86_64" .TARGET}}x86_64{{else}}aarch64{{end}}'
     cmds:
       - task: lib
         vars:
-          NAME: libressl
-          URL: https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz
+          NAME: aws-lc
+          URL: https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.48.0.crate
+          HOW: -do 1 # hx does not know that it is a tar.gz
           THEN: >-
-            cd deps/libressl && mkdir unix win x64 && mv crypto/bio/b_posix.c crypto/ui/ui_openssl.c crypto/crypto_lock.c unix
-            && mv crypto/bio/b_win.c crypto/ui/ui_openssl_win.c crypto/compat/crypto_lock_win.c win && mv crypto/aes/aes_amd64.c crypto/modes/gcm128_amd64.c x64
-            && mv crypto/chacha/chacha-merged.c crypto/poly1305/poly1305-donna.c crypto/hidden && rm crypto/empty.c ssl/empty.c crypto/sha/*_amd64.c crypto/sha/*_aarch64.c
-          FILES: >-
-            {{$d := "deps/libressl/crypto/"}}{{$d}}*.c {{range splitList " " .DIRS}}{{$d}}{{.}}/*.c {{end}}deps/libressl/ssl/*.c deps/libressl/{{.SYS}}/*.c {{$d}}arch/{{.ARCH}}/crypto_cpu_caps{{if ne .ARCH "amd64"}}_{{if
-            .WIN}}windows{{else if contains "macos" .TARGET}}darwin{{else}}linux{{end}}{{end}}.c {{range splitList " " (printf "freezero reallocarray recallocarray strtonum syslog_r timingsafe_memcmp %s" (ternary
-            "arc4random arc4random_uniform explicit_bzero_win getdelim getentropy_win getline getpagesize getprogname_windows posix_win strlcat strlcpy strndup strsep timingsafe_bcmp" (ternary "explicit_bzero"
-            "arc4random arc4random_uniform getprogname_linux strlcat strlcpy timingsafe_bcmp" (contains "macos" .TARGET)) (ne .WIN "")))}}{{$d}}compat/{{.}}.c {{end}}{{if eq .ARCH "amd64"}}deps/libressl/x64/*.c {{$d}}aes/aes-{{.ASM}}-x86_64.S
-            {{$d}}aes/aesni-{{.ASM}}-x86_64.S {{$d}}modes/ghash-{{.ASM}}-x86_64.S {{if not .WIN}}{{$d}}bn/arch/amd64/*.[cS]{{end}}{{end}}
+            mv deps/aws-lc deps/aws-lc.tar.gz && "{{.HX}}" -delpathseg 1 deps/aws-lc.tar.gz deps/aws-lc > /dev/null && rm deps/aws-lc.tar.gz && for f in deps/aws-lc/builder/cc_builder/*_*.rs; do {
+            cat deps/aws-lc/builder/cc_builder/universal.rs $f | while read -r l; do l=${l#\"}; l=${l%\",}; case $l in *jitterentropy* | */test/*) ;; *.asm) l=${l##*/}; echo build/nasm/${l%.asm}.obj ;; *.[cS]) echo deps/aws-lc/aws-lc/$l ;; esac; done;
+            for s in deps/aws-lc/aws-lc/ssl/*.c*; do case $s in *_test*) ;; *) echo deps/aws-lc/aws-lc/ssl/${s##*[/\\]} ;; esac; done; } > ${f%.rs}.txt; done
+          FIRST: >-
+            {{if eq .KIND "win_x86_64"}}mkdir -p build/nasm && for f in deps/aws-lc/aws-lc/generated-src/win-x86_64/crypto/*/*.asm; do o=${f##*[/\\]}; "{{.NASM}}" -f win64 -Ideps/aws-lc/aws-lc/include/ $f -o build/nasm/${o%.asm}.obj; done{{end}}
+          FILES: -lc++ @deps/aws-lc/builder/cc_builder/{{.KIND}}.txt
           OPTIONS: >-
-            {{$d := "-Ideps/libressl/crypto/"}}-Ideps/libressl/ssl/hidden {{$d}}hidden -Ideps/libressl/include/compat -Ideps/libressl/include {{$d}} -Ideps/libressl/ssl {{range splitList " " .DIRS}}{{$d}}{{.}} {{end}}{{$d}}arch/{{.ARCH}}
-            {{$d}}bn/arch/{{.ARCH}} -DLIBRESSL_INTERNAL -DOPENSSL_NO_HW_PADLOCK -D__BEGIN_HIDDEN_DECLS= -D__END_HIDDEN_DECLS= -DHAVE_LITTLE_ENDIAN '-DOPENSSLDIR="/etc/ssl"' -DNO_SYSLOG -D_GNU_SOURCE -DHAVE_ASPRINTF
-            -DHAVE_GETOPT -DHAVE_STRCASECMP -DHAVE_STRNLEN {{if eq .ARCH "amd64"}}-DLIBRESSL_USE_AES_ASSEMBLY -DLIBRESSL_USE_GCM_ASSEMBLY -Dendbr32=endbr64{{end}} {{if .WIN}}-D_REENTRANT -D_POSIX_THREAD_SAFE_FUNCTIONS
-            -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_POSIX -D_POSIX_SOURCE -D__USE_MINGW_ANSI_STDIO{{else}}-DHAVE_CLOCK_GETTIME -DHAVE_FTRUNCATE -DHAVE_GETDELIM -DHAVE_GETLINE -DHAVE_STRNDUP -DHAVE_STRSEP -DHAVE_GETENTROPY
-            -DHAVE_GETPAGESIZE -DHAVE_MEMMEM -DHAVE_ERR_H -DHAVE_NETINET_IP_H {{if contains "macos" .TARGET}}-DHAVE_ARC4RANDOM_BUF -DHAVE_ARC4RANDOM_UNIFORM -DHAVE_STRLCAT -DHAVE_STRLCPY -DHAVE_GETPROGNAME -DHAVE_TIMINGSAFE_BCMP
-            -DHAVE_MACHINE_ENDIAN_H{{else}}-DHAVE_GNU_STACK -DHAVE_EXPLICIT_BZERO -DHAVE_GETAUXVAL -DHAVE_ENDIAN_H{{end}}{{end}}
+            {{$d := "-Ideps/aws-lc/aws-lc/"}}{{$d}}include {{$d}}third_party/s2n-bignum/include {{$d}}third_party/s2n-bignum/s2n-bignum-imported/include -DS2N_BN_HIDE_SYMBOLS=1 -DDISABLE_CPU_JITTER_ENTROPY=1 -fno-exceptions -fno-rtti
+            {{if .WIN}}-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00{{else if hasPrefix "linux" .KIND}}-D_XOPEN_SOURCE=700{{else}}-D_DARWIN_C_SOURCE{{end}}
+
+  nasm: # the assembler that AWS-LC wants for Windows. Compiled here: ready there is not one for each system
+    internal: true
+    run: once
+    if: '{{and (contains "windows" .TARGET) (hasPrefix "x86_64" .TARGET)}}'
+    deps: [zig, hx]
+    status: ['test -f "{{.NASM}}"']
+    cmds:
+      - test -d deps/nasm || "{{.HX}}" -delpathseg 1 https://www.nasm.us/pub/nasm/releasebuilds/{{.NASM_VERSION}}/nasm-{{.NASM_VERSION}}.tar.xz deps/nasm > /dev/null
+      - >-
+        "{{.ZIG}}" cc -O1 -s -w -fno-sanitize=all -include time.h -Dinline=__inline__ -D_GNU_SOURCE -D_FORTIFY_SOURCE=0 -DHAVE_INTTYPES_H -DHAVE_SNPRINTF -DHAVE_VSNPRINTF -DHAVE_STRNLEN -DHAVE_FCNTL_H -DHAVE_SYS_STAT_H
+        {{if ne OS "darwin"}}-DHAVE_MEMPCPY{{end}} {{range splitList " " ". include x86 asm disasm output zlib"}}-Ideps/nasm/{{.}} {{end}}{{range splitList " " "asm common macros nasmlib output stdlib x86 zlib"}}deps/nasm/{{.}}/*.c {{end}}
+        deps/nasm/disasm/disasm.c deps/nasm/disasm/prefix.c deps/nasm/disasm/sync.c -o "{{.NASM}}"
 
   nghttp2: # HTTP/2
     internal: true
@@ -203,6 +211,7 @@ tasks:
 
   curl: # HTTP and the like, for who asks
     internal: true
+    deps: [zlib, nghttp2, aws-lc] # it needs their headers
     cmds:
       - task: lib
         vars:
@@ -214,7 +223,7 @@ tasks:
             rm deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
             '#define SCDynamicStoreCopyProxies(x) 0' '#define CFRelease(x)' > deps/curl/lib/SystemConfiguration/SCDynamicStoreCopySpecific.h
           OPTIONS: >-
-            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/libressl/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
+            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/aws-lc/aws-lc/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
             -DHAVE_LIBZ -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
             "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDDEF_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
             }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_SSIZE_T=8 -DSIZEOF_TIME_T=8 {{if
@@ -223,7 +232,7 @@ tasks:
             }}-DHAVE_{{.}}=1 {{end}}{{if contains "macos" .TARGET}}-DHAVE_POSIX_STRERROR_R=1 -DHAVE_MACH_ABSOLUTE_TIME=1 -DHAVE_SYS_SOCKIO_H=1{{else}}-DHAVE_ACCEPT4=1 -DHAVE_EVENTFD=1 -DHAVE_SYS_EVENTFD_H=1 -DHAVE_PIPE2=1
             -DHAVE_SENDMMSG=1 -DHAVE_LINUX_TCP_H=1 -DHAVE_MEMRCHR=1 {{if contains "musl" .TARGET}}-DHAVE_POSIX_STRERROR_R=1{{else}}-DHAVE_GLIBC_STRERROR_R=1{{end}}{{end}}{{end}}
 
-  lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files
+  lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files, FIRST what a target needs of its own
     internal: true
     label: '{{.NAME}} for {{.TARGET}}'
     deps: [zig, hx]
@@ -233,12 +242,21 @@ tasks:
         test -d deps/{{.NAME}} || { "{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" deps/{{.NAME}} > /dev/null
         && {{.THEN | default "true"}}; } || { rm -rf deps/{{.NAME}}; false; }
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
+      - '{{.FIRST | default "true"}}'
       - '"{{.ZIG}}" build-lib -target {{.TARGET}} -O ReleaseFast -lc -femit-bin={{.B}}/{{.NAME}}.a -cflags -w -fno-sanitize=all {{.OPTIONS}} -- {{.FILES}}'
+
+  source: # ph itself, if this file came alone from the network
+    internal: true
+    run: once
+    deps: [hx]
+    status: ['test -f src/ph.c']
+    cmds:
+      - '"{{.HX}}" "{{.SOURCE}}" . > /dev/null'
 
   zig: # the compiler
     internal: true
     run: once
-    deps: [hx]
+    deps: [hx, source]
     vars: {NAME: 'zig-{{.CPU}}-{{.SYSTEM}}-{{.ZIG_VERSION}}'}
     status: ['test -f "{{.ZIG}}"']
     cmds:

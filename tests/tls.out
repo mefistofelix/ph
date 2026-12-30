@@ -46,7 +46,7 @@ false
 -- wrong ways
 false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: a server needs local_cert, the file of its certificate)
 false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: unable to use nowhere.pem: No such file or directory)
-false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: unable to use two: key values mismatch)
+false stream_socket_server(): Unable to connect to tls://127.0.0.1:0 (SSL: unable to use two: KEY_VALUES_MISMATCH)
 the ssl option peer_fingerprint is not there in ph, or has a wrong value
 only TLS 1.2 and 1.3 are there
 http_serve(): unable to listen on 127.0.0.1:0 (SSL: a server needs local_cert, the file of its certificate)

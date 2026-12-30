@@ -147,7 +147,7 @@ Zig as a language stays an option for new parts, since the compiler is already h
 - The last release of zig, pinned in `Taskfile.yml`, and not a development build: those disappear from ziglang.org after some
   weeks. What matters is the clang inside it, and it is the same.
 - C23 with clang extensions; only clang is supported.
-- LibreSSL, libcurl and SQLite follow the latest release rather than master, for their security fixes.
+- AWS-LC, libcurl and SQLite follow the latest release rather than master, for their security fixes.
 
 ## Checks
 
