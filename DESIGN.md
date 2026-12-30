@@ -132,7 +132,8 @@ has no depth. What follows from it:
 `0b11`, `0o17`, `1_000`, `(int) $x`, `exit()`, `"\x41\101\u{e8}"`. A `ref` parameter may have a default: when it is not given it is a variable like the others.
 Limits: `ref` does not go together with `...` in the same call, and a method takes neither `...` nor names yet.
 
-**Numbers as text [done]** are written as PHP does: the shortest digits that read back the same, `1.0E+25`, `1.0E-5`; in JSON `1.0e+25`.
+**Numbers as text [done]** are written as PHP does: the shortest digits that read back the same, `1.0E+25`, `1.0E-5`; in JSON `1.0e+25`. Both ways are ours (Schubfach to write, one product of 128 bits to read, the exact way only when
+that one cannot decide), because those of C take most of the time of a JSON with numbers: a million floats are written in 68 ms instead of 2,194, and read in 47 instead of 429. 1.6 million random ones are read as PHP reads them.
 
 Errors are arrays with `type`, `message`, `file`, `line`.
 
@@ -636,6 +637,19 @@ by name and by number: `FETCH_ASSOC` takes a quarter less. `foreach` on a statem
 that would be read as something else. Different from PHP: a float is read back as a float (`1.0`, `.inf`), a number too big for an int becomes a float, an alias is a copy and not a reference, `<<: {a: 1}`
 works, and a wrong key stops instead of being skipped. The argument with the callbacks for the tags is not there yet.
 
+**JSON** is ours, about 200 lines, with the options and the errors of PHP. It makes our values while it reads, and nothing else. A library makes a tree of its own that has to be copied: [yyjson](https://github.com/ibireme/yyjson), the fastest in C, is two or three times faster
+up to its tree, and there the work that remains is most of ours.
+
+| MB a second, read / written | ph | PHP 8.6 | yyjson, its tree only |
+|---|---|---|---|
+| messages, mixed | 314 / 304 | 114 / 161 | 892 / 1,355 |
+| floats | 221 / 210 | 120 / 23 | 717 / 593 |
+| integers | 262 / 456 | 112 / 533 | 999 / 1,946 |
+| long texts | 2,355 / 1,474 | 766 / 791 | 2,374 / 1,531 |
+
+**JSONata.** `jsonata($expression, $data, $bindings)` for values; `jsonata_json` for a text that is already JSON and for an answer that stays JSON, without making values on the way. What is in `$bindings` is a variable of the expression, and a function of ph is a function: it cannot wait, because the
+expression is on the stack of Rust. Expressions already compiled are kept, 256 for each thread. On a big text, and only without functions of ph, the library can take more threads for itself while it works. Numbers are floats of 64 bits, as JSONata says.
+
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
 ### TLS [done]
@@ -780,6 +794,8 @@ A client that sends without a pause is slowed down by ph, that reads no more unt
 Compiled from source into ph, static, bound in C and never through the FFI. Their build systems are never used: the files, the options, the address of the
 sources are in `Taskfile.yml`, a few lines each, and one archive is made for each target. What counts is the feature, not the library.
 
+A library is taken only if it is well maintained, well known and used by important projects; its sources are never changed, and what joins it to ph is short. What it cannot do that way, ph does not have.
+
 | Core | How | |
 |---|---|---|
 | Dates | timelib, the one of PHP | done |
@@ -792,7 +808,7 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | SQL | SQLite, turso | done |
 | HTML and its DOM, CSS selectors | Lexbor | |
 | YAML | libyaml | done |
-| JSONata | jsonata | |
+| JSONata | jsonata-rs | done |
 | Passwords, encryption | libsodium | |
 | Compression | zlib, zstd, brotli | zlib done |
 
@@ -802,6 +818,8 @@ and no JIT. ICU would only add its data, tens of megabytes.
 
 **Why llhttp, nghttp2, ngtcp2 and nghttp3.** llhttp is strict and is the parser of Node; reading a request is a small part of the 3 µs of our own code in a small page, out of 22, so a faster one would not be seen. nghttp2 is inside already, for curl, and has
 a server too. ngtcp2 and nghttp3 are by the same author, only C, without dependencies, and are what curl uses for HTTP/3: one library for both sides. quiche is Rust, lsquic wants BoringSSL, msquic has no HTTP/3.
+
+**Why jsonata-rs.** It passes the whole suite of the language, 2,006 cases of 2,006, and a page of 5 MB takes 6 to 33 ms. [jsonata-cpp](https://github.com/rayokota/jsonata-cpp) is 60 to 80 times slower and stopped on some of the cases; the original is JavaScript.
 
 **Why AWS-LC.** The same interface as OpenSSL, that curl and the others know, and what QUIC asks for. OpenSSL makes a part of its sources with Perl, here it is made already. It is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks)
 recommends for speed. Each new connection of a server is one signature. LibreSSL, that was here before, and AWS-LC on the same computer, in a second, on Windows and on Linux:
@@ -828,12 +846,12 @@ The only thing to install is Task. In an empty folder, `task -t https://raw.gith
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
 4. NASM, only to build *for* Windows on x86-64, from any system: AWS-LC gives its assembler for the others in the language that the compiler reads by itself, and for that one only in the language of NASM. It is compiled by zig from its sources: ready there is not one for each system.
 5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
-6. Rust, by rustup, for Turso: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
+6. Rust, by rustup, for Turso and JSONata: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
 
-**A library in Rust** is the only one built with its own build system, cargo: nothing else resolves its crates. It gives one static archive (72 MB, of which 14 end in ph), its C is compiled by zig, and zig links it with the rest, so neither
+**A library in Rust** is the only one built with its own build system, cargo: nothing else resolves its crates. It gives one static archive, its C is compiled by zig, and zig links it with the rest, so neither
 Visual Studio nor gcc are needed. For Windows the archive is made for the target `gnullvm`, the ABI of zig, by a compiler for `gnu`, the only one that has a linker of its own for the programs that cargo runs on the way; on Linux that linker is zig.
-Turso is taken from its official C interface (`sdk-kit`), with two changes made by the recipe: without `build.rs`, that wants `windres` for a DLL, and without the line that at each new run of a statement forgets the values bound to it, that SQLite and PHP keep.
-Whole-program optimization takes 3 minutes more and gives 5% less; the profile for size gives 3 MB less, and inserts take 30% more: neither is used. A second library in Rust will have to be in the same archive, or the library of Rust would be there twice.
+Turso is taken from its official C interface (`sdk-kit`), with a `Cargo.toml` of ours, because its own makes a DLL too, and for that wants `windres`. At each new run of a statement it forgets the values bound to it, that SQLite and PHP keep: ph remembers them and gives them again.
+Whole-program optimization takes 3 minutes more and gives 5% less; the profile for size gives 3 MB less, and inserts take 30% more: neither is used. All the libraries in Rust are in one archive, or the library of Rust would be there many times: `src/stdlibx.rs` is its only file, a few lines for each library, and `Taskfile.yml` says which ones and at which version.
 
 What is on the computer already is used if the variables `ZIG`, `HX` and `NASM` say where it is.
 
@@ -847,7 +865,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2, HTTP/3, Turso: **done**. Then HTML, JSONata.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2, HTTP/3, Turso, JSONata: **done**. Then HTML and XPath.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

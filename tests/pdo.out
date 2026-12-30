@@ -45,6 +45,9 @@ TypeError: PDO.exec(): Argument #1 ($statement) must be of type string, array gi
 PDOException: There is already an active transaction
 [0,{"a":1,"b":2}]
 [1,{"a":3,"b":4}]
+[1,"one","blob"]
+[2.5,"one","blob"]
+[[2.5,"one","null"]]
 true
 []
 false
@@ -95,6 +98,9 @@ TypeError: PDO.exec(): Argument #1 ($statement) must be of type string, array gi
 PDOException: There is already an active transaction
 [0,{"a":1,"b":2}]
 [1,{"a":3,"b":4}]
+[1,"one","blob"]
+[2.5,"one","blob"]
+[[2.5,"one","null"]]
 true
 []
 false

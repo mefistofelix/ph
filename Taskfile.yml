@@ -152,16 +152,15 @@ tasks:
       TO: '{{index (splitList "-" .TARGET) 0}}-{{if .WIN}}pc-windows-gnullvm{{else if contains "macos" .TARGET}}apple-darwin{{else}}unknown-linux-{{if contains "musl" .TARGET}}musl{{else}}gnu{{end}}{{end}}'
     cmds:
       - '"{{.HX}}" -delpathseg 1 https://github.com/tursodatabase/turso/releases/download/v0.8.4/source.tar.gz deps/turso > /dev/null'
-      - rm -f deps/turso/sdk-kit/build.rs # it wants windres, for a DLL
-      - f=deps/turso/sdk-kit/src/rsapi.rs; s=$(cat $f); echo "${s/stmt.clear_bindings();/}" > $f # in SQLite, and in PHP, a statement that starts again keeps its values
-      - f=deps/turso/sdk-kit/Cargo.toml; s=$(cat $f); echo "${s/, \"cdylib\", \"staticlib\"/}" > $f # only what goes in our archive
       - '"{{.HX}}" github://Stedi/jsonata-rs?ref=v0.16.1 deps/jsonata > /dev/null'
-      - f=deps/jsonata/src/pool.rs; s=$(cat $f); echo "${s/max_workers <= 1 ||/true || max_workers <= 1 ||}" > $f # the threads are for ph to give
-      - >- # what a function of ph gives back is JSON
-        f=deps/jsonata/src/evaluator/functions.rs; grep -q "fn json" $f || printf '%s\n' "impl<'a> FunctionContext<'a, '_> {" '    /// JSON.' "    pub fn json(&self, s: &str) -> Result<ValueRef<'a>> { Value::from_json_str(self.arena, s).map(ValueRef) }" '}' >> $f
+      - >- # its own Cargo.toml makes a DLL too, with a tool of Windows: this one takes the same sources and makes only what we link
+        mkdir -p build/rust/turso && printf '%s\n' '[package]' 'name = "turso_sdk_kit"' 'version = "0.8.4"' 'edition = "2021"' '[lib]' 'path = "../../../deps/turso/sdk-kit/src/lib.rs"' '[features]' 'default = ["encryption", "pure-rust-crypto"]'
+        'encryption = ["turso_core/encryption"]' 'pure-rust-crypto = ["turso_core/pure-rust-crypto"]' '[dependencies]' 'turso_core = { path = "../../../deps/turso/core", features = ["conn_raw_api", "io_uring", "experimental_win_iocp"] }'
+        'turso_ext = { path = "../../../deps/turso/extensions/core" }' 'turso_sdk_kit_macros = { path = "../../../deps/turso/sdk-kit-macros" }' 'env_logger = { version = "0.11.6", default-features = false }' 'tracing = "0.1.41"'
+        'tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }' 'tracing-appender = "0.2.3"' 'parking_lot = { version = "0.12.4", features = ["send_guard"] }' > build/rust/turso/Cargo.toml
       - >-
         mkdir -p build/rust && cp deps/turso/Cargo.lock build/rust/ && printf '%s\n' '[package]' 'name = "stdlibx"' 'version = "0.0.0"' 'edition = "2024"' '[lib]' 'path = "../../src/stdlibx.rs"' 'crate-type = ["staticlib"]' '[dependencies]'
-        'turso_sdk_kit = { path = "../../deps/turso/sdk-kit" }' 'jsonata-rs = { path = "../../deps/jsonata" }' '[profile.release]' 'panic = "abort"' > build/rust/Cargo.toml
+        'turso_sdk_kit = { path = "turso" }' 'jsonata-rs = { path = "../../deps/jsonata" }' 'serde_json = { version = "1", features = ["preserve_order"] }' '[profile.release]' 'panic = "abort"' > build/rust/Cargo.toml
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
         {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow

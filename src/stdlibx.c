@@ -575,7 +575,7 @@ static void stdx_end(Th *th) { // before the VM goes away
 // A database is asked here, at once: most answers take less than the way to another thread and back. But if somebody else is writing in it only the coroutine waits, not its thread.
 
 typedef struct Db { const struct Driver *of; void *db; const void *root; i64 mode; double wait; bool here, asked; int code; char *why; } Db; // wait: seconds, for who writes. here: without leaving the thread. code, why: the last error
-typedef struct { void *s; Mem *db; int at; bool busy; i64 mode, column, changed; Value names; } Query; // at: what the last step gave; 0: it has not run. busy: a coroutine waits for it
+typedef struct { void *s; Mem *db; int at; bool busy; i64 mode, column, changed; Value names, bound; bool ready; } Query; // at: what the last step gave; 0: it has not run. busy: a coroutine waits for it. bound, ready: for a driver that forgets the values when it begins again
 enum { WRONG = -1, A_ROW = 1, NO_MORE, TAKEN, LATER }; // of a step. TAKEN: by who writes, from the beginning again. LATER: it goes on
 typedef struct Driver { // false, or WRONG, if it went wrong: then code and why are set
     const char *name, *(*version)(void);
@@ -585,7 +585,7 @@ typedef struct Driver { // false, or WRONG, if it went wrong: then code and why 
     int (*step)(Query *q);
     void (*reset)(Query *q), (*end)(Query *q);
     int (*columns)(Query *q), (*find)(Query *q, const char *name);
-    bool (*bind)(Query *q, int at, Value *x, i64 kind, i64 i);
+    bool (*bind)(Th *th, Query *q, int at, Value *x, i64 kind, i64 i); // kind: 0 null, 1 the integer i, 2 text or float, 3 blob
     Value (*value)(Th *th, Query *q, int i), (*title)(Th *th, Query *q, int i);
     i64 (*last)(Db *d);
     bool (*in)(Db *d);                        // a transaction
@@ -629,7 +629,7 @@ static void lite_reset(Query *q) { sqlite3_reset(q->s); }
 static void lite_end(Query *q) { sqlite3_finalize(q->s); }
 static int lite_columns(Query *q) { return sqlite3_column_count(q->s); }
 static int lite_find(Query *q, const char *name) { return sqlite3_bind_parameter_index(q->s, name); }
-static bool lite_bind(Query *q, int at, Value *x, i64 kind, i64 i) {
+static bool lite_bind(Th *th, Query *q, int at, Value *x, i64 kind, i64 i) {
     int e = kind == 0 ? sqlite3_bind_null(q->s, at) : kind == 1 ? sqlite3_bind_int64(q->s, at, i) : x->t == T_FLT ? sqlite3_bind_double(q->s, at, x->d)
         : kind == 3 ? sqlite3_bind_blob64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT) : sqlite3_bind_text64(q->s, at, x->s->s, x->s->len, SQLITE_TRANSIENT, SQLITE_UTF8);
     return !e || lite_bad(DB(MEM(q->db)));
@@ -675,11 +675,21 @@ static void *turso_prepare(Db *d, const char *sql, size_t n, size_t *end) {
     if (e) turso_bad(d, e, why);
     return s;
 }
+static void turso_reset(Query *q) { turso_statement_reset(q->s, NULL); q->ready = false; }
 static int turso_step(Query *q) {
     const char *why = NULL;
     Db *d = DB(MEM(q->db));
     turso_status_code_t e;
     double since = 0;
+    if (!q->ready && q->bound.t == T_ARR) EACH(q->bound.a, i, x) {
+        size_t n = (size_t)key_at(q->bound.a, i).i;
+        if (x->t == T_NULL) turso_statement_bind_positional_null(q->s, n);
+        else if (x->t == T_INT) turso_statement_bind_positional_int(q->s, n, x->i);
+        else if (x->t == T_FLT) turso_statement_bind_positional_double(q->s, n, x->d);
+        else if (x->t == T_STR) turso_statement_bind_positional_text(q->s, n, x->s->s, x->s->len);
+        else turso_statement_bind_positional_blob(q->s, n, x->a->v->s->s, x->a->v->s->len);
+    }
+    q->ready = true;
     for (int n = 1; (e = turso_statement_step(q->s, &why)) == TURSO_IO; n++) { // it read, it wrote, or it waits for others: it does not say which. If it is long the other coroutines go on
         if ((e = turso_statement_run_io(q->s, &why))) break;
         if (n % 32) continue;
@@ -689,19 +699,20 @@ static int turso_step(Query *q) {
     }
     if (e == TURSO_ROW) return A_ROW;
     if (e == TURSO_DONE) q->changed = turso_statement_n_change(q->s); else turso_bad(d, e, why);
-    turso_statement_reset(q->s, NULL);
+    turso_reset(q);
     return e == TURSO_DONE ? NO_MORE : e == TURSO_BUSY ? TAKEN : WRONG;
 }
-static void turso_reset(Query *q) { turso_statement_reset(q->s, NULL); }
 static void turso_end(Query *q) { turso_statement_finalize(q->s, NULL); turso_statement_deinit(q->s); }
 static int turso_columns(Query *q) { return (int)turso_statement_column_count(q->s); }
 static int turso_find(Query *q, const char *name) { i64 i = turso_statement_named_position(q->s, name); return i > 0 ? (int)i : 0; }
-static bool turso_bind(Query *q, int at, Value *x, i64 kind, i64 i) {
+static bool turso_bind(Th *th, Query *q, int at, Value *x, i64 kind, i64 i) { // the next step gives them; a blob is alone in an array
     if (at < 1 || at > turso_statement_parameters_count(q->s)) return db_bad(DB(MEM(q->db)), SQLITE_RANGE, "column index out of range");
-    size_t n = (size_t)at;
-    turso_status_code_t e = kind == 0 ? turso_statement_bind_positional_null(q->s, n) : kind == 1 ? turso_statement_bind_positional_int(q->s, n, i) : x->t == T_FLT ? turso_statement_bind_positional_double(q->s, n, x->d)
-        : (kind == 3 ? turso_statement_bind_positional_blob : turso_statement_bind_positional_text)(q->s, n, x->s->s, x->s->len);
-    return !e || turso_bad(DB(MEM(q->db)), e, NULL) > 0;
+    Value v = kind == 0 ? NIL : kind == 1 ? INT(i) : copy(*x);
+    if (kind == 3 && v.t == T_STR) { Arr *a = arr_new(th); arr_push(th, a, v); v = ARR(a); }
+    if (q->bound.t != T_ARR) q->bound = ARR(arr_new(th));
+    set(th, arr_slot(th, q->bound.a, at, NULL), v);
+    q->ready = false;
+    return true;
 }
 static Value turso_value(Th *th, Query *q, int i) {
     size_t n = (size_t)i;
@@ -741,7 +752,7 @@ static Value db_wrong(Th *th, Db *d) {
     return db_error(th, "HY000", "General error", d->code, d->why);
 }
 static void db_end(Th *th, void *p) { Db *d = p; d->of->close(d); free(d->why); give(th, d, sizeof *d); }
-static void query_end(Th *th, void *p) { Query *q = p; if (q->s) DRIVER(q)->end(q); drop(th, q->names); drop(th, MEM(q->db)); give(th, q, sizeof *q); }
+static void query_end(Th *th, void *p) { Query *q = p; if (q->s) DRIVER(q)->end(q); drop(th, q->names); drop(th, q->bound); drop(th, MEM(q->db)); give(th, q, sizeof *q); }
 static bool query_step(Query *q) { // to the next row, or to the end. False: it failed
     DB(MEM(q->db))->here = true;
     return (q->at = DRIVER(q)->step(q)) == A_ROW || q->at == NO_MORE;
@@ -806,7 +817,7 @@ static Value query_bind(Th *th, Query *q, Value key, Value *x, i64 kind) { // ke
     i64 i = x->i;
     if (x->t == T_NULL) kind = 0;
     else if (kind) kind = x->t == T_INT || x->t == T_BOOL || (kind == 1 && to_int(*x, &i)) ? 1 : kind == 1 ? 2 : kind;
-    return DRIVER(q)->bind(q, at, x, kind, i) ? YES : db_wrong(th, DB(MEM(q->db)));
+    return DRIVER(q)->bind(th, q, at, x, kind, i) ? YES : db_wrong(th, DB(MEM(q->db)));
 }
 static Value query_new(Th *th, Mem *db, Str *sql, size_t *end) { // what it is of the text, from the beginning to end
     struct Stdx *x = stdx_of(th);

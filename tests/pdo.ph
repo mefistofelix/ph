@@ -33,5 +33,7 @@ try_it(fn() => $db.query("select 1").fetchAll(PDO.FETCH_COLUMN, 4)); try_it(fn()
 try_it(fn() => PDO("$driver:/no/such/dir/x.db")); try_it(fn() => PDO("nothing:x")); try_it(fn() => $db.exec([]));
 $db.beginTransaction(); try_it(fn() => $db.beginTransaction()); $db.rollBack();
 $db.exec("insert into u values (1, 2), (3, 4)"); foreach ($db.query("select * from u") as $i: $row) show([$i, $row]);
+$s = $db.prepare("select :a, :b, typeof(:c)"); $s.bindValue("a", 1); $s.bindValue(":b", "one"); $s.bindValue("c", "\x00\xff", PDO.PARAM_LOB); // the values stay for the next runs
+$s.execute(); show($s.fetch(PDO.FETCH_NUM)); $s.bindValue("a", 2.5); $s.execute(); show($s.fetch(PDO.FETCH_NUM)); $s.execute(); $s.bindValue("c", null); $s.execute(); show($s.fetchAll(PDO.FETCH_NUM));
 show($db.prepare("select ?, ?").execute([1, 2])); show($db.query("select a from u where a > 5").fetchAll()); show($db.query("select a from u where a > 5").fetch());
 }
