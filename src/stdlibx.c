@@ -25,8 +25,14 @@
 #include "openssl/ssl.h"
 #include "openssl/err.h"
 #include "openssl/x509v3.h"
+#include "openssl/aes.h"
+#include "openssl/rand.h"
+#include "ngtcp2/ngtcp2.h"
+#include "ngtcp2/ngtcp2_crypto.h"
+#include "ngtcp2/ngtcp2_crypto_boringssl.h"
+#include "nghttp3/nghttp3.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; struct Http *soon; }; // what each thread has. eyes: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; char *burst; struct Http *soon, *next; }; // what each thread has. eyes: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -816,7 +822,7 @@ STD(st_close) { Query *q = QUERY(v[0]); sqlite3_reset(q->s); q->at = SQLITE_DONE
 typedef struct Stream {
     union { uv_handle_t h; uv_stream_t s; uv_tcp_t tcp; uv_pipe_t pipe; uv_tty_t tty; };
     Th *th;
-    enum { S_FILE, S_MEMORY, S_UV, S_DOOR } kind;
+    enum { S_FILE, S_MEMORY, S_UV, S_DOOR, S_QUIC } kind;
     uv_file fd;
     char *b; size_t at, len, room;           // what was read and nobody has taken yet. Of a memory stream, all of it
     i64 pos;                                 // of a file: where what was read ends. Negative: it has no places
@@ -829,6 +835,7 @@ typedef struct Stream {
     char mode[8];
     struct Http *http; struct Ws *ws; struct Door *door; struct Site *site; // site: that takes the connections of a pipe
     struct StreamJob *line;                  // of a file: who writes while another does. They go in order
+    struct Quic *quic;                       // of a connection of HTTP/3: only http_serve has them
     struct Tls *tls; SSL_CTX *keys; Value name; // keys: the certificates and what we want from the other, for TLS. name: of the other, for a client
 } Stream;
 
@@ -1273,7 +1280,7 @@ STD(copy) { return file_job(th, file_copy, v, v + 1, (FileJob){}); }
 // ---- streams
 
 typedef struct Tls { SSL *ssl; const char *in; size_t left; Str *out; Value early; PhTicket who; u32 told; bool ready; } Tls; // in: what came. out: what has to go. early: what was written before they agreed. who: waits for that. told: what it will hear if it was writing, or 0
-static void tls_free(Stream *s), tls_bye(Stream *s);
+static void tls_free(Stream *s), tls_bye(Stream *s), quic_bye(struct Quic *q);
 static void stream_free(Stream *s) { if (--s->left) return; tls_free(s); free(s->b); give(s->th, s, sizeof *s); }
 static void stream_closed(uv_handle_t *h) { stream_free(h->data); }
 static void door_shut(struct Door *d);
@@ -1282,6 +1289,7 @@ static void http_shut(Stream *s), http_came(Stream *s), http_free(Th *th, struct
 static void stream_shut(Stream *s) {
     if (!atomic_exchange(&s->open, false)) return;
     if (s->kind == S_DOOR) { door_shut(s->door); return; }
+    if (s->quic) quic_bye(s->quic);
     tls_bye(s);
     Task *w = s->tls ? task_at(s->th, s->tls->who) : NULL;
     if (w) task_end(s->th, w, NO, false);
@@ -1315,7 +1323,7 @@ static double uv_step(void *x) {
     Th *th = x;
     struct Stdx *s = stdx_of(th);
     do { http_send(th); uv_run(s->uv, UV_RUN_NOWAIT); } while (s->soon && !th->ready);
-    int ms = uv_backend_timeout(s->uv);
+    int ms = s->soon ? 0 : uv_backend_timeout(s->uv);
     return ms < 0 ? -1 : ms / 1000.0;
 }
 static uv_loop_t *uv(Th *th) { // joins our loop the first time
@@ -1351,7 +1359,7 @@ static void uv_end(Th *th) { // the values are gone already: what is left is our
     uv_run(x->uv, UV_RUN_DEFAULT);
     uv_loop_close(x->uv);
     looks_over(x);
-    free(x->spare); free(x->wire);
+    free(x->spare); free(x->wire); free(x->burst);
     if (x->line) drop(th, STR(x->line));
     X509_STORE_free(x->roots);
 }
@@ -1969,15 +1977,18 @@ STD(_connect) { // to an address, or, without a port, to a path
 }
 // A socket that listens belongs to the program, and not to a loop: each thread that wants connections looks at it from its own, and accepts by itself. The value
 // that stands for it can go to other threads, and the socket to other processes. Who closes it tells all of them.
-typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone, tls; SSL_CTX *keys; _Atomic u32 turn, parts; } Door; // turn, parts: see site_tick. eyes: that still look at the socket. gone: no value stands for it. tls: who comes speaks it. keys: with these
+typedef struct Door { pthread_mutex_t lock; uv_os_sock_t fd; struct Udp *udp; struct Eye *all; u32 eyes; _Atomic bool closed; bool gone, tls; SSL_CTX *keys; _Atomic u32 turn, parts; } Door; // turn, parts: see site_tick. eyes: that still look at the socket. gone: no value stands for it. udp: for HTTP/3. tls: who comes speaks it. keys: with these
 #ifdef _WIN32
 typedef struct { OVERLAPPED o; AFD_POLL_INFO ask; bool on; } Look;
 #else
 typedef uv_poll_t Look;
 #endif
 typedef struct Eye { Look p; PhJob j; struct Eye *next, *in_door; Door *d; struct Site *site; _Atomic u64 pages; _Atomic double spent; bool only; } Eye; // site: that takes all the connections; the pages it has made, and how long who asked has waited for them. A thread that looks at a door. only: for stream_select, it accepts nothing. next: of the thread. j.who: the task that waits for a connection. j: the door was closed
+static void udp_less(struct Udp *u);
+static pthread_mutex_t *udp_lock(struct Udp *u);
 static void door_less(Door *d) { // with the lock, that it leaves
     bool over = d->closed && !d->eyes;
+    if (over && d->udp) { pthread_mutex_lock(udp_lock(d->udp)); udp_less(d->udp); d->udp = NULL; }
     if (over && d->fd != NO_SOCKET) { sock_close(d->fd); d->fd = NO_SOCKET; }
     over &= d->gone;
     pthread_mutex_unlock(&d->lock);
@@ -2289,16 +2300,17 @@ STD(stream_socket_shutdown) { // the other reads the end, and can still write
 
 // ---- HTTP server: http_serve, in the table, finds the socket and gives it to serve(). header() and the others find the request from the buffer where they would write: Echo.page
 
+typedef struct Piece { struct Piece *next; Str *s; } Piece;
 typedef struct Page { // a request and its answer
     struct Http *h; struct Page *next, **in;  // of its connection
     Task *task; double began, until;          // who makes it. until: while it comes, or goes, it is too late if this has passed
-    int id;                                   // of its stream
+    i64 id;                                   // of its stream
     Value method; Str *url, *name, *value, *body; Arr *heads; // of the request, while it comes
     size_t size;                              // of its head
     int wrong;                                // the status for a request that is refused
     bool done, silent, sent, chunks, over, gone; // silent: they want only the head of the answer. over: all of the answer is written. gone: nobody wants it any more
     Echo *out; Value list; i64 status, length, wrote; // the answer: its headers, how long it will be, how much has been written
-    Str *rest; u32 at; PhTicket who;          // of many: what has not gone yet, from at. who: flush() waits for that
+    Piece *parts, *now; u32 at; PhTicket who;  // of many: what the other has not yet, the first one from at. now: from here on nobody has taken it. who: flush() waits for that
 } Page;
 typedef struct How { // HTTP with many pages at once
     int (*head)(Page *p, nghttp2_nv *all, size_t n, bool body); // the head of the answer goes
@@ -2314,7 +2326,7 @@ typedef struct Http { // a connection. It has no coroutine: only the function th
     struct Http *soon; bool is_soon;          // see http_soon
     uv_timer_t *clock; double until;          // when clock rings it is over, if no function runs and until has passed
     size_t most;                              // of the body of a request
-    bool fresh, keep, last, up;               // fresh: nothing came yet. keep: another request can come. last: not any more. up: it has become a WebSocket
+    bool fresh, keep, last, up;               // fresh: it has asked nothing yet. keep: another request can come. last: not any more. up: it has become a WebSocket
 } Http;
 
 static int page_no(Page *p, int status) { p->wrong = status; return -1; }
@@ -2340,6 +2352,7 @@ static Page *page_new(Th *th, Http *h) {
     *p = (Page){.h = h, .next = h->pages, .in = &h->pages, .method = NIL, .url = str_new(th, "", 0), .name = str_new(th, "", 0), .value = str_new(th, "", 0), .body = str_new(th, "", 0), .heads = arr_new(th),
         .list = NIL, .status = 200, .length = -1, .who = nobody, .until = ph_now() + h->s->timeout};
     if (p->next) p->next->in = &p->next;
+    if (h->how) h->fresh = false;
     return h->pages = p;
 }
 static void sheet_give(Th *th, Str *s) { // the system gives a new one with pages to clear, and takes it back at once: that was half the time of a page of 100 KB
@@ -2350,7 +2363,7 @@ static void page_free(Th *th, Page *p) {
     if ((*p->in = p->next)) p->next->in = p->in;
     page_over(th, p);
     if (p->heads) { drop(th, STR(p->url)); drop(th, STR(p->body)); drop(th, ARR(p->heads)); }
-    if (p->rest) sheet_give(th, p->rest);
+    for (Piece *a; (a = p->parts);) { p->parts = a->next; sheet_give(th, a->s); give(th, a, sizeof *a); }
     drop(th, p->list); drop(th, p->method); drop(th, STR(p->name)); drop(th, STR(p->value));
     ends(th, p->who, NO);
     give(th, p, sizeof *p);
@@ -2434,6 +2447,7 @@ static const char *http_reason(char *b, int status) { // NOT_FOUND -> Not Found
     for (char *c = b + 1; status != 200 && *c; c++) *c = *c == '_' ? ' ' : c[-1] == ' ' ? *c : (char)low((u8)*c);
     return b;
 }
+static void quic_ip(struct Quic *q, char *b, size_t n);
 static Value page_request(Th *th, Page *p) { // as the function gets it
     Stream *s = p->h->s;
     Arr *a = arr_new(th);
@@ -2466,23 +2480,25 @@ static Value page_request(Th *th, Page *p) { // as the function gets it
     }
     arr_put(th, a, "headers", ARR(p->heads)); arr_put(th, a, "cookies", cookies); arr_put(th, a, "post", post); arr_put(th, a, "files", files); arr_put(th, a, "body", STR(p->body));
     struct sockaddr_storage peer; char ip[80] = ""; int size = sizeof peer;
-    if (s->h.type == UV_TCP && !uv_tcp_getpeername(&s->tcp, (struct sockaddr *)&peer, &size)) uv_ip_name((struct sockaddr *)&peer, ip, sizeof ip);
-    arr_put(th, a, "scheme", str_lit(th, s->tls ? "https" : "http"));
+    if (s->quic) quic_ip(s->quic, ip, sizeof ip);
+    else if (s->h.type == UV_TCP && !uv_tcp_getpeername(&s->tcp, (struct sockaddr *)&peer, &size)) uv_ip_name((struct sockaddr *)&peer, ip, sizeof ip);
+    arr_put(th, a, "scheme", str_lit(th, s->tls || s->quic ? "https" : "http"));
     arr_put(th, a, "ip", str_lit(th, strncmp(ip, "::ffff:", 7) ? ip : ip + 7));
-    arr_put(th, a, "protocol", str_lit(th, p->h->two ? "HTTP/2.0" : p->h->p.http_minor ? "HTTP/1.1" : "HTTP/1.0"));
+    arr_put(th, a, "protocol", str_lit(th, s->quic ? "HTTP/3.0" : p->h->two ? "HTTP/2.0" : p->h->p.http_minor ? "HTTP/1.1" : "HTTP/1.0"));
     p->heads = NULL;
     return ARR(a);
 }
 static void page_out(Th *th, Page *p) { p->out = out_new(th, NULL); p->out->page = p; p->list = ARR(arr_new(th)); }
+static u32 site_port(struct Site *w);
 static bool is_header(Str *s, const char *name) { size_t n = strlen(name); return s->len > n && s->s[n] == ':' && !cmp_text(s->s, n, name, n, true); }
 static Str *page_head(Th *th, Page *p, bool end, bool none, Str *r) { // the lines of the head of the answer, after what r has
     char t[256];
-    bool type = none || (end && !p->out->s->len), date = false;
+    bool type = none || (end && !p->out->s->len), date = false, other = p->h->s->quic;
     EACH(p->list.a, i, x) {
         if (is_header(x->s, "content-length")) { p->length = atoll(x->s->s + 15); continue; }
         if (is_header(x->s, "transfer-encoding")) continue;
         if (is_header(x->s, "connection")) { if (strstr(x->s->s + 11, "close")) p->h->keep = false; continue; }
-        date |= is_header(x->s, "date");
+        date |= is_header(x->s, "date"); other |= is_header(x->s, "alt-svc");
         r = str_add(th, r, x->s->s, x->s->len);
         if (is_header(x->s, "content-type")) { type = true; if (strstr(x->s->s, "text/") && !strstr(x->s->s, "charset")) r = str_puts(th, r, ";charset=UTF-8"); }
         r = str_puts(th, r, "\r\n");
@@ -2492,6 +2508,8 @@ static Str *page_head(Th *th, Page *p, bool end, bool none, Str *r) { // the lin
     timelib_unixtime2gmt(&g, time(NULL));
     if (!date) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[timelib_day_of_week(g.y, g.m, g.d)], (int)g.d, month_names[g.m - 1], (int)g.y, (int)g.h, (int)g.i, (int)g.s));
     if (end && !((none || p->silent) && p->length >= 0)) p->length = p->out->s->len;
+    u32 port = other ? 0 : site_port(p->h->site);
+    if (port) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Alt-Svc: h3=\":%u\"; ma=86400\r\n", port)); // HTTP/3 is there too
     if (p->length >= 0 && !none) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Content-Length: %lld\r\n", (long long)p->length));
     p->sent = true;
     return r;
@@ -2501,6 +2519,7 @@ static void http_soon(Http *h) { // it has something to send. It goes when the c
     if (h->is_soon || h->at != MULTI) return;
     h->is_soon = true; h->soon = x->soon; x->soon = h;
 }
+static void http_next(Http *h) { struct Stdx *x = stdx_of(h->s->th); if (!h->is_soon) { h->is_soon = true; h->soon = x->next; x->next = h; } } // not now, but when the others have gone too
 static Value many_answer(Th *th, Page *p, bool end, bool none) {
     const How *how = p->h->how;
     Str *b = p->out->s;
@@ -2525,11 +2544,28 @@ static Value many_answer(Th *th, Page *p, bool end, bool none) {
     }
     p->out->s = str_new(th, "", 0);
     if (!b->len) drop(th, STR(b));
-    else if (!p->rest) { p->rest = b; p->at = 0; } else { p->rest = str_add(th, p->rest, b->s, b->len); sheet_give(th, b); }
+    else {
+        Piece *a = take(th, sizeof *a), **at = &p->parts;
+        *a = (Piece){NULL, b};
+        while (*at) at = &(*at)->next;
+        *at = a;
+        if (!p->now) p->now = a;
+    }
     how->more(p);
     http_soon(p->h);
-    if (!end && p->rest) p->who = ph_waits(th, p->h->s->timeout);
+    if (!end && p->now) p->who = ph_waits(th, p->h->s->timeout);
     return NIL;
+}
+static void page_told(Page *p) { PhTicket who = p->who; p->who = nobody; ends(p->h->s->th, who, YES); } // what flush() was waiting for
+static void page_gone(Page *p, size_t n) { // the other has these bytes
+    Th *th = p->h->s->th;
+    for (Piece *a; n && (a = p->parts);) {
+        size_t k = a->s->len - p->at;
+        if (k > n) { p->at += (u32)n; return; }
+        n -= k;
+        p->at = 0; p->parts = a->next;
+        sheet_give(th, a->s); give(th, a, sizeof *a);
+    }
 }
 static Value page_answer(Th *th, Page *p, bool end) { // sends what can go: the head, if it has not yet, and what is in the buffer
     Http *h = p->h;
@@ -2568,16 +2604,16 @@ static int two_began(nghttp2_session *n, const nghttp2_frame *f, void *x) {
     if (f->hd.type != NGHTTP2_HEADERS || f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
     Page *p = page_new(h->s->th, h);
     p->id = f->hd.stream_id;
-    nghttp2_session_set_stream_user_data(n, p->id, p);
+    nghttp2_session_set_stream_user_data(n, (int)p->id, p);
     return 0;
 }
 static void many_header(Page *p, const char *name, size_t n, const char *value, size_t len) {
     Th *th = p->h->s->th;
     if (p->wrong || p->done || p->task || p->sent) return;
     if (*name != ':') { if (!page_add(p, &p->name, name, n) && !page_add(p, &p->value, value, len)) page_header(p); }
-    else if (!strcmp(name, ":method")) p->method = TXT(value, len);
-    else if (!strcmp(name, ":path")) page_add(p, &p->url, value, len);
-    else if (!strcmp(name, ":authority") && !page_add(p, &p->value, value, len)) { p->name = str_puts(th, p->name, "host"); page_header(p); }
+    else if (n == 7 && !memcmp(name, ":method", 7)) p->method = TXT(value, len);
+    else if (n == 5 && !memcmp(name, ":path", 5)) page_add(p, &p->url, value, len);
+    else if (n == 10 && !memcmp(name, ":authority", 10) && !page_add(p, &p->value, value, len)) { p->name = str_puts(th, p->name, "host"); page_header(p); }
 }
 static int two_header(nghttp2_session *n, const nghttp2_frame *f, const u8 *name, size_t len, const u8 *value, size_t size, u8 flags, void *x) {
     Page *p = nghttp2_session_get_stream_user_data(n, f->hd.stream_id);
@@ -2595,21 +2631,14 @@ static int two_frame(nghttp2_session *n, const nghttp2_frame *f, void *x) {
     if (p && !p->sent && (f->hd.flags & NGHTTP2_FLAG_END_STREAM || p->wrong)) many_ready(p, f->hd.flags & NGHTTP2_FLAG_END_STREAM);
     return 0;
 }
-static void many_closed(Page *p) { if (p->task) p->gone = true; else page_free(p->h->s->th, p); } // its function will know at the next flush()
+static void many_closed(Page *p) { if (p->task) { p->gone = true; page_told(p); } else page_free(p->h->s->th, p); } // its function will know at the next flush()
 static int two_closed(nghttp2_session *n, int id, u32 why, void *x) { Page *p = nghttp2_session_get_stream_user_data(n, id); if (p) many_closed(p); return 0; }
 static nghttp2_ssize two_read(nghttp2_session *n, int id, u8 *b, size_t len, u32 *flags, nghttp2_data_source *from, void *x) { // how much of the answer goes now
     Page *p = from->ptr;
-    size_t left = p->rest ? p->rest->len - p->at : 0;
+    size_t left = p->now ? p->now->s->len - p->at : 0;
     if (!left && !p->over) return NGHTTP2_ERR_DEFERRED;
-    *flags |= NGHTTP2_DATA_FLAG_NO_COPY | (p->over && left <= len ? NGHTTP2_DATA_FLAG_EOF : 0);
+    *flags |= NGHTTP2_DATA_FLAG_NO_COPY | (p->over && left <= len && !(p->now && p->now->next) ? NGHTTP2_DATA_FLAG_EOF : 0);
     return (nghttp2_ssize)(left < len ? left : len);
-}
-static void page_went(Th *th, Page *p) { // all that there was
-    sheet_give(th, p->rest);
-    p->rest = NULL;
-    PhTicket who = p->who;
-    p->who = nobody;
-    ends(th, who, YES);
 }
 static int two_data(nghttp2_session *n, nghttp2_frame *f, const u8 *head, size_t len, nghttp2_data_source *from, void *x) {
     Page *p = from->ptr;
@@ -2618,20 +2647,20 @@ static int two_data(nghttp2_session *n, nghttp2_frame *f, const u8 *head, size_t
     if ((*line)->len > 1 << 16) return NGHTTP2_ERR_WOULDBLOCK;
     *line = str_add(th, *line, (const char *)head, 9);
     if (!len) return 0;
-    *line = str_add(th, *line, p->rest->s + p->at, len);
-    p->at += (u32)len;
-    if (p->at == p->rest->len) page_went(th, p);
+    *line = str_add(th, *line, p->now->s->s + p->at, len);
+    page_gone(p, len);
+    if (!(p->now = p->parts)) page_told(p);
     return 0;
 }
 static int two_head(Page *p, nghttp2_nv *all, size_t n, bool body) {
     for (size_t i = 0; i < n; i++) all[i].flags = NGHTTP2_NV_FLAG_NONE;
-    return nghttp2_submit_response2(p->h->two, p->id, all, n, body ? &(nghttp2_data_provider2){.source.ptr = p, .read_callback = two_read} : NULL);
+    return nghttp2_submit_response2(p->h->two, (int)p->id, all, n, body ? &(nghttp2_data_provider2){.source.ptr = p, .read_callback = two_read} : NULL);
 }
-static void two_more(Page *p) { nghttp2_session_resume_data(p->h->two, p->id); }
-static void two_cut(Page *p) { nghttp2_submit_rst_stream(p->h->two, NGHTTP2_FLAG_NONE, p->id, NGHTTP2_INTERNAL_ERROR); }
+static void two_more(Page *p) { nghttp2_session_resume_data(p->h->two, (int)p->id); }
+static void two_cut(Page *p) { nghttp2_submit_rst_stream(p->h->two, NGHTTP2_FLAG_NONE, (int)p->id, NGHTTP2_INTERNAL_ERROR); }
 static int two_sent(nghttp2_session *n, const nghttp2_frame *f, void *x) { // refused: what is still coming is of no use
     Page *p = f->hd.type == NGHTTP2_HEADERS ? nghttp2_session_get_stream_user_data(n, f->hd.stream_id) : NULL;
-    if (p && p->wrong && !p->done) nghttp2_submit_rst_stream(n, NGHTTP2_FLAG_NONE, p->id, NGHTTP2_NO_ERROR);
+    if (p && p->wrong && !p->done) nghttp2_submit_rst_stream(n, NGHTTP2_FLAG_NONE, (int)p->id, NGHTTP2_NO_ERROR);
     return 0;
 }
 static void two_last(Http *h) { nghttp2_submit_goaway(h->two, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(h->two), NGHTTP2_NO_ERROR, NULL, 0); }
@@ -2679,6 +2708,7 @@ static void two_new(Http *h) {
     nghttp2_session_server_new(&h->two, two_calls, h);
     h->how = &two_how;
     h->at = MULTI;
+    h->fresh = true;
     nghttp2_submit_settings(h->two, NGHTTP2_FLAG_NONE, (nghttp2_settings_entry[]){{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 256}, {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}}, 2);
     nghttp2_session_set_local_window_size(h->two, NGHTTP2_FLAG_NONE, 0, 1 << 22);
 }
@@ -2690,9 +2720,9 @@ typedef struct { u32 threads; u64 pages; double spent, busy, at; } Load; // of a
 typedef struct Site {
     Th *th; Value of, fn, options; Box *globals; // of: the socket. globals: of who called, each page gets a copy
     size_t most; double wait;                 // of a request: how long its body can be; how much it can take to come, and the answer to go
-    Door *door; Stream *pipe; Eye *eye;       // where the connections come from. eye: until it takes them
+    Door *door; Stream *pipe; Eye *eye; struct Nest *nest; // where the connections come from. eye: until it takes them. nest: those of HTTP/3
     Http *all; u32 n; PhTicket who;           // the connections. who: called us, and waits
-    bool over, now; u32 needs;                // over: no other connection will come. now: they do not even end what they have begun. needs: who else has this struct
+    bool over, ends, now; u32 needs;          // over: no other connection will come. ends: those that are there go too, after the answer. now: they do not even end what they have begun. needs: who else has this struct
     uv_timer_t *again, *tick;                 // again: to look at the socket later. tick: of site_tick
     u32 turn, shed;                           // shed: how many connections have to go to others
     double every, was, late, flat; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
@@ -2701,9 +2731,11 @@ static uv_timer_t *timer_new(Th *th, void *x) { uv_timer_t *t = malloc(sizeof *t
 static void timer_end(uv_timer_t *t) { if (t) uv_close((uv_handle_t *)t, handle_free); }
 static u64 ms(double s) { return s > 0 ? (u64)(s * 1000) + 1 : 1; }
 
+static void nest_end(struct Nest *n), nest_shut(struct Nest *n);
 static void site_less(Th *th, Site *w) { // it ends when nobody has anything to do for it
     if (!w->over || w->all || w->needs) return;
     PhTicket who = w->who;
+    if (w->nest) nest_end(w->nest);
     timer_end(w->again); timer_end(w->tick);
     unmem(th, w->help);
     drop(th, w->of); drop(th, w->fn); drop(th, w->options); box_drop(th, w->globals);
@@ -2725,7 +2757,12 @@ static void http_end(Th *th, Http *h) {
     w->n--;
     timer_end(h->clock);
     if (!h->up) stream_shut(h->s); // a WebSocket ends with its value
-    if (h->is_soon) { Http **at = &stdx_of(th)->soon; while (*at != h) at = &(*at)->soon; *at = h->soon; }
+    if (h->is_soon) {
+        Http **at = &stdx_of(th)->soon;
+        while (*at && *at != h) at = &(*at)->soon;
+        if (!*at) for (at = &stdx_of(th)->next; *at != h;) at = &(*at)->soon;
+        *at = h->soon;
+    }
     drop(th, MEM(h->of));
     site_less(th, w);
 }
@@ -2734,8 +2771,13 @@ static void http_shut(Stream *s) { // somebody closed it
     if (s->site) site_over(s->th, s->site);
     if (h && h->busy) s->broken = true; else if (h && !h->up) http_end(s->th, h);
 }
+static void http_broke(Http *h) { // nobody hears us any more
+    h->s->broken = true;
+    if (!h->busy) http_end(h->s->th, h); else for (Page *p = h->pages; p; p = p->next) page_told(p);
+}
 static void http_leave(Th *th, Http *h) { // no other request. To close at once would throw away what is still going
     Stream *s = h->s;
+    if (s->quic) { http_end(th, h); return; }  // what had to go has been received
     uv_shutdown_t *r = NULL;
     tls_bye(s);
     if (!s->broken && !h->up && !s->eof && s->open && uv_shutdown(r = malloc(sizeof *r), &s->s, uv_said)) { free(r); r = NULL; }
@@ -2746,16 +2788,20 @@ static void http_leave(Th *th, Http *h) { // no other request. To close at once 
     h->until = ph_now() + 2;
     uv_timer_start(h->clock, h->clock->timer_cb, 2000, 0);
 }
+static void http_late(uv_timer_t *t);
 static void http_last(Http *h) { // the next requests go to another connection
     if (h->last) return;
     h->last = true;
     if (h->at == MULTI) { h->how->last(h); http_soon(h); }
+    if (h->s->quic) uv_timer_start(h->clock, http_late, 100, 0);
 }
+static double quic_left(struct Quic *q);
 static void http_late(uv_timer_t *t) {
     Http *h = t->data;
     double now = ph_now(), left = h->busy || (h->at == MULTI && h->pages) ? h->site->wait : h->until - now;
     for (Page *p = h->at == MULTI ? h->pages : NULL; p; p = p->next) if (!p->task) { if (p->until <= now) h->s->broken = true; else if (p->until - now < left) left = p->until - now; }
-    if (h->at == MULTI && left <= 0 && !h->last) { http_last(h); h->until = now + (left = 2); }
+    if (h->s->quic && h->last && !h->busy) { double most = quic_left(h->s->quic); if (most < left) left = most; }
+    if (h->at == MULTI && left <= 0 && !h->last) { h->fresh = false; http_last(h); h->until = now + (left = 2); }
     if (left > 0 && !(h->s->broken && !h->busy)) uv_timer_start(t, http_late, ms(left), 0); else http_end(h->s->th, h);
 }
 static void http_ask(Th *th, Http *h) { // for the next request
@@ -2817,6 +2863,7 @@ static void page_start(Th *th, Page *p) { // its function runs
     drop(th, r);
     t->tell = http_told; t->x = p;
     h->busy++;
+    if (w->ends) http_last(h);
     p->began = ph_now();
     *th->last = t;
     th->last = &t->next;
@@ -2859,7 +2906,7 @@ static void http_came(Stream *s) { // something came, or has gone
     else if (h->at == MULTI) {
         if (s->at < s->len) h->how->came(h);
         if (s->eof) http_last(h); // it asks nothing more, but may still read
-        if (s->broken && !h->busy) http_end(s->th, h); else http_soon(h);
+        if (s->broken) http_broke(h); else http_soon(h);
     }
     else if (h->at == SENDS && (s->broken || !uv_stream_get_write_queue_size(&s->s))) http_ask(s->th, h);
     else if (h->at == LEAVES) { s->at = s->len; if (s->eof || s->broken) http_end(s->th, h); }
@@ -2869,12 +2916,22 @@ static void http_send(Th *th) { // what http_soon has put aside
     for (Http *h; (h = x->soon);) {
         x->soon = h->soon; h->is_soon = false;
         h->how->go(h);
-        if (h->s->broken && !h->busy) http_end(th, h); else if (h->last && !h->pages) http_leave(th, h);
+        if (h->s->broken) http_broke(h); else if (h->last && !h->pages && !h->fresh) http_leave(th, h);
     }
+    x->soon = x->next; x->next = NULL;
 }
 
 // ---- its socket
 static void site_again(uv_timer_t *t) { Site *w = t->data; if (w->eye) door_take(w->eye, 0); }
+static Http *site_http(Th *th, Site *w, Stream *s, Mem *of) {
+    Http *h = s->http = take(th, sizeof *h);
+    *h = (Http){.s = s, .of = of, .site = w, .next = w->all, .in = &w->all, .most = w->most, .fresh = true, .keep = true, .clock = timer_new(th, h), .until = ph_now() + w->wait};
+    if (h->next) h->next->in = &h->next;
+    w->all = h; w->n++;
+    s->timeout = w->wait;
+    uv_timer_start(h->clock, http_late, ms(w->wait), 0);
+    return h;
+}
 static void site_came(Th *th, Site *w, Value c) {
     if (c.t != T_MEM) { // too many are open, or it had already gone
         if (!w->again) w->again = timer_new(th, w);
@@ -2882,24 +2939,21 @@ static void site_came(Th *th, Site *w, Value c) {
         return;
     }
     Stream *s = THING(c);
-    Http *h = s->http = take(th, sizeof *h);
-    *h = (Http){.s = s, .of = c.m, .site = w, .next = w->all, .in = &w->all, .most = w->most, .fresh = true, .keep = true, .clock = timer_new(th, h)};
-    if (h->next) h->next->in = &h->next;
-    w->all = h; w->n++;
+    Http *h = site_http(th, w, s, c.m);
     llhttp_init(&h->p, HTTP_REQUEST, &one_calls);
-    s->timeout = w->wait;
-    uv_timer_start(h->clock, http_late, ms(w->wait), 0);
     http_ask(th, h);
 }
 static void site_over(Th *th, Site *w) { // no other connection comes: those that wait for a request end now, and the others after the answer. Or all of them now
-    w->over = true;
+    w->over = w->ends = true;
     w->eye = NULL;
+    if (w->nest) nest_shut(w->nest);
     if (w->pipe) w->pipe->site = NULL;
     w->needs++;
     for (Http *h = w->all, *next; h; h = next) {
         next = h->next;
         if (w->now) h->s->broken = true;
         for (Page *p = w->now ? h->pages : NULL; p; p = p->next) if (p->task) task_cancel(th, p->task);
+        if (h->fresh && !w->now) { h->until = ph_now() + 1; uv_timer_start(h->clock, http_late, 1000, 0); continue; } // it has just come: what it wants is on its way
         http_last(h);
         if ((w->now && !h->busy) || (h->at == ASKS && !h->pages->size)) http_end(th, h);
     }
@@ -2912,6 +2966,506 @@ static void site_tell(Th *th, Task *t) { // who called was cancelled
     for (u32 i = 0; i < w->nhelp; i++) far_stop(&w->help[i]->f);
     if (w->eye) door_leave(w->door, th); else site_over(th, w);
 }
+
+// ---- HTTP/3: QUIC is by ngtcp2, with TLS by AWS-LC, and what is said on it by nghttp3. All the connections of a port come through one socket for datagrams. One thread reads it, and gives each packet to the
+// one that has its connection: the identifier that we give to a connection says who and where, encrypted, so that nobody has to look for it, and who listens learns nothing. Each writes by itself.
+
+#ifdef _WIN32
+#define NOTE(x) WSA_CMSG_##x
+typedef WSAMSG Msg;
+typedef WSACMSGHDR Note;
+typedef DWORD Each;
+enum { EACH_OUT = 2, EACH_IN = 3 }; // UDP_SEND_MSG_SIZE, UDP_COALESCED_INFO: how long each datagram is, when there are many
+#define msg_of(to, size, p, n, notes, len) (Msg){(void *)(to), size, &(WSABUF){(ULONG)(n), (char *)(p)}, 1, {(ULONG)(len), notes}, 0}
+#define msg_size(m) (m).namelen
+static i64 msg_in(uv_os_sock_t s, Msg *m) {
+    static LPFN_WSARECVMSG get;
+    LPFN_WSARECVMSG f = __atomic_load_n(&get, __ATOMIC_RELAXED);
+    DWORD n;
+    if (!f) { WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &(GUID)WSAID_WSARECVMSG, sizeof(GUID), &f, sizeof f, &n, NULL, NULL); __atomic_store_n(&get, f, __ATOMIC_RELAXED); }
+    return f(s, m, &n, NULL, NULL) ? -1 : (i64)n;
+}
+static i64 msg_out(uv_os_sock_t s, Msg *m) { DWORD n; return WSASendMsg(s, m, 0, &n, NULL, NULL) ? -1 : (i64)n; }
+static bool udp_ready(uv_os_sock_t s, bool six) { // can many go together?
+    DWORD no = 0, yes = 1, n;
+    WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &no, sizeof no, NULL, 0, &n, NULL, NULL); // SIO_UDP_CONNRESET: that somebody has gone is not an error of the socket
+    setsockopt(s, IPPROTO_IP, IP_PKTINFO, (char *)&yes, sizeof yes); setsockopt(s, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&yes, sizeof yes);
+    if (six) { setsockopt(s, IPPROTO_IPV6, IPV6_PKTINFO, (char *)&yes, sizeof yes); setsockopt(s, IPPROTO_IPV6, IPV6_DONTFRAG, (char *)&yes, sizeof yes); }
+    setsockopt(s, IPPROTO_UDP, 3, (char *)&(DWORD){65000}, sizeof(DWORD)); // UDP_RECV_MAX_COALESCED_SIZE
+    return !setsockopt(s, IPPROTO_UDP, EACH_OUT, (char *)&no, sizeof no);
+}
+#else
+#include <netinet/udp.h>
+#define NOTE(x) CMSG_##x
+typedef struct msghdr Msg;
+typedef struct cmsghdr Note;
+#define msg_of(to, size, p, n, notes, len) (Msg){.msg_name = (void *)(to), .msg_namelen = size, .msg_iov = &(struct iovec){(void *)(p), n}, .msg_iovlen = 1, .msg_control = notes, .msg_controllen = len}
+#define msg_size(m) (m).msg_namelen
+static i64 msg_in(uv_os_sock_t s, Msg *m) { return recvmsg(s, m, 0); }
+static i64 msg_out(uv_os_sock_t s, Msg *m) { return sendmsg(s, m, 0); }
+#ifdef __linux__
+typedef u16 Each;
+enum { EACH_OUT = 103, EACH_IN = 104 }; // UDP_SEGMENT, UDP_GRO: how long each datagram is, when there are many
+static bool udp_ready(uv_os_sock_t s, bool six) { // can many go together?
+    int yes = 1, probe = IP_PMTUDISC_PROBE;
+    setsockopt(s, IPPROTO_IP, IP_PKTINFO, &yes, sizeof yes); setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof probe);
+    if (six) { setsockopt(s, IPPROTO_IPV6, IPV6_RECVPKTINFO, &yes, sizeof yes); setsockopt(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &probe, sizeof probe); }
+    setsockopt(s, IPPROTO_UDP, EACH_IN, &yes, sizeof yes);
+    return !setsockopt(s, IPPROTO_UDP, EACH_OUT, &(int){0}, sizeof(int));
+}
+#else
+typedef int Each;
+enum { EACH_OUT = -1, EACH_IN = -1 }; // one at a time
+static bool udp_ready(uv_os_sock_t s, bool six) {
+    int yes = 1;
+    if (six) { setsockopt(s, IPPROTO_IPV6, IPV6_RECVPKTINFO, &yes, sizeof yes); setsockopt(s, IPPROTO_IPV6, IPV6_DONTFRAG, &yes, sizeof yes); }
+    else { setsockopt(s, IPPROTO_IP, IP_PKTINFO, &yes, sizeof yes); setsockopt(s, IPPROTO_IP, IP_DONTFRAG, &yes, sizeof yes); }
+    return false;
+}
+#endif
+#endif
+typedef struct { struct sockaddr_in6 here, there; } Ends; // of a packet. They can also be of IPv4
+typedef struct Udp { pthread_mutex_t lock; uv_os_sock_t fd; bool many; SSL_CTX *keys; struct sockaddr_in6 at; AES_KEY in, out; u8 secret[32]; struct Nest *all; u32 refs, last; } Udp; // all: the threads, the first one reads. last: the number that it gave
+typedef struct Mail { struct Mail *next; Ends ends; size_t n; u8 b[]; } Mail;
+typedef struct Nest { // the connections of a thread
+    PhJob j; Udp *u; Th *th; Site *site; struct Nest *next; u32 no; bool open, told, dead; Mail *box, **end; // these with the lock. open: it takes others. told: j is on its way
+    struct { struct Quic *q; u32 turn, next; } *all; u32 n, room, free; // a place is used again, with another turn
+    struct Quic *fresh[256]; uv_poll_t *poll;  // fresh: by the identifier that who came had chosen for us
+} Nest;
+typedef struct Quic {
+    ngtcp2_crypto_conn_ref ref; ngtcp2_conn *conn; nghttp3_conn *three; SSL *ssl; Http *h; Nest *nest;
+    u32 at, turn, count; ngtcp2_cid first; struct Quic *next; // count: how many identifiers it has had
+    ngtcp2_ccerr why; bool quiet;             // why it ends. quiet: there is nobody to tell
+    u64 heard; uv_timer_t *tick; u64 rings; Mail *held; size_t each; // heard: when something came. held: what the system did not take
+} Quic;
+
+static int ends_size(const struct sockaddr_in6 *a) { return a->sin6_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof *a; }
+static ngtcp2_path ends_path(Ends *e) { return (ngtcp2_path){{(ngtcp2_sockaddr *)&e->here, (ngtcp2_socklen)ends_size(&e->here)}, {(ngtcp2_sockaddr *)&e->there, (ngtcp2_socklen)ends_size(&e->there)}, NULL}; }
+static i64 udp_take(Udp *u, char *b, size_t room, Ends *e, size_t *each) { // what came, and how long each one is
+    _Alignas(Note) char notes[256];
+    *e = (Ends){.here = u->at};
+    Msg m = msg_of(&e->there, sizeof e->there, b, room, notes, sizeof notes);
+    i64 n = msg_in(u->fd, &m);
+    *each = n > 0 ? (size_t)n : 0;
+    if (n > 0) for (Note *c = NOTE(FIRSTHDR)(&m); c; c = NOTE(NXTHDR)(&m, c)) {
+        const void *d = NOTE(DATA)(c);
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
+            const struct in_addr *a = &((const struct in_pktinfo *)d)->ipi_addr;
+            if (u->at.sin6_family == AF_INET) ((struct sockaddr_in *)&e->here)->sin_addr = *a;
+            else { memset(&e->here.sin6_addr, 0, 10); memset((u8 *)&e->here.sin6_addr + 10, 255, 2); memcpy((u8 *)&e->here.sin6_addr + 12, a, 4); }
+        } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) e->here.sin6_addr = ((const struct in6_pktinfo *)d)->ipi6_addr;
+        else if (c->cmsg_level == IPPROTO_UDP && c->cmsg_type == EACH_IN) *each = (size_t)*(const int *)d;
+    }
+    return n;
+}
+static bool udp_put(Udp *u, const ngtcp2_path *to, const u8 *b, size_t n, size_t each) { // from the address where who asked had found us. false: not now
+    _Alignas(Note) char notes[128] = "";
+    const struct sockaddr_in6 *here = (const void *)to->local.addr;
+    bool four = here->sin6_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&here->sin6_addr);
+    for (size_t k; n; b += k, n -= k) {
+        k = u->many || n < each ? n : each;
+        Msg m = msg_of(to->remote.addr, to->remote.addrlen, b, k, notes, sizeof notes);
+        Note *c = NOTE(FIRSTHDR)(&m);
+        size_t size;
+        if (four) {
+            struct in_pktinfo i = {0};
+            memcpy(&i.ipi_addr, here->sin6_family == AF_INET ? (const void *)&((const struct sockaddr_in *)here)->sin_addr : (const u8 *)&here->sin6_addr + 12, 4);
+#ifndef _WIN32
+            i.ipi_spec_dst = i.ipi_addr;
+#endif
+            c->cmsg_level = IPPROTO_IP; c->cmsg_type = IP_PKTINFO; c->cmsg_len = NOTE(LEN)(sizeof i); size = NOTE(SPACE)(sizeof i);
+            memcpy(NOTE(DATA)(c), &i, sizeof i);
+        } else {
+            struct in6_pktinfo i = {.ipi6_addr = here->sin6_addr};
+            c->cmsg_level = IPPROTO_IPV6; c->cmsg_type = IPV6_PKTINFO; c->cmsg_len = NOTE(LEN)(sizeof i); size = NOTE(SPACE)(sizeof i);
+            memcpy(NOTE(DATA)(c), &i, sizeof i);
+        }
+        if (k > each) {
+            c = (Note *)(notes + size);
+            Each one = (Each)each;
+            c->cmsg_level = IPPROTO_UDP; c->cmsg_type = EACH_OUT; c->cmsg_len = NOTE(LEN)(sizeof one); size += NOTE(SPACE)(sizeof one);
+            memcpy(NOTE(DATA)(c), &one, sizeof one);
+        }
+        m = msg_of(to->remote.addr, to->remote.addrlen, b, k, notes, size);
+        if (msg_out(u->fd, &m) >= 0) continue;
+        int no = SOCK_WRONG;
+        if (no == UV_EAGAIN || no == UV_ENOBUFS) return false;
+        if (k > each) { u->many = false; k = 0; } // this network cannot
+    }
+    return true; // what is lost goes again by itself
+}
+static void udp_less(Udp *u) { // with the lock, that it leaves
+    bool over = !--u->refs;
+    pthread_mutex_unlock(&u->lock);
+    if (!over) return;
+    pthread_mutex_destroy(&u->lock);
+    sock_close(u->fd); SSL_CTX_free(u->keys); OPENSSL_cleanse(u, sizeof *u); free(u);
+}
+static u32 udp_hash(Udp *u, const u8 *id, size_t n) { // nobody else can tell which ones go together
+    u32 w[4] = {(u32)n};
+    for (size_t i = 0; i < n; i++) { ((u8 *)w)[i % 12 + 4] ^= id[i]; if (i % 12 == 11) AES_encrypt((u8 *)w, (u8 *)w, &u->out); }
+    AES_encrypt((u8 *)w, (u8 *)w, &u->out);
+    return w[0];
+}
+static void udp_token(Udp *u, u8 *to, const ngtcp2_cid *id) { ngtcp2_crypto_generate_stateless_reset_token(to, u->secret, sizeof u->secret, id); }
+static void quic_id(Quic *q, ngtcp2_cid *id) { // another identifier of this connection
+    u32 w[4] = {q->nest->no, q->at, q->turn, q->count++};
+    id->datalen = sizeof w;
+    AES_encrypt((u8 *)w, id->data, &q->nest->u->out);
+}
+
+static Quic *quic_of(Http *h) { return h->s->quic; }
+static int quic_no(Quic *q, i64 e) { // what nghttp3 says
+    if (e >= 0 || e == NGHTTP3_ERR_STREAM_NOT_FOUND) return 0;
+    ngtcp2_ccerr_set_application_error(&q->why, nghttp3_err_infer_quic_app_error_code((int)e), NULL, 0);
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+}
+// what nghttp3 calls
+static int three_began(nghttp3_conn *c, i64 id, void *x, void *y) { Quic *q = x; Page *p = page_new(q->nest->th, q->h); p->id = id; return nghttp3_conn_set_stream_user_data(c, id, p); }
+static int three_header(nghttp3_conn *c, i64 id, int token, nghttp3_rcbuf *name, nghttp3_rcbuf *value, u8 flags, void *x, void *y) {
+    nghttp3_vec a = nghttp3_rcbuf_get_buf(name), b = nghttp3_rcbuf_get_buf(value);
+    if (y) many_header(y, (const char *)a.base, a.len, (const char *)b.base, b.len);
+    return 0;
+}
+static int three_heads(nghttp3_conn *c, i64 id, int end, void *x, void *y) { Page *p = y; if (p && p->wrong) many_ready(p, end); return 0; }
+static void quic_ate(Quic *q, i64 id, size_t n) { ngtcp2_conn_extend_max_stream_offset(q->conn, id, n); ngtcp2_conn_extend_max_offset(q->conn, n); }
+static int three_body(nghttp3_conn *c, i64 id, const u8 *b, size_t n, void *x, void *y) { Page *p = y; quic_ate(x, id, n); if (p && !p->wrong && page_body(p, (const char *)b, n)) many_ready(p, false); return 0; }
+static int three_ate(nghttp3_conn *c, i64 id, size_t n, void *x, void *y) { quic_ate(x, id, n); return 0; }
+static int three_done(nghttp3_conn *c, i64 id, void *x, void *y) { Page *p = y; if (p && !p->wrong) many_ready(p, true); return 0; }
+static int three_acked(nghttp3_conn *c, i64 id, u64 n, void *x, void *y) { if (y) page_gone(y, (size_t)n); return 0; }
+static int three_closed(nghttp3_conn *c, u32 flags, i64 id, u64 a, u64 b, void *x, void *y) { if (y) many_closed(y); return 0; }
+static int three_stop(nghttp3_conn *c, i64 id, u64 why, void *x, void *y) { return ngtcp2_conn_shutdown_stream_read(((Quic *)x)->conn, 0, id, why); }
+static int three_reset(nghttp3_conn *c, i64 id, u64 why, void *x, void *y) { return ngtcp2_conn_shutdown_stream_write(((Quic *)x)->conn, 0, id, why); }
+static void three_rand(u8 *b, size_t n) { RAND_bytes(b, n); }
+static nghttp3_ssize three_read(nghttp3_conn *c, i64 id, nghttp3_vec *v, size_t n, u32 *flags, void *x, void *y) { // what there is of the answer. It stays where it is until the other has it
+    Page *p = y;
+    size_t k = 0;
+    if (!p->now && !p->over) return NGHTTP3_ERR_WOULDBLOCK;
+    for (; p->now && k < n; p->now = p->now->next) v[k++] = (nghttp3_vec){(u8 *)p->now->s->s, p->now->s->len};
+    if (p->now) return (nghttp3_ssize)k;
+    if (p->over) *flags |= NGHTTP3_DATA_FLAG_EOF;
+    page_told(p);
+    return (nghttp3_ssize)k;
+}
+static const nghttp3_callbacks three_calls = {.begin_headers = three_began, .recv_header = three_header, .end_headers = three_heads, .recv_data = three_body, .deferred_consume = three_ate, .end_stream = three_done,
+    .acked_stream_data = three_acked, .stream_close2 = three_closed, .stop_sending = three_stop, .reset_stream = three_reset, .rand = three_rand};
+// what ngtcp2 calls
+static int quic_data(ngtcp2_conn *c, u32 flags, i64 id, u64 at, const u8 *b, size_t n, void *x, void *y) {
+    Quic *q = x;
+    i64 used = nghttp3_conn_read_stream2(q->three, id, b, n, flags & NGTCP2_STREAM_DATA_FLAG_FIN, ngtcp2_conn_get_timestamp(c));
+    if (used > 0) quic_ate(q, id, (size_t)used);
+    return quic_no(q, used);
+}
+static int quic_acked(ngtcp2_conn *c, i64 id, u64 at, u64 n, void *x, void *y) { Quic *q = x; return quic_no(q, nghttp3_conn_add_ack_offset(q->three, id, n)); }
+static int quic_closed(ngtcp2_conn *c, u32 flags, i64 id, u64 a, u64 b, void *x, void *y) { // the flags are the same
+    Quic *q = x;
+    if (!(id & 3)) ngtcp2_conn_extend_max_streams_bidi(c, 1);
+    return q->three ? quic_no(q, nghttp3_conn_close_stream2(q->three, flags, id, a, b)) : 0;
+}
+static int quic_unread(ngtcp2_conn *c, i64 id, u64 size, u64 why, void *x, void *y) { Quic *q = x; return q->three ? quic_no(q, nghttp3_conn_shutdown_stream_read(q->three, id)) : 0; }
+static int quic_stop(ngtcp2_conn *c, i64 id, u64 why, void *x, void *y) { return quic_unread(c, id, 0, why, x, y); }
+static int quic_streams(ngtcp2_conn *c, u64 n, void *x) { Quic *q = x; if (q->three) nghttp3_conn_set_max_client_streams_bidi(q->three, n); return 0; }
+static int quic_room(ngtcp2_conn *c, i64 id, u64 n, void *x, void *y) { Quic *q = x; return q->three ? quic_no(q, nghttp3_conn_unblock_stream(q->three, id)) : 0; }
+static void quic_rand(u8 *b, size_t n, const ngtcp2_rand_ctx *x) { RAND_bytes(b, n); }
+static int quic_another(ngtcp2_conn *c, ngtcp2_cid *id, ngtcp2_stateless_reset_token *t, size_t n, void *x) { Quic *q = x; quic_id(q, id); udp_token(q->nest->u, t->data, id); return 0; }
+static int quic_agreed(ngtcp2_conn *c, ngtcp2_encryption_level level, void *x) { // we can speak: HTTP begins
+    Quic *q = x;
+    i64 a, b, d;
+    if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT) return 0;
+    nghttp3_settings s;
+    nghttp3_settings_default(&s);
+    s.qpack_max_dtable_capacity = 4096; s.qpack_blocked_streams = 100;
+    if (nghttp3_conn_server_new(&q->three, &three_calls, &s, NULL, q)) return NGTCP2_ERR_CALLBACK_FAILURE;
+    nghttp3_conn_set_max_client_streams_bidi(q->three, 256);
+    if (ngtcp2_conn_open_uni_stream(c, &a, NULL) || ngtcp2_conn_open_uni_stream(c, &b, NULL) || ngtcp2_conn_open_uni_stream(c, &d, NULL)) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return nghttp3_conn_bind_control_stream(q->three, a) || nghttp3_conn_bind_qpack_streams(q->three, b, d) ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
+}
+static const ngtcp2_callbacks quic_calls = {.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb, .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb, .encrypt = ngtcp2_crypto_encrypt_cb, .decrypt = ngtcp2_crypto_decrypt_cb,
+    .hp_mask = ngtcp2_crypto_hp_mask_cb, .update_key = ngtcp2_crypto_update_key_cb, .delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb, .delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb,
+    .version_negotiation = ngtcp2_crypto_version_negotiation_cb, .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb, .rand = quic_rand, .get_new_connection_id2 = quic_another, .recv_tx_key = quic_agreed,
+    .recv_stream_data = quic_data, .acked_stream_data_offset = quic_acked, .stream_close2 = quic_closed, .stream_reset = quic_unread, .stream_stop_sending = quic_stop, .extend_max_remote_streams_bidi = quic_streams,
+    .extend_max_stream_data = quic_room};
+
+static int three_head(Page *p, nghttp2_nv *all, size_t n, bool body) { // the two have the same fields
+    _Static_assert(sizeof *all == sizeof(nghttp3_nv) && offsetof(nghttp2_nv, flags) == offsetof(nghttp3_nv, flags), "nghttp2_nv is not nghttp3_nv");
+    Quic *q = quic_of(p->h);
+    for (size_t i = 0; i < n; i++) all[i].flags = NGHTTP3_NV_FLAG_NONE;
+    if (p->wrong && !p->done) ngtcp2_conn_shutdown_stream_read(q->conn, 0, p->id, NGHTTP3_H3_NO_ERROR); // refused: what is still coming is of no use
+    return nghttp3_conn_submit_response(q->three, p->id, (nghttp3_nv *)all, n, body ? &(nghttp3_data_reader){three_read} : NULL);
+}
+static void three_more(Page *p) { nghttp3_conn_resume_stream(quic_of(p->h)->three, p->id); }
+static void three_cut(Page *p) { ngtcp2_conn_shutdown_stream_write(quic_of(p->h)->conn, 0, p->id, NGHTTP3_H3_INTERNAL_ERROR); }
+static void three_last(Http *h) { if (quic_of(h)->three) nghttp3_conn_shutdown(quic_of(h)->three); }
+static ngtcp2_ssize three_write(ngtcp2_conn *c, ngtcp2_path *path, ngtcp2_pkt_info *i, u8 *b, size_t room, ngtcp2_tstamp now, void *x) { // one packet, with what fits
+    Quic *q = x;
+    for (;;) {
+        nghttp3_vec v[16];
+        i64 id = -1, n = 0;
+        int end = 0;
+        ngtcp2_ssize did = -1;
+        if (q->three && ngtcp2_conn_get_max_data_left_write_thresh(c)) n = nghttp3_conn_writev_stream(q->three, &id, &end, v, 16);
+        if (n < 0) return quic_no(q, n);
+        ngtcp2_ssize r = ngtcp2_conn_writev_stream(c, path, i, b, room, &did, NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING | NGTCP2_WRITE_STREAM_FLAG_ALLOW_TAIL_SPLIT_MERGE | (end ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0),
+            id, (ngtcp2_vec *)v, (size_t)n, now);
+        if (r == NGTCP2_ERR_STREAM_DATA_BLOCKED) { nghttp3_conn_block_stream(q->three, id); continue; }
+        if (r == NGTCP2_ERR_STREAM_SHUT_WR) { nghttp3_conn_shutdown_stream_write(q->three, id); continue; }
+        if (did >= 0 && (n = nghttp3_conn_add_write_offset(q->three, id, (size_t)did))) return quic_no(q, n);
+        if (r == NGTCP2_ERR_WRITE_MORE) continue;
+        if (r < 0) ngtcp2_ccerr_set_liberr(&q->why, (int)r, NULL, 0);
+        return r;
+    }
+}
+static void quic_late(uv_timer_t *t) { Quic *q = t->data; q->rings = 0; http_soon(q->h); }
+static void three_go(Http *h) {
+    Quic *q = quic_of(h);
+    struct Stdx *x = stdx_of(h->s->th);
+    u64 now = uv_hrtime(), next;
+    if (q->held) {
+        ngtcp2_path to = ends_path(&q->held->ends);
+        if (!udp_put(q->nest->u, &to, q->held->b, q->held->n, q->each)) { http_next(h); return; }
+        free(q->held);
+        q->held = NULL;
+    }
+    if (ngtcp2_conn_get_expiry2(q->conn) <= now && ngtcp2_conn_handle_expiry(q->conn, now)) { q->quiet = h->s->broken = true; return; } // it has been silent for too long
+    size_t most = ngtcp2_conn_get_send_quantum2(q->conn), each;
+    if (most > 64000) most = 64000;
+    for (int i = 0; i < 2 && !q->held; i++) { // what can go in two milliseconds, that is as well as the timer can do
+        ngtcp2_path_storage p;
+        ngtcp2_path_storage_zero(&p);
+        ngtcp2_ssize n = ngtcp2_conn_write_aggregate_pkt2(q->conn, &p.path, &(ngtcp2_pkt_info){0}, (u8 *)x->burst, most, &each, three_write, 0, now);
+        if (n < 0) { h->s->broken = true; return; }
+        if (!n) break;
+        if (udp_put(q->nest->u, &p.path, (u8 *)x->burst, (size_t)n, each)) continue;
+        Mail *a = q->held = malloc(sizeof *a + (size_t)n);
+        memcpy(&a->ends.here, p.path.local.addr, p.path.local.addrlen); memcpy(&a->ends.there, p.path.remote.addr, p.path.remote.addrlen); memcpy(a->b, x->burst, a->n = (size_t)n);
+        q->each = each;
+    }
+    ngtcp2_conn_update_pkt_tx_time(q->conn, now);
+    next = ngtcp2_conn_get_expiry2(q->conn);
+    if (q->held || next < now + 1000000) { http_next(h); return; } // the timer cannot do less than a millisecond
+    if (q->rings && q->rings <= next) return;
+    q->rings = next;
+    uv_timer_start(q->tick, quic_late, next == UINT64_MAX ? 1 << 30 : (next - now + 999999) / 1000000, 0);
+}
+static void three_end(Http *h) {
+    Quic *q = quic_of(h), **at = &q->nest->fresh[udp_hash(q->nest->u, q->first.data, q->first.datalen) % 256];
+    Nest *n = q->nest;
+    while (*at != q) at = &(*at)->next;
+    *at = q->next;
+    n->all[q->at].q = NULL; n->all[q->at].next = n->free; n->free = q->at + 1;
+    nghttp3_conn_del(q->three); ngtcp2_conn_del(q->conn); SSL_free(q->ssl);
+    timer_end(q->tick);
+    free(q->held);
+    give(n->th, q, sizeof *q);
+    h->s->quic = NULL;
+}
+static const How three_how = {three_head, three_more, three_cut, three_last, NULL, three_go, three_end};
+static void quic_bye(Quic *q) { // why it ends. Who still writes to it hears that there is nothing here
+    u8 b[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_path_storage p;
+    ngtcp2_path_storage_zero(&p);
+    if (q->quiet || ngtcp2_conn_in_draining_period2(q->conn)) return;
+    ngtcp2_ssize n = ngtcp2_conn_write_connection_close(q->conn, &p.path, &(ngtcp2_pkt_info){0}, b, sizeof b, &q->why, uv_hrtime());
+    if (n > 0) udp_put(q->nest->u, &p.path, b, (size_t)n, (size_t)n);
+}
+static ngtcp2_conn *quic_conn(ngtcp2_crypto_conn_ref *r) { return ((Quic *)r->user_data)->conn; }
+static u64 quic_date(void) { struct timespec t; timespec_get(&t, TIME_UTC); return (u64)t.tv_sec * NGTCP2_SECONDS + (u64)t.tv_nsec; }
+static Quic *quic_new(Nest *n, Ends *e, const ngtcp2_pkt_hd *hd) { // somebody comes
+    Th *th = n->th;
+    Udp *u = n->u;
+    ngtcp2_path path = ends_path(e);
+    ngtcp2_cid first = hd->dcid, ours;
+    bool again = hd->tokenlen && *hd->token == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2;
+    if (again && ngtcp2_crypto_verify_retry_token2(&first, hd->token, hd->tokenlen, u->secret, sizeof u->secret, hd->version, path.remote.addr, path.remote.addrlen, &hd->dcid, 10 * NGTCP2_SECONDS, quic_date())) return NULL;
+    Stream *s = stream_new(th, S_QUIC);
+    Quic *q = s->quic = take(th, sizeof *q);
+    if (!n->free) {
+        u32 old = n->room;
+        n->all = mem(th, n->all, (n->room = old ? old * 2 : 16) * sizeof *n->all);
+        for (u32 i = n->room; i-- > old;) { n->all[i].q = NULL; n->all[i].turn = 0; n->all[i].next = n->free; n->free = i + 1; }
+    }
+    u32 at = n->free - 1;
+    n->free = n->all[at].next;
+    struct Quic **in = &n->fresh[udp_hash(u, hd->dcid.data, hd->dcid.datalen) % 256];
+    *q = (Quic){.ref = {quic_conn, q}, .nest = n, .at = at, .turn = ++n->all[at].turn, .first = hd->dcid, .next = *in, .tick = timer_new(th, q)};
+    n->all[at].q = *in = q;
+    q->heard = uv_hrtime();
+    ngtcp2_ccerr_set_application_error(&q->why, NGHTTP3_H3_NO_ERROR, NULL, 0);
+    q->h = site_http(th, n->site, s, stream_value(th, s).m);
+    q->h->how = &three_how;
+    q->h->at = MULTI;
+    ngtcp2_settings set;
+    ngtcp2_settings_default(&set);
+    set.initial_ts = uv_hrtime();
+    if (again) { set.token = hd->token; set.tokenlen = hd->tokenlen; set.token_type = NGTCP2_TOKEN_TYPE_RETRY; }
+    ngtcp2_transport_params is;
+    ngtcp2_transport_params_default(&is);
+    is.initial_max_streams_bidi = 256; is.initial_max_streams_uni = 8; is.initial_max_stream_data_bidi_remote = 1 << 20; is.initial_max_stream_data_uni = 1 << 18; is.initial_max_data = 1 << 22;
+    is.max_idle_timeout = (u64)(n->site->wait * 1e9);
+    is.original_dcid = first; is.original_dcid_present = 1;
+    if (again) { is.retry_scid = hd->dcid; is.retry_scid_present = 1; }
+    quic_id(q, &ours);
+    udp_token(u, is.stateless_reset_token, &ours); is.stateless_reset_token_present = 1;
+    q->ssl = SSL_new(u->keys);
+    SSL_set_accept_state(q->ssl);
+    SSL_set_app_data(q->ssl, &q->ref);
+    if (ngtcp2_conn_server_new(&q->conn, &hd->scid, &ours, &path, hd->version, &quic_calls, &set, &is, NULL, q)) { q->quiet = true; http_end(th, q->h); return NULL; }
+    ngtcp2_conn_set_tls_native_handle(q->conn, q->ssl);
+    return q;
+}
+static void nest_packet(Nest *n, Ends *e, const u8 *b, size_t len) {
+    Udp *u = n->u;
+    ngtcp2_version_cid c;
+    ngtcp2_pkt_hd hd;
+    ngtcp2_path path = ends_path(e);
+    u8 r[1500];
+    ngtcp2_ssize k = 0;
+    int no = ngtcp2_pkt_decode_version_cid(&c, b, len, 16);
+    if (no == NGTCP2_ERR_VERSION_NEGOTIATION) k = ngtcp2_pkt_write_version_negotiation(r, sizeof r, (u8)uv_hrtime(), c.scid, c.scidlen, c.dcid, c.dcidlen, (u32[]){0x1a2a3a4a, NGTCP2_PROTO_VER_V1}, 2);
+    if (k > 0) udp_put(u, &path, r, (size_t)k, (size_t)k);
+    if (no || (*b & 0x80 && !c.version)) return;
+    Quic *q = NULL;
+    u32 w[4];
+    if (c.dcidlen == 16) { AES_decrypt(c.dcid, (u8 *)w, &u->in); if (w[0] == n->no && w[1] < n->room && n->all[w[1]].turn == w[2]) q = n->all[w[1]].q; }
+    if (!q && *b & 0x80) for (q = n->fresh[udp_hash(u, c.dcid, c.dcidlen) % 256]; q && (q->first.datalen != c.dcidlen || memcmp(q->first.data, c.dcid, c.dcidlen)); q = q->next) {}
+    if (!q && !(*b & 0x80)) { // we do not know it any more
+        ngtcp2_cid id;
+        ngtcp2_stateless_reset_token t;
+        size_t rest = len > 43 ? 26 : len > 22 ? len - 17 : 0; // shorter than what came, or two that do not know each other would go on for ever
+        if (!rest) return;
+        ngtcp2_cid_init(&id, c.dcid, c.dcidlen);
+        udp_token(u, t.data, &id);
+        RAND_bytes(r + 1000, rest);
+        k = ngtcp2_pkt_write_stateless_reset2(r, 1000, &t, r + 1000, rest);
+        if (k > 0) udp_put(u, &path, r, (size_t)k, (size_t)k);
+        return;
+    }
+    memset(&hd, 0, sizeof hd);
+    if (!q && (!n->open || ngtcp2_accept(&hd, b, len) || !(q = quic_new(n, e, &hd)))) return;
+    int bad = ngtcp2_conn_read_pkt(q->conn, &path, &(ngtcp2_pkt_info){0}, b, len, q->heard = uv_hrtime());
+    if (!bad) { http_soon(q->h); return; }
+    if (bad == NGTCP2_ERR_RETRY && hd.version) { // what came cannot be the beginning: who asked must show that it is there, before we keep it
+        ngtcp2_cid id = {.datalen = 16};
+        u8 token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2];
+        RAND_bytes(id.data, 16);
+        k = ngtcp2_crypto_generate_retry_token2(token, u->secret, sizeof u->secret, hd.version, path.remote.addr, path.remote.addrlen, &id, &hd.dcid, quic_date());
+        if (k > 0) k = ngtcp2_crypto_write_retry(r, sizeof r, hd.version, &hd.scid, &id, &hd.dcid, token, (size_t)k);
+        if (k > 0) udp_put(u, &path, r, (size_t)k, (size_t)k);
+    }
+    q->quiet = bad == NGTCP2_ERR_RETRY || bad == NGTCP2_ERR_DROP_CONN || bad == NGTCP2_ERR_DRAINING;
+    if (bad == NGTCP2_ERR_CRYPTO) ngtcp2_ccerr_set_tls_alert(&q->why, ngtcp2_conn_get_tls_alert2(q->conn), NULL, 0);
+    else if (bad != NGTCP2_ERR_CALLBACK_FAILURE) ngtcp2_ccerr_set_liberr(&q->why, bad, NULL, 0);
+    http_broke(q->h);
+}
+static void nest_came(uv_poll_t *p, int bad, int what) { // the first thread: each packet to who has its connection
+    Nest *n = p->data, *to;
+    Udp *u = n->u;
+    struct Stdx *x = stdx_of(n->th);
+    Ends e;
+    size_t each;
+    for (int i = 0; i < 64; i++) {
+        i64 all = udp_take(u, x->burst, 65536, &e, &each);
+        if (all < 0) { int no = SOCK_WRONG; if (no == UV_EAGAIN) return; continue; }
+        for (size_t at = 0, k; at < (size_t)all; at += k) {
+            const u8 *b = (u8 *)x->burst + at;
+            ngtcp2_version_cid c;
+            u32 w[4] = {0}, open = 0, h;
+            if ((k = (size_t)all - at) > each) k = each;
+            int no = ngtcp2_pkt_decode_version_cid(&c, b, k, 16);
+            if (no && no != NGTCP2_ERR_VERSION_NEGOTIATION) continue;
+            if (c.dcidlen == 16) AES_decrypt(c.dcid, (u8 *)w, &u->in);
+            pthread_mutex_lock(&u->lock);
+            for (to = u->all; to && to->no != w[0]; to = to->next) open += to->open;
+            if (!to && open) for (h = udp_hash(u, c.dcid, c.dcidlen) % open, to = u->all; !to->open || h--; to = to->next) {}
+            if (to && to != n) {
+                Mail *a = malloc(sizeof *a + k);
+                *a = (Mail){.ends = e, .n = k};
+                memcpy(a->b, b, k);
+                *to->end = a; to->end = &a->next;
+                if (!to->told) { to->told = true; ph_done(to->th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)&to->j}); }
+            }
+            pthread_mutex_unlock(&u->lock);
+            if (!to || to == n) nest_packet(n, &e, b, k);
+        }
+    }
+}
+static Value nest_told(Th *th, PhJob *j) { // packets of ours, or it is our turn to read
+    Nest *n = (Nest *)j;
+    pthread_mutex_lock(&n->u->lock);
+    Mail *a = n->box, *next;
+    bool first = n->u->all == n, dead = n->dead;
+    n->box = NULL; n->end = &n->box; n->told = false;
+    if (dead) udp_less(n->u); else pthread_mutex_unlock(&n->u->lock);
+    for (; a; a = next) { next = a->next; if (!dead) nest_packet(n, &a->ends, a->b, a->n); free(a); }
+    if (dead) { free(n); return NIL; }
+    if (first && !n->poll) {
+        n->poll = malloc(sizeof *n->poll);
+        n->poll->data = n;
+        uv_poll_init_socket(uv(th), n->poll, n->u->fd);
+        uv_poll_start(n->poll, UV_READABLE, nest_came);
+    }
+    return NIL;
+}
+static Nest *nest_new(Th *th, Site *w, Udp *u) {
+    Nest *n = calloc(1, sizeof *n), **at = &u->all;
+    struct Stdx *x = stdx_of(th);
+    if (!x->burst) x->burst = malloc(65536);
+    *n = (Nest){.j = {.after = nest_told, .th = th}, .u = u, .th = th, .site = w, .open = true, .end = &n->box};
+    pthread_mutex_lock(&u->lock);
+    n->no = ++u->last;
+    u->refs++;
+    while (*at) at = &(*at)->next;
+    *at = n;
+    pthread_mutex_unlock(&u->lock);
+    nest_told(th, &n->j);
+    return n;
+}
+static void nest_shut(Nest *n) { pthread_mutex_lock(&n->u->lock); n->open = false; pthread_mutex_unlock(&n->u->lock); } // nobody else comes
+static void nest_end(Nest *n) { // nobody is here
+    Udp *u = n->u;
+    if (n->poll) uv_close((uv_handle_t *)n->poll, handle_free);
+    unmem(n->th, n->all);
+    pthread_mutex_lock(&u->lock);
+    Nest **at = &u->all, *to;
+    while (*at != n) at = &(*at)->next;
+    *at = n->next;
+    if ((to = u->all) && !to->told) { to->told = true; ph_done(to->th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)&to->j}); } // it can be the first, now
+    n->dead = true;
+    if (n->told) { pthread_mutex_unlock(&u->lock); return; } // and then it goes
+    for (Mail *a = n->box, *next; a; a = next) { next = a->next; free(a); }
+    udp_less(u);
+    free(n);
+}
+STD(_quic) { // $socket, $options: HTTP/3 too, at the same address, for who will serve it. Or why not
+    STREAM(s, 0);
+    struct sockaddr_storage at;
+    int size = sizeof at, room = 1 << 22;
+    Value no;
+    if (s->kind != S_DOOR || getsockname(s->door->fd, (struct sockaddr *)&at, (void *)&size) || (at.ss_family != AF_INET && at.ss_family != AF_INET6)) return uv_wrong(th, UV_EINVAL);
+    if (s->door->udp) return YES;
+    SSL_CTX *c = tls_keys(th, v + 1, true, &no);
+    if (!c) return no;
+    if (ngtcp2_crypto_boringssl_configure_server_context(c)) { SSL_CTX_free(c); return uv_wrong(th, UV_EINVAL); }
+    uv_os_sock_t fd = socket(at.ss_family, SOCK_DGRAM, 0);
+    if (fd == NO_SOCKET) { SSL_CTX_free(c); return uv_wrong(th, SOCK_WRONG); }
+    if (at.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&(int){0}, sizeof(int));
+    if (bind(fd, (struct sockaddr *)&at, size)) { int e = SOCK_WRONG; sock_close(fd); SSL_CTX_free(c); return uv_wrong(th, e); }
+    sock_mine(fd);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&room, sizeof room); setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&room, sizeof room);
+    Udp *u = calloc(1, sizeof *u);
+    u->fd = fd; u->keys = c; u->refs = 1; u->many = udp_ready(fd, at.ss_family == AF_INET6);
+    memcpy(&u->at, &at, sizeof u->at);
+    RAND_bytes(u->secret, sizeof u->secret);
+    AES_set_encrypt_key(u->secret, 128, &u->out); AES_set_decrypt_key(u->secret, 128, &u->in);
+    RAND_bytes(u->secret, sizeof u->secret);
+    pthread_mutex_init(&u->lock, NULL);
+    s->door->udp = u;
+    return YES;
+}
+static pthread_mutex_t *udp_lock(Udp *u) { return &u->lock; }
+static double quic_left(Quic *q) { return ((double)q->heard + 10.0 * (double)ngtcp2_conn_get_pto2(q->conn) - (double)uv_hrtime()) / 1e9; } // at the end: it has the last answer, but does not say so, or has gone
+static u32 site_port(Site *w) { return w->nest ? ntohs(w->nest->u->at.sin6_port) : 0; } // it is where IPv4 has it too
+static void quic_ip(Quic *q, char *b, size_t n) { uv_ip_name((const struct sockaddr *)ngtcp2_conn_get_path2(q->conn)->remote.addr, b, n); }
 
 // ---- How many threads. One more is worth it only if the loops compute nearly all the time: requests that wait cost nothing, however many. Then it is a trial: the new ones stay if
 // there are more pages in a second, or as many, but each a good deal sooner, by a millisecond or more. If not they go away, and the next trial is later, unless more pages than then are made. It goes by 1, 2, 4...
@@ -3005,6 +3559,7 @@ STD(_http_serve) { // $socket, $function, $options, is it a thread that helps an
             if (threads > 1) no = site_help(th, w, true); // if one asks for them, it must be possible
             w->tick = timer_new(th, w);
         }
+        if (w->eye && !no && w->door->udp) w->nest = nest_new(th, w, w->door->udp);
     } else if (!s->read) { // a pipe
         (w->pipe = s)->site = w;
         while (s->waiting) site_came(th, w, stream_next(th, s));
@@ -4234,18 +4789,19 @@ static const Std stdx_fns[] = {
     PH(fn gethostbynamel($hostname) { $r = _resolve($hostname, 4); return $r ? array_values(array_unique($r)) : false }),
     PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
     // HTTP server and WebSocket
-    {"!_http_serve(resource $socket, mixed $function, array $options, bool $helps = false): mixed", f__http_serve}, {"!_http_load(resource $socket): array", f__http_load},
+    {"!_http_serve(resource $socket, mixed $function, array $options, bool $helps = false): mixed", f__http_serve}, {"!_http_load(resource $socket): array", f__http_load}, {"!_quic(resource $socket, array $options): mixed", f__quic},
     {"!header(string $header, bool $replace = true, int $response_code = 0): void", f_header}, {"!header_remove(?string $name = null): void", f_header_remove}, {"!headers_list(): array", f_headers_list},
     {"!headers_sent(): bool", f_headers_sent}, {"!http_response_code(int $response_code = 0): int|false", f_http_response_code},
     // $where: a port, an address, a socket that listens, or a connection. If a parent gave us a socket that is the one, whatever the address: the program works alone and under it
     PH(fn http_serve($where, $fn, $options = []) {
-        $s = $where; $why = null; $ssl = $options.ssl ?? null; if ($ssl) $ssl = ["alpn_protocols": "h2,http/1.1", ...$ssl];
+        $s = $where; $why = null; $ours = false; $ssl = $options.ssl ?? null; if ($ssl) $ssl = ["alpn_protocols": "h2,http/1.1", ...$ssl];
         if (!is_object($where)) {
             if (($n = getenv("OOTH_LISTEN_HANDLE")) !== false) { putenv("OOTH_LISTEN_HANDLE"); $where = "php://handle/$n"; $s = fopen($where, "r+"); }
             else if (getenv("LISTEN_FDS") && in_array(getenv("LISTEN_PID"), [false, (string)getmypid()])) { putenv("LISTEN_FDS"); $where = "php://fd/3"; $s = fopen($where, "r+"); }
-            else $s = stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why, 12, $ssl ? ["ssl": $ssl] : null);
+            else $ours = $s = stream_socket_server(is_int($where) ? "[::]:$where" : $where, ref $code, ref $why, 12, $ssl ? ["ssl": $ssl] : null);
         }
         if (!$s || ($ssl && !_tls($s, $why === "" ? null : $ssl, true, 1))) throw error("Error", "http_serve(): unable to listen on " ~ (is_object($where) ? "the socket" : $where) ~ " (" ~ ($why ?: error_get_last().message) ~ ")");
+        if ($ssl && ($options.http3 ?? $ours)) { $no = _quic($s, [...$ssl, "alpn_protocols": "h3"]); if ($no !== true && ($options.http3 ?? false)) throw error("Error", "http_serve(): no HTTP/3 (" ~ $no[1] ~ ")") }
         _http_serve($s, $fn, $options)
     }),
     PH(fn setrawcookie($name, $value = "", $expires_or_options = 0, $path = "", $domain = "", $secure = false, $httponly = false) {

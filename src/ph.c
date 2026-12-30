@@ -1,5 +1,7 @@
 // ph: everything else. Order: stencils, memory, values, arrays, slow paths, native functions,
 // calls to C, lexer, parser, C headers, bytecode generation, JIT, AOT, main.
+#define _GNU_SOURCE // in6_pktinfo
+#define __APPLE_USE_RFC_3542 // the same, there
 #include "ph.h"
 
 #ifdef PH_STENCIL // ---------------------------------------------------------------- JIT stencils
