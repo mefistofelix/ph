@@ -17,3 +17,9 @@ foreach (["/compute", "/wait", "/turn"] as $path) for ($try = 0; $try < 4; $try+
 }
 $f = fopen("php://memory", "r"); try { http_serve("127.0.0.1:0", fn($r) => $f, ["threads": 2]); } catch (TypeError $e) { echo $e.message, "\n"; }
 fclose($s); $srv.wait(); echo "over\n";
+foreach ([["min_threads": 3], ["min_threads": 2, "threads": 3], ["min_threads": 2, "threads": 1]] as $o) { // at least so many from the start, also if nobody asks
+    $s = stream_socket_server("127.0.0.1:0"); $srv = runco http_serve($s, fn($r) { echo "x"; }, [...$o, "every": 0.02]);
+    for ($i = 0; $i < 300 && _http_load($s)[0] < $o.min_threads; $i++) sleep(0.01);
+    ask(stream_socket_get_name($s, false), "/", 0.2); echo _http_load($s)[0], " threads\n"; fclose($s); $srv.wait();
+}
+$f = fopen("php://memory", "r"); try { http_serve("127.0.0.1:0", fn($r) => $f, ["min_threads": 2]); } catch (TypeError $e) { echo $e.message, "\n"; }

@@ -649,9 +649,9 @@ Measured (2026-12-30) with [oha](https://github.com/hatoo/oha) on the same compu
 behind a web server, so a page of PHP is a function here. There is no object for the answer. How it works: the output of a coroutine is a buffer, its children write in the same one, and that
 buffer knows its request. `header()` finds it there, wherever it is called from, and `ob_start` changes nothing.
 
-- **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`, `scheme`. The names are built by the same code as `parse_str`.
+- **The request is an array**, an argument and not a global: `method`, `path`, `query`, `uri`, `headers` (small letters), `cookies`, `post`, `files`, `body`, `ip`, `scheme`, `protocol` (`"HTTP/3.0"`). The names are built by the same code as `parse_str`.
 - **A coroutine for each request**, with a copy of the `$globals` of the server. A connection has none: it is a struct that is always at one of four points (a request comes, the function runs, the answer goes, all has gone) and goes on when
-  the loop says so. One that waits takes 2.5 KB: what it reads goes in a buffer that all share, and it has its own only if something is left there.
+  the loop says so. With HTTP/2 and 3 it has many requests, each at its own point. One that waits takes 2.5 KB: what it reads goes in a buffer that all share, and it has its own only if something is left there.
 - The answer goes when the function ends, with its length and in one write, and at once if the function never waited: so one big buffer, that the next page takes, is enough for all. With 64 requests at once a page of 100 KB went from
   10,000 to 23,000 a second: the time was in new memory, that the system has to clear, and not in the copies. `flush()` sends what there is, in pieces, and waits if who asked is slow; `readfile` does so for every megabyte.
 - An error is a 500, with nothing of what it had written, and its text goes to `stderr`, never to who asked. After a `flush()` the connection is cut, or half a page would look like a whole one.
@@ -666,7 +666,22 @@ a header that cannot be set any more gives nothing, and the reason is in `error_
 
 With TLS it is `https` and `wss`: `http_serve(443, $page, ["ssl": ["local_cert": "site.pem", "local_pk": "site.key"]])`.
 
-Not there yet: HTTP/2, HTTP/3, compressed answers, ranges of a file. A proxy in front does all of them today.
+**HTTP/2 and HTTP/3 are there without asking**: with `ssl` the two sides choose, and the function does not see a difference but in `$req.protocol`. HTTP/2 goes without TLS too, for who begins with it (a proxy, gRPC). HTTP/3 is on the UDP port with the same
+number, and the other answers say so with `Alt-Svc`; `"http3": false` leaves it out, `true` makes it an error if it cannot be. One table of seven functions (`How`) is all that the rest of the server knows of a protocol.
+
+A QUIC connection is not a socket: all of them share one, and it is for us to know whose a packet is.
+
+- **One socket, and the first thread reads it.** It looks at the packet only enough to know the thread it is for, and passes it on. Each thread does its own encryption and writes by itself. It is the same on every system, but to wake another thread for one
+  packet costs: with 4 threads and one request at a time a page takes 48 µs instead of 25. Linux could give each thread a socket of its own (`SO_REUSEPORT`), and what is here would remain for the packets that come to the wrong one; Windows and macOS have nothing like it for UDP.
+- **The name of a connection is chosen by us, so it says where it is**: thread, place and turn, encrypted in one block of AES. No table of names that threads must share and lock, and who looks from outside cannot tell that two names are of the same one.
+  A client that changes network, from Wi-Fi to a mobile one, keeps its connection.
+- Many packets go with one call, and come with one, where the system can (GSO and GRO on Linux, USO and URO on Windows).
+- They go at the pace that the congestion control asks for, a few at a time, or the network would drop them.
+- A connection that is over is forgotten at once: who still writes to it gets a reset that needs no memory (it is computed from the name). QUIC would keep it for a while only to repeat the same goodbye.
+- Asking a client to prove its address (Retry) costs it a round trip, so it is done only for one that begins with what cannot be a beginning. Until then it gets at most three times the bytes it sent, as QUIC wants.
+- A client can go away without a word, and with UDP nobody says so. When the server is closing it waits for ten times what an acknowledgement takes, and then no more.
+
+Not there yet: WebSocket over HTTP/2 and 3, the first request inside the first packet (0-RTT, that somebody could repeat), ECN, `SO_REUSEPORT`, HTTP/3 on a socket that comes from a parent, compressed answers, ranges of a file. A proxy in front does them today.
 
 Measured with one thread, 64 connections and the client on the same computer (2026-12-29), in requests a second; next to it TrueAsync 1.2.6, a PHP with coroutines and a server in C, with its JIT and one worker:
 
@@ -682,22 +697,33 @@ Measured with one thread, 64 connections and the client on the same computer (20
 
 Of a small page 70% is the system call that sends it: with one thread there is not much left to gain.
 
-With as many threads for both, 128 connections and the client on 8 of the 16 processors (2026-12-29), thousands of requests a second:
+With each protocol, and with one and four threads for both (2026-12-30), thousands of requests a second. TrueAsync 1.2.6 is the one of its official Docker image on Linux, since the archives have no HTTP/3, and the one of its archive on Windows:
 
-| Page | Threads | Windows | TrueAsync | Linux (WSL) | TrueAsync |
-|---|---|---|---|---|---|
-| `hello` | 1 | 46 | 26 | 69 | 65 |
-| | 4 | 126 | 89 | 242 | 243 |
-| | 8 | 178 | 144 | 453 | 476 |
-| JSON | 1 | 43 | 24 | 63 | 59 |
-| | 8 | 173 | 133 | 408 | 365 |
-| a form of 3 KB | 1 | 35 | 19 | 59 | 27 |
-| | 8 | 155 | 105 | 321 | 174 |
-| 100 KB, 6000 `echo` | 1 | 10.5 | 4.0 | 13.0 | 7.6 |
-| | 8 | 38 | 18 | 60 | 34 |
+| | Connections × requests at once | Linux, 1 thread | TrueAsync | 4 threads | TrueAsync | Windows, 1 thread | TrueAsync | 4 threads | TrueAsync |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `hello`, HTTP/1 | 64 × 1 | 92 | 72 | 252 | 222 | 42 | 27 | 122 | 83 |
+| HTTP/1, TLS | 64 × 1 | 84 | 60 | 210 | 143 | 38 | 18 | 108 | 57 |
+| HTTP/2, TLS | 64 × 1 | 76 | 52 | 193 | 130 | 35 | 17 | 99 | 50 |
+| HTTP/2, TLS | 8 × 32 | 298 | 239 | 770 | 526 | 217 | 20 | 453 | 62 |
+| HTTP/3 | 64 × 1 | 39 | 38 | 81 | **99** | | | | |
+| HTTP/3 | 8 × 32 | 255 | 91 | 526 | 283 | | | | |
+| 100 KB, HTTP/1, TLS | 16 × 1 | 23.5 | 4.5 | 53 | 17 | 12.7 | 3.3 | 23 | 9.9 |
+| 100 KB, HTTP/2, TLS | 8 × 2 | 19.7 | 9.2 | 44 | 29 | 7.9 | 4.4 | 17.2 | 14.9 |
+| 100 KB, HTTP/3 | 8 × 2 | 11.4 | 4.8 | 23 | 9.9 | | | | |
 
-One run of 2 seconds each: a difference below 10% says nothing. Left to itself ph begins with one thread and makes 157 on Windows and 408 on Linux in the first 14 seconds, growth included; then it is where 8 threads are.
-On this computer 8 threads and 8 of the client share 8 cores, so a page that computes does not become 8 times faster, here or there.
+The clients are [h2load](https://nghttp2.org/documentation/h2load-howto.html) on Linux and [oha](https://github.com/hatoo/oha) on Windows, on the same computer. One run of 2 seconds each: a difference below 10% says nothing.
+The only row behind is the one where each packet of HTTP/3 is alone and goes to another thread: see below, one socket.
+
+An echo by WebSocket, 32 bytes, 64 connections that send at a fixed pace, on Linux with [tcpkali](https://github.com/satori-com/tcpkali): the messages a second that come back, and how late 95 in 100 of them are:
+
+| | 1 thread | | 4 threads | |
+|---|---:|---:|---:|---:|
+| ph | 129,000 | 4 ms | 510,000 | 37 ms |
+| TrueAsync | 65,000 | 11 ms | 259,000 | 18 ms |
+| ph, the most | 297,000 | | 773,000 or more | |
+| TrueAsync, the most | 70,000 | | 259,000 or more | |
+
+A client that sends without a pause is slowed down by ph, that reads no more until its answers have gone. TrueAsync goes on reading, until its memory is over.
 
 **`http_serve` does it all, or a part.** What the first argument is says how much:
 
@@ -709,11 +735,12 @@ On this computer 8 threads and 8 of the client share 8 cores, so a page that com
 
 - **The socket of a parent** is found as systemd gives it (`LISTEN_FDS`: number 3) or as ooth does (`OOTH_LISTEN_HANDLE`, a native number: on Windows there is nothing usual). What parent and child say to each other, how many processes
   there are and when they stop is not a thing of `http_serve`: it is a program in ph, as `examples/11_workers.ph`. To stop, it closes the socket.
-- **Threads: as many as they are worth**, at most `threads`, by default one for each processor. It starts with one. Requests that wait cost nothing, however many: only when the loops compute for more than 80% of the time others are added, on trial.
+- **Threads: as many as they are worth**, at most `threads`, by default one for each processor. It starts with one, or with `min_threads`, and never has less. Requests that wait cost nothing, however many: only when the loops compute for more than 80% of the time others are added, on trial.
   They stay if there are more pages in a second (at least 30% of what they could add), or as many but each sooner by 30% and a millisecond. If not they go away, and the next trial is later, from 4 to 256 windows, unless the pages grow
   meanwhile. They go 1, 2, 4, 8 while it is worth it, and away one at a time when the others would be busy for less than half of the time. No thread is added with less than a tenth of the memory left. So it stops by itself where pages fight for a
   lock, wait for a database, or the processors are over. A window is `every`, 0.5 seconds.
   If something else on the computer disturbs a trial, a thread that is not needed can stay: it costs little, and goes away when there is less to do.
+- A connection is closed in two steps, with HTTP/2 and 3: first "ask no more here", then, when what was on its way has come, the real end. So who asks loses nothing, and has nothing to ask again.
 - A connection stays on the thread that accepted it. When a thread is added, each of the others closes some of those that are kept open, after an answer: who had them opens a new one, that goes to who is free.
 - **`$globals` are copied to a thread when it is added**: what changes later in the main program is seen only by the pages of that thread. What all must see goes through a channel.
 - A function that captured something that cannot leave its thread, a database that is open or a file, is served by one thread, in silence; with `threads` above 1 it is an error at the start.
@@ -735,8 +762,8 @@ sources are in `Taskfile.yml`, a few lines each, and one archive is made for eac
 | Dates | timelib, the one of PHP | done |
 | Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
 | Processes, sockets, files, DNS | libuv | done |
-| HTTP client | libcurl + nghttp2; ngtcp2 + nghttp3 for HTTP/3 | done, HTTP/3 not yet |
-| HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done for HTTP/1 |
+| HTTP client | libcurl + nghttp2; ngtcp2 + nghttp3 for HTTP/3 | done |
+| HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
 | TLS | AWS-LC | done; `openssl_*` not yet |
 | SQL | SQLite, turso | SQLite done |
@@ -776,7 +803,7 @@ The only thing to install is Task. In an empty folder, `task -t https://raw.gith
 1. `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything. From here on it is always `hx`. It is ready for Windows and Linux on x86-64 only: elsewhere the variable `HX` must say where one is.
 2. The sources of ph, if that file came alone.
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
-4. NASM, only for Windows on x86-64, where AWS-LC has assembler in that language. It is compiled by zig from its sources: ready there is not one for each system.
+4. NASM, only to build *for* Windows on x86-64, from any system: AWS-LC gives its assembler for the others in the language that the compiler reads by itself, and for that one only in the language of NASM. It is compiled by zig from its sources: ready there is not one for each system.
 5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
 6. rustup, when the first library in Rust comes, with zig as the linker.
 
@@ -792,7 +819,7 @@ A step is finished when its examples run in all three forms.
 1. Engine, parser, arrays, closures, errors, templates, JIT, AOT. **Done**, except the gaps in section 4.
 2. JIT on ARM64. Linux x64 is done.
 3. Types, layouts, `ref`, `require` (first version done); `finally`, `match`. **Done.**
-4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS: **done**. Then HTTP/2 and HTTP/3 for the server, HTML, turso.
+4. Async (`04`): coroutines, `runco`, `runth`, `$globals`, `suspend`, the loop, threads, channels, workers (`11`). **Done.** The library of PHP: **done**. libuv, SQLite, HTTP client, HTTP server (`05`), WebSocket, YAML, TLS, HTTP/2 and HTTP/3: **done**. Then HTML, turso.
 5. Version table, watcher, reload.
 6. FFI (`06`), also C that calls ph. **Done.** Embedding.
 7. Serializer, `step`, `persist` (`07`).

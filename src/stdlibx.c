@@ -2314,7 +2314,7 @@ typedef struct Page { // a request and its answer
 } Page;
 typedef struct How { // HTTP with many pages at once
     int (*head)(Page *p, nghttp2_nv *all, size_t n, bool body); // the head of the answer goes
-    void (*more)(Page *p), (*cut)(Page *p), (*last)(struct Http *h), (*came)(struct Http *h), (*go)(struct Http *h), (*end)(struct Http *h); // the page has more to send; it went wrong in the middle; no other page; bytes came; bytes can go
+    void (*more)(Page *p), (*cut)(Page *p), (*last)(struct Http *h, bool end), (*came)(struct Http *h), (*go)(struct Http *h), (*end)(struct Http *h); // the page has more to send; it went wrong in the middle; no other page; bytes came; bytes can go
 } How;
 typedef struct Http { // a connection. It has no coroutine: only the function that makes a page runs in one
     llhttp_t p;                               // first: its functions get this
@@ -2326,7 +2326,7 @@ typedef struct Http { // a connection. It has no coroutine: only the function th
     struct Http *soon; bool is_soon;          // see http_soon
     uv_timer_t *clock; double until;          // when clock rings it is over, if no function runs and until has passed
     size_t most;                              // of the body of a request
-    bool fresh, keep, last, up;               // fresh: it has asked nothing yet. keep: another request can come. last: not any more. up: it has become a WebSocket
+    bool fresh, keep, last, said, up;         // fresh: it has asked nothing yet. keep: another request can come. last: not any more. said: and what was on its way is here. up: it has become a WebSocket
 } Http;
 
 static int page_no(Page *p, int status) { p->wrong = status; return -1; }
@@ -2626,7 +2626,9 @@ static int two_body(nghttp2_session *n, u8 flags, int id, const u8 *b, size_t le
     if (p && !p->wrong && page_body(p, (const char *)b, len)) many_ready(p, false);
     return 0;
 }
+static void http_said(Http *h);
 static int two_frame(nghttp2_session *n, const nghttp2_frame *f, void *x) {
+    if (f->hd.type == NGHTTP2_PING && f->hd.flags & NGHTTP2_FLAG_ACK) http_said(x);
     Page *p = f->hd.type == NGHTTP2_HEADERS || f->hd.type == NGHTTP2_DATA ? nghttp2_session_get_stream_user_data(n, f->hd.stream_id) : NULL;
     if (p && !p->sent && (f->hd.flags & NGHTTP2_FLAG_END_STREAM || p->wrong)) many_ready(p, f->hd.flags & NGHTTP2_FLAG_END_STREAM);
     return 0;
@@ -2663,7 +2665,10 @@ static int two_sent(nghttp2_session *n, const nghttp2_frame *f, void *x) { // re
     if (p && p->wrong && !p->done) nghttp2_submit_rst_stream(n, NGHTTP2_FLAG_NONE, (int)p->id, NGHTTP2_NO_ERROR);
     return 0;
 }
-static void two_last(Http *h) { nghttp2_submit_goaway(h->two, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(h->two), NGHTTP2_NO_ERROR, NULL, 0); }
+static void two_last(Http *h, bool end) {
+    if (end) nghttp2_submit_goaway(h->two, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(h->two), NGHTTP2_NO_ERROR, NULL, 0);
+    else { nghttp2_submit_shutdown_notice(h->two); nghttp2_submit_ping(h->two, NGHTTP2_FLAG_NONE, NULL); } // the answer comes after what was on its way
+}
 static void two_came(Http *h) {
     Stream *s = h->s;
     if (nghttp2_session_mem_recv2(h->two, (u8 *)s->b + s->at, s->len - s->at) < 0) s->broken = true;
@@ -2725,7 +2730,7 @@ typedef struct Site {
     bool over, ends, now; u32 needs;          // over: no other connection will come. ends: those that are there go too, after the answer. now: they do not even end what they have begun. needs: who else has this struct
     uv_timer_t *again, *tick;                 // again: to look at the socket later. tick: of site_tick
     u32 turn, shed;                           // shed: how many connections have to go to others
-    double every, was, late, flat; Load from; Help **help; u32 nhelp, threads, fresh, calm, hold, pause; // see site_tick. threads: no more than that
+    double every, was, late, flat; Load from; Help **help; u32 nhelp, least, threads, fresh, calm, hold, pause; // see site_tick. No less threads than least, no more than threads
 } Site;
 static uv_timer_t *timer_new(Th *th, void *x) { uv_timer_t *t = malloc(sizeof *t); uv_timer_init(uv(th), t); t->data = x; return t; }
 static void timer_end(uv_timer_t *t) { if (t) uv_close((uv_handle_t *)t, handle_free); }
@@ -2789,16 +2794,25 @@ static void http_leave(Th *th, Http *h) { // no other request. To close at once 
     uv_timer_start(h->clock, h->clock->timer_cb, 2000, 0);
 }
 static void http_late(uv_timer_t *t);
-static void http_last(Http *h) { // the next requests go to another connection
+static double quic_left(struct Quic *q), quic_round(struct Quic *q), quic_answered(struct Quic *q);
+static void http_last(Http *h) { // the next requests go to another connection. With many at once we say it first, and refuse them only when who asks can have heard it
     if (h->last) return;
     h->last = true;
-    if (h->at == MULTI) { h->how->last(h); http_soon(h); }
-    if (h->s->quic) uv_timer_start(h->clock, http_late, 100, 0);
+    if (h->at != MULTI) return;
+    h->how->last(h, false);
+    http_soon(h);
+    uv_timer_start(h->clock, http_late, h->s->quic ? ms(quic_round(h->s->quic)) : 1000, 0);
 }
-static double quic_left(struct Quic *q);
+static void http_said(Http *h) {
+    if (!h->last || h->said) return;
+    h->said = true;
+    h->how->last(h, true);
+    http_soon(h);
+}
 static void http_late(uv_timer_t *t) {
     Http *h = t->data;
     double now = ph_now(), left = h->busy || (h->at == MULTI && h->pages) ? h->site->wait : h->until - now;
+    if (h->at == MULTI) http_said(h);
     for (Page *p = h->at == MULTI ? h->pages : NULL; p; p = p->next) if (!p->task) { if (p->until <= now) h->s->broken = true; else if (p->until - now < left) left = p->until - now; }
     if (h->s->quic && h->last && !h->busy) { double most = quic_left(h->s->quic); if (most < left) left = most; }
     if (h->at == MULTI && left <= 0 && !h->last) { h->fresh = false; http_last(h); h->until = now + (left = 2); }
@@ -2841,6 +2855,7 @@ static void http_told(Th *th, Task *t) { // the page is ready
         h->until = p->until = ph_now() + w->wait;
         if (well) drop(th, page_answer(th, p, true));
         page_over(th, p);
+        if (h->last && !h->busy && h->s->quic) uv_timer_start(h->clock, http_late, ms(quic_answered(h->s->quic)), 0);
         if (p->gone || h->s->broken) page_free(th, p); // or it ends with its stream
         if (h->s->broken && !h->busy) http_end(th, h); else http_soon(h);
         return;
@@ -2905,7 +2920,7 @@ static void http_came(Stream *s) { // something came, or has gone
     if (h->at == ASKS) http_go(s->th, h);
     else if (h->at == MULTI) {
         if (s->at < s->len) h->how->came(h);
-        if (s->eof) http_last(h); // it asks nothing more, but may still read
+        if (s->eof) { http_last(h); http_said(h); } // it asks nothing more, but may still read
         if (s->broken) http_broke(h); else http_soon(h);
     }
     else if (h->at == SENDS && (s->broken || !uv_stream_get_write_queue_size(&s->s))) http_ask(s->th, h);
@@ -2916,7 +2931,7 @@ static void http_send(Th *th) { // what http_soon has put aside
     for (Http *h; (h = x->soon);) {
         x->soon = h->soon; h->is_soon = false;
         h->how->go(h);
-        if (h->s->broken) http_broke(h); else if (h->last && !h->pages && !h->fresh) http_leave(th, h);
+        if (h->s->broken) http_broke(h); else if (h->said && !h->pages && !h->fresh) http_leave(th, h);
     }
     x->soon = x->next; x->next = NULL;
 }
@@ -3195,7 +3210,7 @@ static int three_head(Page *p, nghttp2_nv *all, size_t n, bool body) { // the tw
 }
 static void three_more(Page *p) { nghttp3_conn_resume_stream(quic_of(p->h)->three, p->id); }
 static void three_cut(Page *p) { ngtcp2_conn_shutdown_stream_write(quic_of(p->h)->conn, 0, p->id, NGHTTP3_H3_INTERNAL_ERROR); }
-static void three_last(Http *h) { if (quic_of(h)->three) nghttp3_conn_shutdown(quic_of(h)->three); }
+static void three_last(Http *h, bool end) { nghttp3_conn *c = quic_of(h)->three; if (c && end) nghttp3_conn_shutdown(c); else if (c) nghttp3_conn_submit_shutdown_notice(c); }
 static ngtcp2_ssize three_write(ngtcp2_conn *c, ngtcp2_path *path, ngtcp2_pkt_info *i, u8 *b, size_t room, ngtcp2_tstamp now, void *x) { // one packet, with what fits
     Quic *q = x;
     for (;;) {
@@ -3464,6 +3479,8 @@ STD(_quic) { // $socket, $options: HTTP/3 too, at the same address, for who will
 }
 static pthread_mutex_t *udp_lock(Udp *u) { return &u->lock; }
 static double quic_left(Quic *q) { return ((double)q->heard + 10.0 * (double)ngtcp2_conn_get_pto2(q->conn) - (double)uv_hrtime()) / 1e9; } // at the end: it has the last answer, but does not say so, or has gone
+static double quic_answered(Quic *q) { q->heard = uv_hrtime(); return quic_left(q); } // from now on it has something to say
+static double quic_round(Quic *q) { return (double)ngtcp2_conn_get_pto2(q->conn) / 1e9; } // to there and back, at most
 static u32 site_port(Site *w) { return w->nest ? ntohs(w->nest->u->at.sin6_port) : 0; } // it is where IPv4 has it too
 static void quic_ip(Quic *q, char *b, size_t n) { uv_ip_name((const struct sockaddr *)ngtcp2_conn_get_path2(q->conn)->remote.addr, b, n); }
 
@@ -3533,9 +3550,9 @@ static void site_tick(uv_timer_t *t) { // a window has passed
         for (u32 i = 0; i < w->fresh; i++) if (site_help(w->th, w, false)) { w->threads = n; return; }
         w->was = rate; w->late = late;
         w->door->parts = (n + w->fresh) / w->fresh; w->door->turn++; // the connections that are open would never go there: each site closes one in parts, after an answer, and who had it opens a new one
-    } else if (n > 1 && busy * n / (n - 1) < 0.5) { if (++w->calm > 4) { less = 1; w->calm = w->fresh = 0; } } else w->calm = 0;
+    } else if (n > w->least && busy * n / (n - 1) < 0.5) { if (++w->calm > 4) { less = 1; w->calm = w->fresh = 0; } } else w->calm = 0;
     while (less--) { Help *a = w->help[--w->nhelp]; door_leave(w->door, atomic_load(&a->f.on)); }
-    if (n == 1 && a.pages == b.pages) uv_timer_stop(t); // until somebody asks
+    if (n <= w->least && a.pages == b.pages) uv_timer_stop(t); // until somebody asks
 }
 static void site_look(Site *w) { w->from = door_load(w->door); uv_timer_start(w->tick, site_tick, ms(w->every), ms(w->every)); }
 
@@ -3545,10 +3562,11 @@ STD(_http_serve) { // $socket, $function, $options, is it a thread that helps an
     if (v[1].t != T_FN || v[1].f->fn->native) RAISE("TypeError", "http_serve(): expected a function");
     if (s->kind < S_UV) RAISE("TypeError", "http_serve(): expected a socket");
     if (task_at(th, s->reader) || s->http || s->site) RAISE("Error", "another coroutine is using this stream");
-    double threads = option(v + 2, "threads", 0);
+    double threads = option(v + 2, "threads", 0), least = option(v + 2, "min_threads", 0);
     Site *w = take(th, sizeof *w);
     *w = (Site){.th = th, .who = nobody, .of = copy(v[0]), .fn = copy(v[1]), .options = copy(v[2]), .globals = co_globals(th), .most = (size_t)option(v + 2, "max_body", 8388608), .wait = option(v + 2, "timeout", 60),
-        .needs = 1, .every = option(v + 2, "every", 0.5), .pause = 4, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
+        .needs = 1, .every = option(v + 2, "every", 0.5), .pause = 4, .least = least > 1 ? (u32)least : 1, .threads = threads >= 1 ? (u32)threads : (u32)uv_available_parallelism()};
+    if (w->threads < w->least) w->threads = w->least;
     w->globals->rc++;
     const char *no = NULL;
     if (s->kind == S_DOOR) {
@@ -3556,10 +3574,11 @@ STD(_http_serve) { // $socket, $function, $options, is it a thread that helps an
         if (e && (e->site || task_at(th, e->j.who))) no = "";
         else if (e) { (w->eye = e)->site = w; e->j.who = nobody; w->turn = w->door->turn; } else w->over = true;
         if (w->eye && !v[3].i && w->threads > 1) {
-            if (threads > 1) no = site_help(th, w, true); // if one asks for them, it must be possible
-            w->tick = timer_new(th, w);
+            if (threads > 1 || least > 1) no = site_help(th, w, true); // if one asks for them, it must be possible
+            if (w->threads > w->least) w->tick = timer_new(th, w);
         }
         if (w->eye && !no && w->door->udp) w->nest = nest_new(th, w, w->door->udp);
+        if (w->eye && !no && !v[3].i) while (w->nhelp + 1 < w->least && !site_help(th, w, false)) {}
     } else if (!s->read) { // a pipe
         (w->pipe = s)->site = w;
         while (s->waiting) site_came(th, w, stream_next(th, s));
