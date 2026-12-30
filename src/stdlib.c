@@ -1235,11 +1235,11 @@ STD(ob_get_contents) { return th->out->up ? TXT(th->out->s->s, th->out->s->len) 
 STD(ob_get_length) { return th->out->up ? INT(th->out->s->len) : NO; }
 STD(ob_get_level) { i64 k = 0; for (Echo *o = th->out; o->up; o = o->up) k++; return INT(k); }
 #ifdef PH_X
-static Value page_flush(Th *th, struct Http *page); // of a server, see stdlibx.c
+static Value page_flush(Th *th, struct Page *page); // of a server, see stdlibx.c
 #else
 #define page_flush(th, page) NIL
 #endif
-STD(flush) { struct Http *page = page_of(th->out); if (page) return page_flush(th, page); finish(th); return NIL; }
+STD(flush) { struct Page *page = page_of(th->out); if (page) return page_flush(th, page); finish(th); return NIL; }
 
 static Str *shown(Th *th, Str *s, Value *v, u32 in) { // print_r
     if (v->t == T_MEM && !v->m->type->end) { Value a = ARR(mem_arr(th, v->m)); s = shown(th, s, &a, in); drop(th, a); return s; }

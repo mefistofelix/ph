@@ -51,7 +51,7 @@ typedef struct Entry { Value v; i64 i; Str *k; } Entry; // k null: integer key i
 enum { FIELDS = 15 };
 typedef struct Names { u32 rc, n; Str *k[FIELDS]; } Names; // of a record, that may use only the first. Shared by all those made in the same order: see arr_name
 typedef struct Box { u32 rc; Value v; } Box; // $globals, shared by some coroutines
-typedef struct Echo { u32 rc; Str *s; struct Echo *up; struct Http *page; } Echo; // where echo writes; up: where it did before ob_start; page: whose answer it is, see http_serve
+typedef struct Echo { u32 rc; Str *s; struct Echo *up; struct Page *page; } Echo; // where echo writes; up: where it did before ob_start; page: whose answer it is, see http_serve
 struct Arr { u32 rc, n, count, cap; i64 next; u32 *h; Value *v; Type *type; Names *names; u32 keyed, room; Value in[1]; }; // type: null for most. room: how many in
 #define ENTRY(a) ((Entry *)(a)->v) // of a hash
 #define ARR_SIZE(room) (offsetof(Arr, in) + (room) * sizeof(Value))

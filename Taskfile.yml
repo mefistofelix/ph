@@ -29,7 +29,7 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32{{end}} -lm -lpthread
 
 tasks:
   default:

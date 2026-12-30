@@ -10,6 +10,7 @@
 #include "curl/curl.h"
 #include "zlib.h"
 #include "llhttp.h"
+#include "nghttp2/nghttp2.h"
 #include "yaml.h"
 #ifdef _WIN32
 #include <wincrypt.h>
@@ -25,7 +26,7 @@
 #include "openssl/err.h"
 #include "openssl/x509v3.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; }; // what each thread has. eyes: see Door
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; struct Http *soon; }; // what each thread has. eyes: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -1277,7 +1278,7 @@ static void stream_free(Stream *s) { if (--s->left) return; tls_free(s); free(s-
 static void stream_closed(uv_handle_t *h) { stream_free(h->data); }
 static void door_shut(struct Door *d);
 static void door_end(struct Door *d);
-static void http_shut(Stream *s), http_came(Stream *s), http_free(Th *th, struct Http *h);
+static void http_shut(Stream *s), http_came(Stream *s), http_free(Th *th, struct Http *h), http_send(Th *th);
 static void stream_shut(Stream *s) {
     if (!atomic_exchange(&s->open, false)) return;
     if (s->kind == S_DOOR) { door_shut(s->door); return; }
@@ -1310,7 +1311,13 @@ static Type *stream_type(Th *th) {
 }
 static Value stream_value(Th *th, Stream *s) { return thing(th, stream_type(th), s); }
 
-static double uv_step(void *x) { uv_run(x, UV_RUN_NOWAIT); int ms = uv_backend_timeout(x); return ms < 0 ? -1 : ms / 1000.0; }
+static double uv_step(void *x) {
+    Th *th = x;
+    struct Stdx *s = stdx_of(th);
+    do { http_send(th); uv_run(s->uv, UV_RUN_NOWAIT); } while (s->soon && !th->ready);
+    int ms = uv_backend_timeout(s->uv);
+    return ms < 0 ? -1 : ms / 1000.0;
+}
 static uv_loop_t *uv(Th *th) { // joins our loop the first time
     struct Stdx *x = stdx_of(th);
     if (x->uv) return x->uv;
@@ -1323,7 +1330,7 @@ static uv_loop_t *uv(Th *th) { // joins our loop the first time
     PhFd fd = uv_backend_fd(x->uv);
     signal(SIGPIPE, SIG_IGN); // who writes gets an error
 #endif
-    ph_add(th, (PhLoop){.fd = &fd, .step = uv_step, .x = x->uv});
+    ph_add(th, (PhLoop){.fd = &fd, .step = uv_step, .x = th});
     return x->uv;
 }
 static void uv_shut(uv_handle_t *h, void *x) {
@@ -1345,6 +1352,7 @@ static void uv_end(Th *th) { // the values are gone already: what is left is our
     uv_loop_close(x->uv);
     looks_over(x);
     free(x->spare); free(x->wire);
+    if (x->line) drop(th, STR(x->line));
     X509_STORE_free(x->roots);
 }
 static Stream *stream_uv(Th *th, int type) { // a socket, or a pipe
@@ -2281,78 +2289,105 @@ STD(stream_socket_shutdown) { // the other reads the end, and can still write
 
 // ---- HTTP server: http_serve, in the table, finds the socket and gives it to serve(). header() and the others find the request from the buffer where they would write: Echo.page
 
+typedef struct Page { // a request and its answer
+    struct Http *h; struct Page *next, **in;  // of its connection
+    Task *task; double began, until;          // who makes it. until: while it comes, or goes, it is too late if this has passed
+    int id;                                   // of its stream
+    Value method; Str *url, *name, *value, *body; Arr *heads; // of the request, while it comes
+    size_t size;                              // of its head
+    int wrong;                                // the status for a request that is refused
+    bool done, silent, sent, chunks, over, gone; // silent: they want only the head of the answer. over: all of the answer is written. gone: nobody wants it any more
+    Echo *out; Value list; i64 status, length, wrote; // the answer: its headers, how long it will be, how much has been written
+    Str *rest; u32 at; PhTicket who;          // of many: what has not gone yet, from at. who: flush() waits for that
+} Page;
+typedef struct How { // HTTP with many pages at once
+    int (*head)(Page *p, nghttp2_nv *all, size_t n, bool body); // the head of the answer goes
+    void (*more)(Page *p), (*cut)(Page *p), (*last)(struct Http *h), (*came)(struct Http *h), (*go)(struct Http *h), (*end)(struct Http *h); // the page has more to send; it went wrong in the middle; no other page; bytes came; bytes can go
+} How;
 typedef struct Http { // a connection. It has no coroutine: only the function that makes a page runs in one
     llhttp_t p;                               // first: its functions get this
-    enum { ASKS, PAGE, SENDS, LEAVES, OVER } at; // a request comes; the function runs; the answer goes; all has gone, and who asked has to read it before we close
+    enum { ASKS, PAGE, SENDS, MULTI, LEAVES, OVER } at; // a request comes; the function runs; the answer goes. Or all of them together. At the end all has gone, and who asked has to read it before we close
     Stream *s; Mem *of;                       // of: the value of s, that is ours
     struct Site *site; struct Http *next, **in; // whose it is; the others there
-    Task *page; uv_timer_t *clock; double until; // who makes the page. When clock rings it is over, if it is not in a page and until has passed
-    double began;                             // the page
-    Str *url, *name, *value, *body; Arr *heads; // of the request, while it comes
-    size_t size, most;                        // of its head; of the body, no more than that
-    int wrong;                                // the status for a request that is refused
-    bool done, keep, last, sent, chunks, up;  // keep: another request can come. last: not any more. up: it has become a WebSocket
-    Echo *out; Value list; i64 status, length, wrote; // the answer: its headers, how long it will be, how much has gone
+    Page *pages; u32 busy;                    // HTTP/1 has one. busy: how many functions run
+    const How *how; nghttp2_session *two;     // of many
+    struct Http *soon; bool is_soon;          // see http_soon
+    uv_timer_t *clock; double until;          // when clock rings it is over, if no function runs and until has passed
+    size_t most;                              // of the body of a request
+    bool fresh, keep, last, up;               // fresh: nothing came yet. keep: another request can come. last: not any more. up: it has become a WebSocket
 } Http;
 
-static int http_no(Http *h, int status) { h->wrong = status; return -1; }
-static int http_add(Http *h, Str **to, const char *at, size_t n) { if ((h->size += n) > 1 << 16) return http_no(h, 431); *to = str_add(h->s->th, *to, at, n); return 0; }
-static int http_url(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->url, at, n); }
-static int http_name(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->name, at, n); }
-static int http_value(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; return http_add(h, &h->value, at, n); }
-static int http_header(llhttp_t *p) { // one is complete
-    Http *h = (Http *)p;
-    Th *th = h->s->th;
-    for (char *c = h->name->s; *c; c++) *c = (char)low((u8)*c);
-    Value *old = arr_get(h->heads, h->name->s);
-    if (old && !strcmp(h->name->s, "host")) return http_no(h, 400);
+static int page_no(Page *p, int status) { p->wrong = status; return -1; }
+static int page_add(Page *p, Str **to, const char *at, size_t n) { if ((p->size += n) > 1 << 16) return page_no(p, 431); *to = str_add(p->h->s->th, *to, at, n); return 0; }
+static int page_header(Page *p) { // one is complete
+    Th *th = p->h->s->th;
+    for (char *c = p->name->s; *c; c++) *c = (char)low((u8)*c);
+    Value *old = arr_get(p->heads, p->name->s);
+    if (old && !strcmp(p->name->s, "host")) return page_no(p, 400);
     if (old) { // both, in one
-        Str *more = h->value;
-        h->value = str_add(th, str_puts(th, str_new(th, old->s->s, old->s->len), strcmp(h->name->s, "cookie") ? ", " : "; "), more->s, more->len);
+        Str *more = p->value;
+        p->value = str_add(th, str_puts(th, str_new(th, old->s->s, old->s->len), strcmp(p->name->s, "cookie") ? ", " : "; "), more->s, more->len);
         drop(th, STR(more));
     }
-    arr_put(th, h->heads, h->name->s, STR(h->value));
-    h->name->len = 0; h->name->s[0] = 0;
-    h->value = str_new(th, "", 0);
+    arr_put(th, p->heads, p->name->s, STR(p->value));
+    p->name->len = 0; p->name->s[0] = 0;
+    p->value = str_new(th, "", 0);
     return 0;
 }
-static int http_head(llhttp_t *p) { // all of them are
-    Http *h = (Http *)p;
-    if (p->http_minor && !arr_get(h->heads, "host")) return http_no(h, 400);
-    if (p->content_length > h->most) return http_no(h, 413);
-    Value *x = arr_get(h->heads, "expect");
+static int page_body(Page *p, const char *at, size_t n) { if (p->body->len + n > p->h->most) return page_no(p, 413); p->body = str_add(p->h->s->th, p->body, at, n); return 0; }
+static Page *page_new(Th *th, Http *h) {
+    Page *p = take(th, sizeof *p);
+    *p = (Page){.h = h, .next = h->pages, .in = &h->pages, .method = NIL, .url = str_new(th, "", 0), .name = str_new(th, "", 0), .value = str_new(th, "", 0), .body = str_new(th, "", 0), .heads = arr_new(th),
+        .list = NIL, .status = 200, .length = -1, .who = nobody, .until = ph_now() + h->s->timeout};
+    if (p->next) p->next->in = &p->next;
+    return h->pages = p;
+}
+static void sheet_give(Th *th, Str *s) { // the system gives a new one with pages to clear, and takes it back at once: that was half the time of a page of 100 KB
+    if (s->rc > 1 || th->sheet || s->cap < SMALL || s->cap > 1 << 20) drop(th, STR(s)); else { s->len = 0; th->sheet = s; }
+}
+static void page_over(Th *th, Page *p) { if (p->out) { p->out->page = NULL; out_drop(th, p->out); p->out = NULL; } } // what a child still writes goes nowhere
+static void page_free(Th *th, Page *p) {
+    if ((*p->in = p->next)) p->next->in = p->in;
+    page_over(th, p);
+    if (p->heads) { drop(th, STR(p->url)); drop(th, STR(p->body)); drop(th, ARR(p->heads)); }
+    if (p->rest) sheet_give(th, p->rest);
+    drop(th, p->list); drop(th, p->method); drop(th, STR(p->name)); drop(th, STR(p->value));
+    ends(th, p->who, NO);
+    give(th, p, sizeof *p);
+}
+
+static int one_url(llhttp_t *l, const char *at, size_t n) { Page *p = ((Http *)l)->pages; return page_add(p, &p->url, at, n); }
+static int one_name(llhttp_t *l, const char *at, size_t n) { Page *p = ((Http *)l)->pages; return page_add(p, &p->name, at, n); }
+static int one_value(llhttp_t *l, const char *at, size_t n) { Page *p = ((Http *)l)->pages; return page_add(p, &p->value, at, n); }
+static int one_header(llhttp_t *l) { return page_header(((Http *)l)->pages); }
+static int one_head(llhttp_t *l) { // all of them are
+    Http *h = (Http *)l;
+    Page *p = h->pages;
+    if (l->http_minor && !arr_get(p->heads, "host")) return page_no(p, 400);
+    if (l->content_length > h->most) return page_no(p, 413);
+    Value *x = arr_get(p->heads, "expect");
     if (x && !cmp_text(x->s->s, x->s->len, "100-continue", 12, true)) uv_text(h->s, "HTTP/1.1 100 Continue\r\n\r\n");
     return 0;
 }
-static int http_body(llhttp_t *p, const char *at, size_t n) { Http *h = (Http *)p; if (h->body->len + n > h->most) return http_no(h, 413); h->body = str_add(h->s->th, h->body, at, n); return 0; }
-static int http_done(llhttp_t *p) { Http *h = (Http *)p; h->done = true; h->keep = llhttp_should_keep_alive(p) && !h->last; return HPE_PAUSED; }
-static const llhttp_settings_t http_calls = {.on_url = http_url, .on_header_field = http_name, .on_header_value = http_value, .on_header_value_complete = http_header, .on_headers_complete = http_head,
-    .on_body = http_body, .on_message_complete = http_done};
-static bool http_fed(Stream *s) { // what came goes to the parser, no further than the end of a request
-    Http *h = s->http;
-    while (!h->done && !h->wrong && s->at < s->len) {
+static int one_body(llhttp_t *l, const char *at, size_t n) { return page_body(((Http *)l)->pages, at, n); }
+static int one_done(llhttp_t *l) {
+    Http *h = (Http *)l;
+    h->pages->done = true;
+    h->pages->method = str_lit(h->s->th, llhttp_method_name((llhttp_method_t)l->method));
+    h->keep = llhttp_should_keep_alive(l) && !h->last;
+    return HPE_PAUSED;
+}
+static const llhttp_settings_t one_calls = {.on_url = one_url, .on_header_field = one_name, .on_header_value = one_value, .on_header_value_complete = one_header, .on_headers_complete = one_head,
+    .on_body = one_body, .on_message_complete = one_done};
+static bool one_fed(Http *h) { // what came goes to the parser, no further than the end of a request
+    Stream *s = h->s;
+    Page *p = h->pages;
+    while (!p->done && !p->wrong && s->at < s->len) {
         int e = llhttp_execute(&h->p, s->b + s->at, s->len - s->at);
         s->at = e == HPE_OK ? s->len : (size_t)(llhttp_get_error_pos(&h->p) - s->b);
-        if (e == HPE_PAUSED) llhttp_resume(&h->p); else if (e == HPE_PAUSED_UPGRADE) llhttp_resume_after_upgrade(&h->p); else if (e && !h->wrong) h->wrong = 400;
+        if (e == HPE_PAUSED) llhttp_resume(&h->p); else if (e == HPE_PAUSED_UPGRADE) llhttp_resume_after_upgrade(&h->p); else if (e && !p->wrong) p->wrong = 400;
     }
-    return h->done || h->wrong || s->eof;
-}
-static void http_over(Th *th, Http *h) { // the answer is complete
-    if (h->out) { h->out->page = NULL; out_drop(th, h->out); }
-    drop(th, h->list);
-    h->out = NULL; h->list = NIL;
-}
-static void http_begin(Th *th, Http *h) { // of a new request
-    if (h->name) { drop(th, STR(h->name)); drop(th, STR(h->value)); }
-    h->url = str_new(th, "", 0); h->name = str_new(th, "", 0); h->value = str_new(th, "", 0); h->body = str_new(th, "", 0); h->heads = arr_new(th);
-    h->done = h->sent = h->chunks = false;
-    h->size = 0; h->status = 200; h->length = -1; h->wrote = 0;
-}
-static void http_free(Th *th, Http *h) {
-    http_over(th, h);
-    if (h->heads) { drop(th, STR(h->url)); drop(th, STR(h->body)); drop(th, ARR(h->heads)); }
-    drop(th, STR(h->name)); drop(th, STR(h->value));
-    give(th, h, sizeof *h);
+    return p->done || p->wrong || s->eof;
 }
 
 static const char *within(const char *p, const char *end, const char *what, size_t n) { for (; (size_t)(end - p) >= n && (p = memchr(p, *what, (size_t)(end - p) - n + 1)); p++) if (!memcmp(p, what, n)) return p; return NULL; }
@@ -2399,97 +2434,255 @@ static const char *http_reason(char *b, int status) { // NOT_FOUND -> Not Found
     for (char *c = b + 1; status != 200 && *c; c++) *c = *c == '_' ? ' ' : c[-1] == ' ' ? *c : (char)low((u8)*c);
     return b;
 }
-static Value http_request(Th *th, Stream *s) { // null: there are no more
-    Http *h = s->http;
-    if (h->wrong) {
-        char b[200], t[48];
-        snprintf(b, sizeof b, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", h->wrong, http_reason(t, h->wrong));
-        uv_text(s, b);
-    }
-    if (h->wrong || !h->done) { h->keep = false; return NIL; }
+static Value page_request(Th *th, Page *p) { // as the function gets it
+    Stream *s = p->h->s;
     Arr *a = arr_new(th);
-    const char *u = h->url->s, *q;
+    const char *u = p->url->s, *q;
     if (*u != '/' && (q = strstr(u, "://"))) u = (q = strchr(q + 3, '/')) ? q : "/";
     if (!(q = strchr(u, '?'))) q = u + strlen(u);
-    arr_put(th, a, "method", str_lit(th, llhttp_method_name((llhttp_method_t)h->p.method)));
+    p->silent = !strcmp(p->method.s->s, "HEAD");
+    arr_put(th, a, "method", p->method);
+    p->method = NIL;
     arr_put(th, a, "path", STR(url_plain(th, u, (size_t)(q - u), true)));
     Value w[2] = {*q ? TXT(q + 1, strlen(q + 1)) : TXT("", 0), NIL}, post = ARR(arr_new(th)), files = ARR(arr_new(th)), cookies = ARR(arr_new(th)), *x;
     f_parse_str(th, 2, w);
     drop(th, w[0]);
     arr_put(th, a, "query", w[1]);
-    arr_put(th, a, "uri", STR(h->url));
-    if ((x = arr_get(h->heads, "cookie"))) for (const char *c = x->s->s, *e, *is; *c; c = *e ? e + 1 : e) {
+    arr_put(th, a, "uri", STR(p->url));
+    if ((x = arr_get(p->heads, "cookie"))) for (const char *c = x->s->s, *e, *is; *c; c = *e ? e + 1 : e) {
         while (*c == ' ') c++;
         if (!(e = strchr(c, ';'))) e = c + strlen(c);
         if ((is = memchr(c, '=', (size_t)(e - c)))) form_put(th, &cookies, str_new(th, c, (size_t)(is - c)), STR(url_plain(th, is + 1, (size_t)(e - is - 1), false)));
     }
-    if ((x = arr_get(h->heads, "content-type"))) {
+    if ((x = arr_get(p->heads, "content-type"))) {
         const char *t = x->s->s; size_t n = strcspn(t, "; ");
-        if (!cmp_text(t, n, "application/x-www-form-urlencoded", 33, true)) { w[0] = STR(h->body); w[1] = post; f_parse_str(th, 2, w); post = w[1]; }
+        if (!cmp_text(t, n, "application/x-www-form-urlencoded", 33, true)) { w[0] = STR(p->body); w[1] = post; f_parse_str(th, 2, w); post = w[1]; }
         else if (!cmp_text(t, n, "multipart/form-data", 19, true)) {
             Value m = param(th, t, t + x->s->len, "boundary");
             Str *mark = str_new(th, "\r\n--", 4);
-            if (m.t) { mark = str_add(th, mark, m.s->s, m.s->len); drop(th, m); http_parts(th, h->body, mark, &post, &files); }
+            if (m.t) { mark = str_add(th, mark, m.s->s, m.s->len); drop(th, m); http_parts(th, p->body, mark, &post, &files); }
             drop(th, STR(mark));
         }
     }
-    arr_put(th, a, "headers", ARR(h->heads)); arr_put(th, a, "cookies", cookies); arr_put(th, a, "post", post); arr_put(th, a, "files", files); arr_put(th, a, "body", STR(h->body));
+    arr_put(th, a, "headers", ARR(p->heads)); arr_put(th, a, "cookies", cookies); arr_put(th, a, "post", post); arr_put(th, a, "files", files); arr_put(th, a, "body", STR(p->body));
     struct sockaddr_storage peer; char ip[80] = ""; int size = sizeof peer;
     if (s->h.type == UV_TCP && !uv_tcp_getpeername(&s->tcp, (struct sockaddr *)&peer, &size)) uv_ip_name((struct sockaddr *)&peer, ip, sizeof ip);
     arr_put(th, a, "scheme", str_lit(th, s->tls ? "https" : "http"));
     arr_put(th, a, "ip", str_lit(th, strncmp(ip, "::ffff:", 7) ? ip : ip + 7));
-    h->heads = NULL;
-    h->out = out_new(th, NULL);
-    h->out->page = h;
-    h->list = ARR(arr_new(th));
+    arr_put(th, a, "protocol", str_lit(th, p->h->two ? "HTTP/2.0" : p->h->p.http_minor ? "HTTP/1.1" : "HTTP/1.0"));
+    p->heads = NULL;
     return ARR(a);
 }
+static void page_out(Th *th, Page *p) { p->out = out_new(th, NULL); p->out->page = p; p->list = ARR(arr_new(th)); }
 static bool is_header(Str *s, const char *name) { size_t n = strlen(name); return s->len > n && s->s[n] == ':' && !cmp_text(s->s, n, name, n, true); }
-static Value http_answer(Th *th, Http *h, bool end) { // sends what can go: the head, if it has not yet, and what is in the buffer
-    Str *b = h->out->s, *r = str_new(th, "", 0);
-    bool none = h->status < 200 || h->status == 204 || h->status == 304, silent = none || h->p.method == HTTP_HEAD;
-    char t[256], name[48];
-    if (!h->sent) {
-        bool type = none || (end && !b->len), date = false;
-        r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "HTTP/1.1 %d %s\r\n", (int)h->status, http_reason(name, (int)h->status)));
-        EACH(h->list.a, i, x) {
-            if (is_header(x->s, "content-length")) { h->length = atoll(x->s->s + 15); continue; }
-            if (is_header(x->s, "transfer-encoding")) continue;
-            if (is_header(x->s, "connection")) { if (strstr(x->s->s + 11, "close")) h->keep = false; continue; }
-            date |= is_header(x->s, "date");
-            r = str_add(th, r, x->s->s, x->s->len);
-            if (is_header(x->s, "content-type")) { type = true; if (strstr(x->s->s, "text/") && !strstr(x->s->s, "charset")) r = str_puts(th, r, ";charset=UTF-8"); }
-            r = str_puts(th, r, "\r\n");
+static Str *page_head(Th *th, Page *p, bool end, bool none, Str *r) { // the lines of the head of the answer, after what r has
+    char t[256];
+    bool type = none || (end && !p->out->s->len), date = false;
+    EACH(p->list.a, i, x) {
+        if (is_header(x->s, "content-length")) { p->length = atoll(x->s->s + 15); continue; }
+        if (is_header(x->s, "transfer-encoding")) continue;
+        if (is_header(x->s, "connection")) { if (strstr(x->s->s + 11, "close")) p->h->keep = false; continue; }
+        date |= is_header(x->s, "date");
+        r = str_add(th, r, x->s->s, x->s->len);
+        if (is_header(x->s, "content-type")) { type = true; if (strstr(x->s->s, "text/") && !strstr(x->s->s, "charset")) r = str_puts(th, r, ";charset=UTF-8"); }
+        r = str_puts(th, r, "\r\n");
+    }
+    if (!type) r = str_puts(th, r, "Content-Type: text/html; charset=UTF-8\r\n");
+    timelib_time g = {0};
+    timelib_unixtime2gmt(&g, time(NULL));
+    if (!date) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[timelib_day_of_week(g.y, g.m, g.d)], (int)g.d, month_names[g.m - 1], (int)g.y, (int)g.h, (int)g.i, (int)g.s));
+    if (end && !((none || p->silent) && p->length >= 0)) p->length = p->out->s->len;
+    if (p->length >= 0 && !none) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Content-Length: %lld\r\n", (long long)p->length));
+    p->sent = true;
+    return r;
+}
+static void http_soon(Http *h) { // it has something to send. It goes when the coroutines have stopped, with what the others of the same connection have made meanwhile
+    struct Stdx *x = stdx_of(h->s->th);
+    if (h->is_soon || h->at != MULTI) return;
+    h->is_soon = true; h->soon = x->soon; x->soon = h;
+}
+static Value many_answer(Th *th, Page *p, bool end, bool none) {
+    const How *how = p->h->how;
+    Str *b = p->out->s;
+    p->over = end;
+    if (none || p->silent) b->len = 0;
+    p->wrote += b->len;
+    if (!p->sent) {
+        char status[8];
+        Str *r = page_head(th, p, end, none, str_new(th, "", 0));
+        size_t n = 1, room = (p->list.a->n + 4) * sizeof(nghttp2_nv);
+        nghttp2_nv *all = take(th, room);
+        all[0] = (nghttp2_nv){(u8 *)":status", (u8 *)status, 7, (size_t)snprintf(status, sizeof status, "%d", (int)p->status)};
+        for (char *c = r->s, *is, *e; (is = strchr(c, ':')) && (e = strstr(is, "\r\n")); c = e + 2) {
+            for (char *k = c; k < is; k++) *k = (char)low((u8)*k);
+            all[n] = (nghttp2_nv){.name = (u8 *)c, .namelen = (size_t)(is - c)};
+            for (is++; *is == ' '; is++) {}
+            all[n].value = (u8 *)is; all[n++].valuelen = (size_t)(e - is);
         }
-        if (!type) r = str_puts(th, r, "Content-Type: text/html; charset=UTF-8\r\n");
-        timelib_time g = {0};
-        timelib_unixtime2gmt(&g, time(NULL));
-        if (!date) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Date: %.3s, %02d %.3s %d %02d:%02d:%02d GMT\r\n", day_names[timelib_day_of_week(g.y, g.m, g.d)], (int)g.d, month_names[g.m - 1], (int)g.y, (int)g.h, (int)g.i, (int)g.s));
-        if (end && !(silent && h->length >= 0)) h->length = b->len;
-        if (h->length < 0 && !none) { if (h->p.http_minor) { h->chunks = true; r = str_puts(th, r, "Transfer-Encoding: chunked\r\n"); } else h->keep = false; }
-        if (h->length >= 0 && !none) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "Content-Length: %lld\r\n", (long long)h->length));
+        if (how->head(p, all, n, !end || b->len)) p->h->s->broken = true;
+        give(th, all, room);
+        drop(th, STR(r));
+    }
+    p->out->s = str_new(th, "", 0);
+    if (!b->len) drop(th, STR(b));
+    else if (!p->rest) { p->rest = b; p->at = 0; } else { p->rest = str_add(th, p->rest, b->s, b->len); sheet_give(th, b); }
+    how->more(p);
+    http_soon(p->h);
+    if (!end && p->rest) p->who = ph_waits(th, p->h->s->timeout);
+    return NIL;
+}
+static Value page_answer(Th *th, Page *p, bool end) { // sends what can go: the head, if it has not yet, and what is in the buffer
+    Http *h = p->h;
+    bool none = p->status < 200 || p->status == 204 || p->status == 304;
+    if (h->how) return many_answer(th, p, end, none);
+    Str *b = p->out->s, *r = str_new(th, "", 0);
+    char t[256], name[48];
+    if (!p->sent) {
+        r = page_head(th, p, end, none, str_add(th, r, t, (size_t)snprintf(t, sizeof t, "HTTP/1.1 %d %s\r\n", (int)p->status, http_reason(name, (int)p->status))));
+        if (p->length < 0 && !none) { if (h->p.http_minor) { p->chunks = true; r = str_puts(th, r, "Transfer-Encoding: chunked\r\n"); } else h->keep = false; }
         r = str_puts(th, r, !h->keep ? "Connection: close\r\n\r\n" : h->p.http_minor ? "\r\n" : "Connection: keep-alive\r\n\r\n");
-        h->sent = true;
     }
-    if (silent) b->len = 0;
+    if (none || p->silent) b->len = 0;
     else {
-        h->wrote += b->len;
-        if (h->chunks && b->len) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "%x\r\n", b->len));
-        if (h->chunks) b = str_puts(th, b, b->len ? end ? "\r\n0\r\n\r\n" : "\r\n" : end ? "0\r\n\r\n" : "");
-        if (end && h->length >= 0 && h->wrote != h->length) h->keep = false; // it had promised something else
+        p->wrote += b->len;
+        if (p->chunks && b->len) r = str_add(th, r, t, (size_t)snprintf(t, sizeof t, "%x\r\n", b->len));
+        if (p->chunks) b = str_puts(th, b, b->len ? end ? "\r\n0\r\n\r\n" : "\r\n" : end ? "0\r\n\r\n" : "");
+        if (end && p->length >= 0 && p->wrote != p->length) h->keep = false; // it had promised something else
     }
-    h->out->s = str_new(th, "", 0);
+    p->out->s = str_new(th, "", 0);
     Value x = r->len || b->len ? uv_put(th, h->s, r, b, end ? SIZE_MAX : 0) : NIL;
     drop(th, STR(r));
-    if (b->rc > 1 || th->sheet || b->cap < SMALL || b->cap > 1 << 20) drop(th, STR(b));
-    else { b->len = 0; th->sheet = b; } // the system gives a new one with pages to clear, and takes it back at once: that was half the time of a page of 100 KB
+    sheet_give(th, b);
     return x;
 }
-static Value page_flush(Th *th, Http *h) { // flush(): the answer goes in pieces
-    if (h->s->broken) { th->now->cancelled = true; RAISE("Cancelled", "who asked is gone"); }
-    if (h->up) return NIL;
-    return http_answer(th, h, false);
+static Value page_flush(Th *th, Page *p) { // flush(): the answer goes in pieces
+    if (p->gone || p->h->s->broken) { th->now->cancelled = true; RAISE("Cancelled", "who asked is gone"); }
+    if (p->h->up) return NIL;
+    return page_answer(th, p, false);
 }
+
+// ---- HTTP/2, by nghttp2. A connection is of this kind if it begins as they all do, with TLS or without
+
+static int two_began(nghttp2_session *n, const nghttp2_frame *f, void *x) {
+    Http *h = x;
+    if (f->hd.type != NGHTTP2_HEADERS || f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
+    Page *p = page_new(h->s->th, h);
+    p->id = f->hd.stream_id;
+    nghttp2_session_set_stream_user_data(n, p->id, p);
+    return 0;
+}
+static void many_header(Page *p, const char *name, size_t n, const char *value, size_t len) {
+    Th *th = p->h->s->th;
+    if (p->wrong || p->done || p->task || p->sent) return;
+    if (*name != ':') { if (!page_add(p, &p->name, name, n) && !page_add(p, &p->value, value, len)) page_header(p); }
+    else if (!strcmp(name, ":method")) p->method = TXT(value, len);
+    else if (!strcmp(name, ":path")) page_add(p, &p->url, value, len);
+    else if (!strcmp(name, ":authority") && !page_add(p, &p->value, value, len)) { p->name = str_puts(th, p->name, "host"); page_header(p); }
+}
+static int two_header(nghttp2_session *n, const nghttp2_frame *f, const u8 *name, size_t len, const u8 *value, size_t size, u8 flags, void *x) {
+    Page *p = nghttp2_session_get_stream_user_data(n, f->hd.stream_id);
+    if (p && f->headers.cat == NGHTTP2_HCAT_REQUEST) many_header(p, (const char *)name, len, (const char *)value, size);
+    return 0;
+}
+static void many_ready(Page *p, bool all);
+static int two_body(nghttp2_session *n, u8 flags, int id, const u8 *b, size_t len, void *x) {
+    Page *p = nghttp2_session_get_stream_user_data(n, id);
+    if (p && !p->wrong && page_body(p, (const char *)b, len)) many_ready(p, false);
+    return 0;
+}
+static int two_frame(nghttp2_session *n, const nghttp2_frame *f, void *x) {
+    Page *p = f->hd.type == NGHTTP2_HEADERS || f->hd.type == NGHTTP2_DATA ? nghttp2_session_get_stream_user_data(n, f->hd.stream_id) : NULL;
+    if (p && !p->sent && (f->hd.flags & NGHTTP2_FLAG_END_STREAM || p->wrong)) many_ready(p, f->hd.flags & NGHTTP2_FLAG_END_STREAM);
+    return 0;
+}
+static void many_closed(Page *p) { if (p->task) p->gone = true; else page_free(p->h->s->th, p); } // its function will know at the next flush()
+static int two_closed(nghttp2_session *n, int id, u32 why, void *x) { Page *p = nghttp2_session_get_stream_user_data(n, id); if (p) many_closed(p); return 0; }
+static nghttp2_ssize two_read(nghttp2_session *n, int id, u8 *b, size_t len, u32 *flags, nghttp2_data_source *from, void *x) { // how much of the answer goes now
+    Page *p = from->ptr;
+    size_t left = p->rest ? p->rest->len - p->at : 0;
+    if (!left && !p->over) return NGHTTP2_ERR_DEFERRED;
+    *flags |= NGHTTP2_DATA_FLAG_NO_COPY | (p->over && left <= len ? NGHTTP2_DATA_FLAG_EOF : 0);
+    return (nghttp2_ssize)(left < len ? left : len);
+}
+static void page_went(Th *th, Page *p) { // all that there was
+    sheet_give(th, p->rest);
+    p->rest = NULL;
+    PhTicket who = p->who;
+    p->who = nobody;
+    ends(th, who, YES);
+}
+static int two_data(nghttp2_session *n, nghttp2_frame *f, const u8 *head, size_t len, nghttp2_data_source *from, void *x) {
+    Page *p = from->ptr;
+    Th *th = p->h->s->th;
+    Str **line = &stdx_of(th)->line;
+    if ((*line)->len > 1 << 16) return NGHTTP2_ERR_WOULDBLOCK;
+    *line = str_add(th, *line, (const char *)head, 9);
+    if (!len) return 0;
+    *line = str_add(th, *line, p->rest->s + p->at, len);
+    p->at += (u32)len;
+    if (p->at == p->rest->len) page_went(th, p);
+    return 0;
+}
+static int two_head(Page *p, nghttp2_nv *all, size_t n, bool body) {
+    for (size_t i = 0; i < n; i++) all[i].flags = NGHTTP2_NV_FLAG_NONE;
+    return nghttp2_submit_response2(p->h->two, p->id, all, n, body ? &(nghttp2_data_provider2){.source.ptr = p, .read_callback = two_read} : NULL);
+}
+static void two_more(Page *p) { nghttp2_session_resume_data(p->h->two, p->id); }
+static void two_cut(Page *p) { nghttp2_submit_rst_stream(p->h->two, NGHTTP2_FLAG_NONE, p->id, NGHTTP2_INTERNAL_ERROR); }
+static int two_sent(nghttp2_session *n, const nghttp2_frame *f, void *x) { // refused: what is still coming is of no use
+    Page *p = f->hd.type == NGHTTP2_HEADERS ? nghttp2_session_get_stream_user_data(n, f->hd.stream_id) : NULL;
+    if (p && p->wrong && !p->done) nghttp2_submit_rst_stream(n, NGHTTP2_FLAG_NONE, p->id, NGHTTP2_NO_ERROR);
+    return 0;
+}
+static void two_last(Http *h) { nghttp2_submit_goaway(h->two, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(h->two), NGHTTP2_NO_ERROR, NULL, 0); }
+static void two_came(Http *h) {
+    Stream *s = h->s;
+    if (nghttp2_session_mem_recv2(h->two, (u8 *)s->b + s->at, s->len - s->at) < 0) s->broken = true;
+    s->at = s->len;
+}
+static void two_go(Http *h) {
+    Stream *s = h->s;
+    Th *th = s->th;
+    Str **line = &stdx_of(th)->line; // where the frames become one write
+    while (!s->broken && uv_stream_get_write_queue_size(&s->s) < 1 << 18) {
+        const u8 *b;
+        nghttp2_ssize n = 0;
+        if (*line && (*line)->rc > 1) { drop(th, STR(*line)); *line = NULL; } // the last one is still going
+        if (!*line) *line = str_new(th, "", 0);
+        (*line)->len = 0;
+        while ((*line)->len <= 1 << 16 && (n = nghttp2_session_mem_send2(h->two, &b)) > 0) *line = str_add(th, *line, (const char *)b, (size_t)n);
+        if (n < 0) s->broken = true;
+        if (!(*line)->len) break;
+        drop(th, uv_put(th, s, *line, NULL, SIZE_MAX));
+    }
+}
+static void two_end(Http *h) { nghttp2_session_del(h->two); h->two = NULL; }
+static const How two_how = {two_head, two_more, two_cut, two_last, two_came, two_go, two_end};
+static nghttp2_session_callbacks *two_calls;
+static pthread_once_t two_once = PTHREAD_ONCE_INIT;
+static void two_begin(void) {
+    nghttp2_session_callbacks_new(&two_calls);
+    nghttp2_session_callbacks_set_on_begin_headers_callback(two_calls, two_began);
+    nghttp2_session_callbacks_set_on_header_callback(two_calls, two_header);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(two_calls, two_body);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(two_calls, two_frame);
+    nghttp2_session_callbacks_set_on_stream_close_callback(two_calls, two_closed);
+    nghttp2_session_callbacks_set_send_data_callback(two_calls, two_data);
+    nghttp2_session_callbacks_set_on_frame_send_callback(two_calls, two_sent);
+}
+static int two_is(Stream *s) { // -1: too few bytes to tell
+    size_t n = s->len - s->at;
+    return memcmp(s->b + s->at, NGHTTP2_CLIENT_MAGIC, n < NGHTTP2_CLIENT_MAGIC_LEN ? n : NGHTTP2_CLIENT_MAGIC_LEN) ? 0 : n < NGHTTP2_CLIENT_MAGIC_LEN ? -1 : 1;
+}
+static void two_new(Http *h) {
+    pthread_once(&two_once, two_begin);
+    nghttp2_session_server_new(&h->two, two_calls, h);
+    h->how = &two_how;
+    h->at = MULTI;
+    nghttp2_submit_settings(h->two, NGHTTP2_FLAG_NONE, (nghttp2_settings_entry[]){{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 256}, {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20}}, 2);
+    nghttp2_session_set_local_window_size(h->two, NGHTTP2_FLAG_NONE, 0, 1 << 22);
+}
+
 // A site is what one thread makes of a socket: it takes its connections, reads the requests, and calls a function for each, in a coroutine and with $globals of its own. What
 // that writes is the answer. The others that have the same socket, threads or processes, do the same by themselves: a connection stays where it was accepted.
 typedef struct Help { Far f; struct Site *site; } Help; // another thread that does it because we asked
@@ -2519,6 +2712,11 @@ static void site_less(Th *th, Site *w) { // it ends when nobody has anything to 
 }
 // ---- a connection
 static void http_go(Th *th, Http *h), site_look(Site *w);
+static void http_free(Th *th, Http *h) {
+    if (h->how) h->how->end(h);
+    while (h->pages) page_free(th, h->pages);
+    give(th, h, sizeof *h);
+}
 static void http_end(Th *th, Http *h) {
     Site *w = h->site;
     if (h->at == OVER) return;
@@ -2527,13 +2725,14 @@ static void http_end(Th *th, Http *h) {
     w->n--;
     timer_end(h->clock);
     if (!h->up) stream_shut(h->s); // a WebSocket ends with its value
+    if (h->is_soon) { Http **at = &stdx_of(th)->soon; while (*at != h) at = &(*at)->soon; *at = h->soon; }
     drop(th, MEM(h->of));
     site_less(th, w);
 }
 static void http_shut(Stream *s) { // somebody closed it
     Http *h = s->http;
     if (s->site) site_over(s->th, s->site);
-    if (h && h->at == PAGE) s->broken = true; else if (h && !h->up) http_end(s->th, h);
+    if (h && h->busy) s->broken = true; else if (h && !h->up) http_end(s->th, h);
 }
 static void http_leave(Th *th, Http *h) { // no other request. To close at once would throw away what is still going
     Stream *s = h->s;
@@ -2547,73 +2746,131 @@ static void http_leave(Th *th, Http *h) { // no other request. To close at once 
     h->until = ph_now() + 2;
     uv_timer_start(h->clock, h->clock->timer_cb, 2000, 0);
 }
+static void http_last(Http *h) { // the next requests go to another connection
+    if (h->last) return;
+    h->last = true;
+    if (h->at == MULTI) { h->how->last(h); http_soon(h); }
+}
 static void http_late(uv_timer_t *t) {
     Http *h = t->data;
-    double left = h->at == PAGE ? h->site->wait : h->until - ph_now();
-    if (left > 0) uv_timer_start(t, http_late, ms(left), 0); else http_end(h->s->th, h);
+    double now = ph_now(), left = h->busy || (h->at == MULTI && h->pages) ? h->site->wait : h->until - now;
+    for (Page *p = h->at == MULTI ? h->pages : NULL; p; p = p->next) if (!p->task) { if (p->until <= now) h->s->broken = true; else if (p->until - now < left) left = p->until - now; }
+    if (h->at == MULTI && left <= 0 && !h->last) { http_last(h); h->until = now + (left = 2); }
+    if (left > 0 && !(h->s->broken && !h->busy)) uv_timer_start(t, http_late, ms(left), 0); else http_end(h->s->th, h);
 }
 static void http_ask(Th *th, Http *h) { // for the next request
     if (h->last) h->keep = false;
+    if (h->pages) page_free(th, h->pages);
     if (!h->keep || h->s->broken) { http_leave(th, h); return; }
-    http_begin(th, h);
+    page_new(th, h);
     h->at = ASKS;
     h->until = ph_now() + h->site->wait;
     http_go(th, h);
 }
 static void http_told(Th *th, Task *t) { // the page is ready
-    Http *h = t->x;
+    Page *p = t->x;
+    Http *h = p->h;
     Site *w = h->site;
-    h->page = NULL;
+    p->task = NULL;
+    h->busy--;
     t->seen = true;
-    if (t->failed && !h->s->broken) { // half an answer must not look like a whole one
+    bool well = !p->gone && !h->s->broken;
+    if (t->failed && well) { // half an answer must not look like a whole one
         int code = th->vm->code;
         report(th, &t->value);
         th->vm->code = code;
-        if (h->sent || h->up) h->s->broken = true;
+        if (p->sent || h->up) { well = false; if (h->at == MULTI) { p->over = true; h->how->cut(p); } else h->s->broken = true; }
         else {
-            set(th, &h->list, ARR(arr_new(th)));
-            drop(th, STR(h->out->s));
-            h->out->s = str_lit(th, "Internal Server Error\n").s;
-            arr_push(th, h->list.a, str_lit(th, "Content-Type: text/plain"));
-            h->status = 500;
+            set(th, &p->list, ARR(arr_new(th)));
+            drop(th, STR(p->out->s));
+            p->out->s = str_lit(th, "Internal Server Error\n").s;
+            arr_push(th, p->list.a, str_lit(th, "Content-Type: text/plain"));
+            p->status = 500;
         }
     }
-    if (w->eye) { atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed); atomic_store_explicit(&w->eye->spent, w->eye->spent + ph_now() - h->began, memory_order_relaxed); }
+    if (w->eye) { atomic_store_explicit(&w->eye->pages, w->eye->pages + 1, memory_order_relaxed); atomic_store_explicit(&w->eye->spent, w->eye->spent + ph_now() - p->began, memory_order_relaxed); }
     if (w->door && w->door->turn != w->turn) { w->turn = w->door->turn; w->shed = w->n / w->door->parts; }
-    if (w->shed && h->keep && h->s->at == h->s->len) { w->shed--; h->last = true; }
+    if (w->shed && h->keep && !h->last && h->s->at == h->s->len) { w->shed--; http_last(h); }
+    if (h->at == MULTI) {
+        h->until = p->until = ph_now() + w->wait;
+        if (well) drop(th, page_answer(th, p, true));
+        page_over(th, p);
+        if (p->gone || h->s->broken) page_free(th, p); // or it ends with its stream
+        if (h->s->broken && !h->busy) http_end(th, h); else http_soon(h);
+        return;
+    }
     if (h->up || h->last) h->keep = false;
-    if (!h->up && !h->s->broken) drop(th, http_answer(th, h, true));
-    http_over(th, h);
+    if (!h->up && well) drop(th, page_answer(th, p, true));
+    page_over(th, p);
     if (!uv_stream_get_write_queue_size(&h->s->s) || h->s->broken) { http_ask(th, h); return; }
     h->at = SENDS;
     h->until = ph_now() + w->wait;
 }
-static void http_go(Th *th, Http *h) { // is the request here?
-    Stream *s = h->s;
+static void page_start(Th *th, Page *p) { // its function runs
+    Http *h = p->h;
     Site *w = h->site;
-    if (!http_fed(s)) {
-        if (!s->on && uv_read_start(&s->s, uv_room, uv_came)) http_end(th, h); else s->on = true;
-        return;
-    }
-    Value r = http_request(th, s);
-    if (r.t == T_NULL) { http_leave(th, h); return; }
+    Value r = page_request(th, p);
+    page_out(th, p);
     Box *own = take(th, sizeof *own);
     *own = (Box){0, copy(th->globals == w->globals ? th->state[0] : w->globals->v)};
-    Task *t = h->page = co_call(th, w->fn.f, 1, &r, own, h->out);
+    Task *t = p->task = co_call(th, w->fn.f, 1, &r, own, p->out);
     drop(th, r);
-    t->tell = http_told; t->x = h;
-    h->at = PAGE;
-    h->began = ph_now();
+    t->tell = http_told; t->x = p;
+    h->busy++;
+    p->began = ph_now();
     *th->last = t;
     th->last = &t->next;
     if (w->tick && !uv_is_active((uv_handle_t *)w->tick)) site_look(w);
+}
+static void many_ready(Page *p, bool all) { // a request is here, or what came is enough to refuse it
+    Th *th = p->h->s->th;
+    p->done = all;
+    if (!p->wrong) { page_start(th, p); return; }
+    page_out(th, p);
+    p->status = p->wrong;
+    many_answer(th, p, true, false);
+    page_over(th, p);
+}
+static void http_go(Th *th, Http *h) { // is the request here?
+    Stream *s = h->s;
+    int two = h->fresh && s->at < s->len ? two_is(s) : 0;
+    if (h->fresh && two >= 0 && s->at < s->len) h->fresh = false;
+    if (two > 0) { page_free(th, h->pages); two_new(h); }
+    if (two > 0 || (two < 0 && !s->eof) || !one_fed(h)) {
+        if (!s->on && !s->eof && uv_read_start(&s->s, uv_room, uv_came)) { http_end(th, h); return; }
+        s->on = !s->eof;
+        if (two > 0) http_came(s);
+        return;
+    }
+    Page *p = h->pages;
+    if (p->wrong) {
+        char b[200], t[48];
+        snprintf(b, sizeof b, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", p->wrong, http_reason(t, p->wrong));
+        uv_text(s, b);
+    }
+    if (p->wrong || !p->done) { h->keep = false; http_leave(th, h); return; }
+    h->at = PAGE;
+    page_start(th, p);
 }
 static void http_came(Stream *s) { // something came, or has gone
     Http *h = s->http;
     if (!h) return;
     if (h->at == ASKS) http_go(s->th, h);
+    else if (h->at == MULTI) {
+        if (s->at < s->len) h->how->came(h);
+        if (s->eof) http_last(h); // it asks nothing more, but may still read
+        if (s->broken && !h->busy) http_end(s->th, h); else http_soon(h);
+    }
     else if (h->at == SENDS && (s->broken || !uv_stream_get_write_queue_size(&s->s))) http_ask(s->th, h);
     else if (h->at == LEAVES) { s->at = s->len; if (s->eof || s->broken) http_end(s->th, h); }
+}
+static void http_send(Th *th) { // what http_soon has put aside
+    struct Stdx *x = stdx_of(th);
+    for (Http *h; (h = x->soon);) {
+        x->soon = h->soon; h->is_soon = false;
+        h->how->go(h);
+        if (h->s->broken && !h->busy) http_end(th, h); else if (h->last && !h->pages) http_leave(th, h);
+    }
 }
 
 // ---- its socket
@@ -2626,10 +2883,10 @@ static void site_came(Th *th, Site *w, Value c) {
     }
     Stream *s = THING(c);
     Http *h = s->http = take(th, sizeof *h);
-    *h = (Http){.s = s, .of = c.m, .site = w, .next = w->all, .in = &w->all, .most = w->most, .keep = true, .clock = timer_new(th, h)};
+    *h = (Http){.s = s, .of = c.m, .site = w, .next = w->all, .in = &w->all, .most = w->most, .fresh = true, .keep = true, .clock = timer_new(th, h)};
     if (h->next) h->next->in = &h->next;
     w->all = h; w->n++;
-    llhttp_init(&h->p, HTTP_REQUEST, &http_calls);
+    llhttp_init(&h->p, HTTP_REQUEST, &one_calls);
     s->timeout = w->wait;
     uv_timer_start(h->clock, http_late, ms(w->wait), 0);
     http_ask(th, h);
@@ -2641,9 +2898,10 @@ static void site_over(Th *th, Site *w) { // no other connection comes: those tha
     w->needs++;
     for (Http *h = w->all, *next; h; h = next) {
         next = h->next;
-        h->last = true;
         if (w->now) h->s->broken = true;
-        if (w->now && h->page) task_cancel(th, h->page); else if (w->now || (h->at == ASKS && !h->size)) http_end(th, h);
+        for (Page *p = w->now ? h->pages : NULL; p; p = p->next) if (p->task) task_cancel(th, p->task);
+        http_last(h);
+        if ((w->now && !h->busy) || (h->at == ASKS && !h->pages->size)) http_end(th, h);
     }
     w->needs--;
     site_less(th, w);
@@ -2771,36 +3029,36 @@ STD(_http_load) { // $socket: how many threads take its connections, the pages t
     arr_push(th, r, INT(a.threads)); arr_push(th, r, INT(a.pages)); arr_push(th, r, FLT(a.busy)); arr_push(th, r, FLT(a.at));
     return ARR(r);
 }
-#define PAGE(no) Http *h = page_of(th->out); if (!h) return no
+#define PAGE(no) Page *p = page_of(th->out); if (!p) return no
 STD(header) { // $header, $replace, $response_code
     PAGE(NIL);
     Str *s = v->s;
-    if (h->sent) { io_wrong(th, 0, "Cannot modify header information - headers already sent"); return NIL; }
+    if (p->sent) { io_wrong(th, 0, "Cannot modify header information - headers already sent"); return NIL; }
     if (strpbrk(s->s, "\r\n") || strlen(s->s) < s->len) { io_wrong(th, 0, "Header may not contain more than a single header, new line detected"); return NIL; }
-    if (!cmp_text(s->s, s->len < 5 ? s->len : 5, "HTTP/", 5, true)) { const char *sp = strchr(s->s, ' '); if (sp && atoi(sp) >= 100 && atoi(sp) < 1000) h->status = atoi(sp); return NIL; }
+    if (!cmp_text(s->s, s->len < 5 ? s->len : 5, "HTTP/", 5, true)) { const char *sp = strchr(s->s, ' '); if (sp && atoi(sp) >= 100 && atoi(sp) < 1000) p->status = atoi(sp); return NIL; }
     const char *c = strchr(s->s, ':');
     if (c && c == s->s + strcspn(s->s, " \t:")) {
         char name[100];
         snprintf(name, sizeof name, "%.*s", (int)(c - s->s), s->s);
         Arr *a = arr_new(th);
-        EACH(h->list.a, i, x) if (!v[1].i || !is_header(x->s, name)) arr_push(th, a, copy(*x));
+        EACH(p->list.a, i, x) if (!v[1].i || !is_header(x->s, name)) arr_push(th, a, copy(*x));
         arr_push(th, a, copy(*v));
-        set(th, &h->list, ARR(a));
-        if (is_header(s, "location") && h->status != 201 && h->status / 100 != 3) h->status = 302;
+        set(th, &p->list, ARR(a));
+        if (is_header(s, "location") && p->status != 201 && p->status / 100 != 3) p->status = 302;
     }
-    if (v[2].i >= 100 && v[2].i < 1000) h->status = v[2].i;
+    if (v[2].i >= 100 && v[2].i < 1000) p->status = v[2].i;
     return NIL;
 }
 STD(header_remove) {
     PAGE(NIL);
     Arr *a = arr_new(th);
-    if (v->t == T_STR) EACH(h->list.a, i, x) if (!is_header(x->s, v->s->s)) arr_push(th, a, copy(*x));
-    set(th, &h->list, ARR(a));
+    if (v->t == T_STR) EACH(p->list.a, i, x) if (!is_header(x->s, v->s->s)) arr_push(th, a, copy(*x));
+    set(th, &p->list, ARR(a));
     return NIL;
 }
-STD(headers_list) { PAGE(ARR(arr_new(th))); return copy(h->list); }
-STD(headers_sent) { PAGE(NO); return BOOL(h->sent); }
-STD(http_response_code) { PAGE(NO); i64 was = h->status; if (v->i >= 100 && v->i < 1000) h->status = v->i; return INT(was); }
+STD(headers_list) { PAGE(ARR(arr_new(th))); return copy(p->list); }
+STD(headers_sent) { PAGE(NO); return BOOL(p->sent); }
+STD(http_response_code) { PAGE(NO); i64 was = p->status; if (v->i >= 100 && v->i < 1000) p->status = v->i; return INT(was); }
 
 // ---- WebSocket, of a server and of a client: websocket(), in the table
 
@@ -2895,13 +3153,14 @@ static Value ws_key(Th *th, Str *key) { // what a server answers to it
 STD(_ws_key) { return ws_key(th, v->s); }
 STD(_ws_open) { STREAM(s, 0); return ws_new(th, *v, true); }
 STD(_ws_accept) { // $request: the one of this coroutine becomes a WebSocket. If it does not ask for that, it ends here
-    Http *h = page_of(th->out);
+    Page *p = page_of(th->out);
+    Http *h = p ? p->h : NULL;
     Value *heads = arr_get(v->a, "headers"), *up = heads ? arr_get(heads->a, "upgrade") : NULL, *key = heads ? arr_get(heads->a, "sec-websocket-key") : NULL;
-    if (!h || h->up || h->sent) RAISE("Error", "websocket(): there is no request that can become one");
-    if (!up || !key || cmp_text(up->s->s, up->s->len, "websocket", 9, true)) { h->status = 426; arr_push(th, writable(th, &h->list), str_lit(th, "Upgrade: websocket")); RAISE("Exit", "not a WebSocket"); }
+    if (!h || h->up || p->sent) RAISE("Error", "websocket(): there is no request that can become one");
+    if (!up || !key || cmp_text(up->s->s, up->s->len, "websocket", 9, true)) { p->status = 426; arr_push(th, writable(th, &p->list), str_lit(th, "Upgrade: websocket")); RAISE("Exit", "not a WebSocket"); }
     Value k = ws_key(th, key->s);
     Str *r = str_puts(th, str_puts(th, str_lit(th, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ").s, k.s->s), "\r\n");
-    EACH(h->list.a, i, x) r = str_puts(th, str_add(th, r, x->s->s, x->s->len), "\r\n");
+    EACH(p->list.a, i, x) r = str_puts(th, str_add(th, r, x->s->s, x->s->len), "\r\n");
     r = str_puts(th, r, "\r\n");
     drop(th, k);
     drop(th, uv_put(th, h->s, r, NULL, SIZE_MAX));
@@ -3771,7 +4030,7 @@ static const StdConst stdx_consts[] = {
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
     K(CURLOPT_RETURNTRANSFER, 19913), K(CURLOPT_BINARYTRANSFER, 19914), K(CURLOPT_SAFE_UPLOAD, -1), K(ZLIB_ENCODING_RAW, -15), K(ZLIB_ENCODING_GZIP, 31), K(ZLIB_ENCODING_DEFLATE, 15), K(FORCE_GZIP, 31), K(FORCE_DEFLATE, 15), // the other CURLOPT_: see std_const()
-#define C(name) K(name, name)
+#define C(name) {#name, INT(name), NULL}
     C(CURLFOLLOW_ALL), C(CURLFOLLOW_OBEYCODE), C(CURLFOLLOW_FIRSTONLY), C(CURLE_ABORTED_BY_CALLBACK), C(CURLE_BAD_CALLING_ORDER), C(CURLE_BAD_CONTENT_ENCODING), C(CURLE_BAD_DOWNLOAD_RESUME), C(CURLE_BAD_FUNCTION_ARGUMENT),
     C(CURLE_BAD_PASSWORD_ENTERED), C(CURLE_COULDNT_CONNECT), C(CURLE_COULDNT_RESOLVE_HOST), C(CURLE_COULDNT_RESOLVE_PROXY), C(CURLE_FAILED_INIT), C(CURLE_FILE_COULDNT_READ_FILE), C(CURLE_FTP_ACCESS_DENIED),
     C(CURLE_FTP_BAD_DOWNLOAD_RESUME), C(CURLE_FTP_CANT_GET_HOST), C(CURLE_FTP_CANT_RECONNECT), C(CURLE_FTP_COULDNT_GET_SIZE), C(CURLE_FTP_COULDNT_RETR_FILE), C(CURLE_FTP_COULDNT_SET_ASCII), C(CURLE_FTP_COULDNT_SET_BINARY),
@@ -3980,7 +4239,7 @@ static const Std stdx_fns[] = {
     {"!headers_sent(): bool", f_headers_sent}, {"!http_response_code(int $response_code = 0): int|false", f_http_response_code},
     // $where: a port, an address, a socket that listens, or a connection. If a parent gave us a socket that is the one, whatever the address: the program works alone and under it
     PH(fn http_serve($where, $fn, $options = []) {
-        $s = $where; $why = null; $ssl = $options.ssl ?? null; if ($ssl) $ssl = ["alpn_protocols": "http/1.1", ...$ssl];
+        $s = $where; $why = null; $ssl = $options.ssl ?? null; if ($ssl) $ssl = ["alpn_protocols": "h2,http/1.1", ...$ssl];
         if (!is_object($where)) {
             if (($n = getenv("OOTH_LISTEN_HANDLE")) !== false) { putenv("OOTH_LISTEN_HANDLE"); $where = "php://handle/$n"; $s = fopen($where, "r+"); }
             else if (getenv("LISTEN_FDS") && in_array(getenv("LISTEN_PID"), [false, (string)getmypid()])) { putenv("LISTEN_FDS"); $where = "php://fd/3"; $s = fopen($where, "r+"); }

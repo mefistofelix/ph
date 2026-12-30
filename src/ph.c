@@ -980,7 +980,7 @@ API int ph_concat(Th *th, Value *a, Value *b, Value *c) {
 }
 static void flush(Th *th) { Str *s = th->screen->s; fwrite(s->s, 1, s->len, stdout); s->len = 0; }
 static void finish(Th *th) { flush(th); fflush(stdout); }
-static struct Http *page_of(Echo *o) { for (; o; o = o->up) if (o->page) return o->page; return NULL; }
+static struct Page *page_of(Echo *o) { for (; o; o = o->up) if (o->page) return o->page; return NULL; }
 static Echo *out_new(Th *th, Echo *up) { Echo *o = take(th, (sizeof *o + 15) & ~(size_t)15); *o = (Echo){1, str_new(th, "", 0), up}; return o; }
 static void out_drop(Th *th, Echo *o) { // a buffer left open goes in the one before it
     for (Echo *up; !--o->rc; o = up) {
@@ -1847,7 +1847,7 @@ static void co_over(Th *th) { // the code of the one that runs has ended
     put_away(th);
     if (th->nunused < 1024 && t->top - t->stack == 64) { t->stack->i = (intptr_t)th->unused; th->unused = t->stack; th->nunused++; } else unmem(th, t->stack);
     t->stack = NULL; th->stack = th->top = NULL;
-    struct Http *page = failed && error_is(&v, "Exit") ? page_of(t->out) : NULL;
+    struct Page *page = failed && error_is(&v, "Exit") ? page_of(t->out) : NULL;
     if (page) { // in a request exit ends only that, also from a coroutine of it
         Task *up = parent(th, t);
         if (up && !up->over && page_of(up->out) == page) hurt(th, up, copy(v));

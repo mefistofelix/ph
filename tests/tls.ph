@@ -31,7 +31,7 @@ $t = runco http_serve($s, fn($r) { switch ($r.path) {
 } }, ["ssl": [...$pem, "SNI_server_certs": ["*.second.it": $two]]]);
 $get = fn($path, $more = []) => file_get_contents("https://$at$path", false, ["ssl": $mine.ssl, "http": $more]);
 echo $get("/"), "\n", strlen($get("/big")), "\n", $get("/pieces"), "\n", $get("/", ["method": "POST", "content": str_repeat("a", 100000)]), "\n", file_get_contents("https://localhost:$port/", false, $mine), "\n";
-$c = curl_init("https://$at/"); curl_setopt_array($c, [CURLOPT_RETURNTRANSFER: true, CURLOPT_CAINFO: $one]); echo curl_exec($c), ", ", curl_exec($c), ", connections: ", curl_getinfo($c, CURLINFO_NUM_CONNECTS), "\n"; unset($c);
+$c = curl_init("https://$at/"); curl_setopt_array($c, [CURLOPT_RETURNTRANSFER: true, CURLOPT_CAINFO: $one]); echo curl_exec($c), ", ", curl_exec($c), ", connections: ", curl_getinfo($c, CURLINFO_NUM_CONNECTS), ", ", curl_getinfo($c, CURLINFO_HTTP_VERSION) === CURL_HTTP_VERSION_2 ? "HTTP/2" : "?", "\n"; unset($c);
 $w = websocket("wss://$at/ws", [], $mine); $w.send("hello"); echo $w.recv(), " "; $w.send(str_repeat("a", 200000)); echo strlen($w.recv()), "\n"; $w.close();
 foreach (["a.second.it", "second.it", "localhost"] as $n) { $c = stream_socket_client("tls://$at", ref $no, ref $why, 5.0, 4, ["ssl": ["peer_name": $n, "cafile": $n === "localhost" ? $one : $two]]); echo $n, ": ", $c ? stream_get_meta_data($c).crypto.alpn_protocol ?? "ok" : $say($why), "\n"; }
 $c = stream_socket_client("tls://$at", ref $no, ref $why, 5.0, 4, ["ssl": ["alpn_protocols": "h9,http/1.1", ...$mine.ssl]]); echo stream_get_meta_data($c).crypto.alpn_protocol, "\n"; fclose($c);

@@ -1,0 +1,27 @@
+200 {"method":"GET","path":"/a b","query":{"x":"1","y":["2"]},"uri":"/a%20b?x=1&y[]=2","headers":[],"cookies":[],"post":[],"files":[],"body":"","scheme":"http","protocol":"HTTP/2.0"}
+200 {"method":"POST","path":"/form","query":[],"uri":"/form","headers":{"cookie":"q=1; r=2","x-mine":"1, 2","content-length":"9","content-type":"application/x-www-form-urlencoded"},"cookies":{"q":"1","r":"2"},"post":{"a":"1","b":["2"]},"files":[],"body":"a=1&b[]=2","scheme":"http","protocol":"HTTP/2.0"}
+200 {"method":"PUT","path":"/put","query":[],"uri":"/put","headers":{"content-length":"20","content-type":"application/x-www-form-urlencoded"},"cookies":[],"post":{"xxxxxxxxxxxxxxxxxxxx":""},"files":[],"body":"xxxxxxxxxxxxxxxxxxxx","scheme":"http","protocol":"HTTP/2.0"}
+200 piece 1;piece 2;piece 3;
+204 
+tests/http2.ph:9: Error: at once
+500 Internal Server Error
+
+tests/http2.ph:8: Error: half way
+200 HTTP/2 stream reset by server (error 0x2 INTERNAL_ERROR)
+200 
+413 
+0 Failed sending data to the peer
+200 HTTP/2 200 
+x-one: 1
+x-one: 2
+content-type: text/plain;charset=UTF-8
+set-cookie: a=b
+date
+content-length: 3
+
+set
+the same
+100 pages at once
+200 it went away
+200 last
+over

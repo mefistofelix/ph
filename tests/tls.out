@@ -24,7 +24,7 @@ https GET 0
 piece 1;piece 2;piece 3;
 https POST 100000
 https GET 0
-https GET 0, https GET 0, connections: 0
+https GET 0, https GET 0, connections: 0, HTTP/2
 HELLO 200000
 a.second.it: ok
 second.it: SSL: self signed certificate
