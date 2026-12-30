@@ -6,9 +6,9 @@ static PhFd fd_new(void) { return CreateEventA(0, 0, 0, 0); }
 static void fd_ring(PhFd f) { SetEvent(f); }
 static void fd_read(PhFd f) {}
 #else
-static int ends[2];
-static PhFd fd_new(void) { (void)!pipe(ends); return ends[0]; }
-static void fd_ring(PhFd f) { (void)!write(ends[1], "x", 1); }
+static int pair[2];
+static PhFd fd_new(void) { (void)!pipe(pair); return pair[0]; }
+static void fd_ring(PhFd f) { (void)!write(pair[1], "x", 1); }
 static void fd_read(PhFd f) { char c; (void)!read(f, &c, 1); }
 #endif
 static void nap(int ms) { nanosleep(&(struct timespec){.tv_nsec = ms * 1000000}, NULL); }

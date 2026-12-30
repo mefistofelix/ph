@@ -20,6 +20,7 @@ OPS(X, XK)
 
 #else
 
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -31,7 +32,6 @@ OPS(X, XK)
 #include <time.h>
 #ifdef PH_X
 #include <ctype.h>
-#include <errno.h>
 #include <signal.h>
 #include <uv.h> // here, before our names: Windows has a type INT
 #undef ECHO // and the terminals of Linux this

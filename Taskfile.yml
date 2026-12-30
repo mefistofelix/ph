@@ -98,7 +98,7 @@ tasks:
           URL: https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz
           THEN: >-
             cp deps/pcre2/src/pcre2.h.generic deps/pcre2/src/pcre2.h && cp deps/pcre2/src/pcre2_chartables.c.dist deps/pcre2/src/pcre2_chartables.c
-            && rm deps/pcre2/src/pcre2_dftables.c deps/pcre2/src/pcre2_fuzzsupport.c deps/pcre2/src/pcre2_jit_test.c
+            && rm -f deps/pcre2/src/pcre2_dftables.c deps/pcre2/src/pcre2_fuzzsupport.c deps/pcre2/src/pcre2_jit_test.c
           OPTIONS: >-
             -Ideps/pcre2/src -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -DPCRE2_EXPORT= -DHAVE_MEMMOVE=1 -DSUPPORT_PCRE2_8=1 -DSUPPORT_UNICODE=1 -DSUPPORT_JIT=1
             -DHEAP_LIMIT=20000000 -DLINK_SIZE=2 -DMATCH_LIMIT=10000000 -DMATCH_LIMIT_DEPTH=10000000 -DMAX_NAME_COUNT=10000 -DMAX_NAME_SIZE=128
@@ -175,8 +175,9 @@ tasks:
           NAME: aws-lc
           URL: https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.48.0.crate
           HOW: -do 1 # hx does not know that it is a tar.gz
+          TO: deps/aws-lc.tar.gz
           THEN: >-
-            mv deps/aws-lc deps/aws-lc.tar.gz && "{{.HX}}" -delpathseg 1 deps/aws-lc.tar.gz deps/aws-lc > /dev/null && rm deps/aws-lc.tar.gz && for f in deps/aws-lc/builder/cc_builder/*_*.rs; do {
+            "{{.HX}}" -delpathseg 1 deps/aws-lc.tar.gz deps/aws-lc > /dev/null && for f in deps/aws-lc/builder/cc_builder/*_*.rs; do {
             cat deps/aws-lc/builder/cc_builder/universal.rs $f | while read -r l; do l=${l#\"}; l=${l%\",}; case $l in *jitterentropy* | */test/*) ;; *.asm) l=${l##*/}; echo build/nasm/${l%.asm}.obj ;; *.[cS]) echo deps/aws-lc/aws-lc/$l ;; esac; done;
             for s in deps/aws-lc/aws-lc/ssl/*.c*; do case $s in *_test*) ;; *) echo deps/aws-lc/aws-lc/ssl/${s##*[/\\]} ;; esac; done; } > ${f%.rs}.txt; done
           FIRST: >-
@@ -193,7 +194,7 @@ tasks:
     deps: [zig, hx]
     status: ['test -f "{{.NASM}}"']
     cmds:
-      - test -d deps/nasm || "{{.HX}}" -delpathseg 1 https://www.nasm.us/pub/nasm/releasebuilds/{{.NASM_VERSION}}/nasm-{{.NASM_VERSION}}.tar.xz deps/nasm > /dev/null
+      - '"{{.HX}}" -delpathseg 1 https://www.nasm.us/pub/nasm/releasebuilds/{{.NASM_VERSION}}/nasm-{{.NASM_VERSION}}.tar.xz deps/nasm > /dev/null'
       - >-
         "{{.ZIG}}" cc -O1 -s -w -fno-sanitize=all -include time.h -Dinline=__inline__ -D_GNU_SOURCE -D_FORTIFY_SOURCE=0 -DHAVE_INTTYPES_H -DHAVE_SNPRINTF -DHAVE_VSNPRINTF -DHAVE_STRNLEN -DHAVE_FCNTL_H -DHAVE_SYS_STAT_H
         {{if ne OS "darwin"}}-DHAVE_MEMPCPY{{end}} {{range splitList " " ". include x86 asm disasm output zlib"}}-Ideps/nasm/{{.}} {{end}}{{range splitList " " "asm common macros nasmlib output stdlib x86 zlib"}}deps/nasm/{{.}}/*.c {{end}}
@@ -220,7 +221,7 @@ tasks:
           URL: https://curl.se/download/curl-8.22.0.tar.gz
           # on macOS it asks for the proxies, and forgets them, so that the system sees to IPv4 addresses in networks without IPv4. zig does not have the headers for that
           THEN: >-
-            rm deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
+            rm -f deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir -p deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
             '#define SCDynamicStoreCopyProxies(x) 0' '#define CFRelease(x)' > deps/curl/lib/SystemConfiguration/SCDynamicStoreCopySpecific.h
           OPTIONS: >-
             -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/aws-lc/aws-lc/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
@@ -232,15 +233,14 @@ tasks:
             }}-DHAVE_{{.}}=1 {{end}}{{if contains "macos" .TARGET}}-DHAVE_POSIX_STRERROR_R=1 -DHAVE_MACH_ABSOLUTE_TIME=1 -DHAVE_SYS_SOCKIO_H=1{{else}}-DHAVE_ACCEPT4=1 -DHAVE_EVENTFD=1 -DHAVE_SYS_EVENTFD_H=1 -DHAVE_PIPE2=1
             -DHAVE_SENDMMSG=1 -DHAVE_LINUX_TCP_H=1 -DHAVE_MEMRCHR=1 {{if contains "musl" .TARGET}}-DHAVE_POSIX_STRERROR_R=1{{else}}-DHAVE_GLIBC_STRERROR_R=1{{end}}{{end}}{{end}}
 
-  lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files, FIRST what a target needs of its own
+  lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files, and may do it again, FIRST what a target needs of its own
     internal: true
     label: '{{.NAME}} for {{.TARGET}}'
     deps: [zig, hx]
     status: ['test -s {{.B}}/{{.NAME}}.a']
     cmds:
-      - >-
-        test -d deps/{{.NAME}} || { "{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" deps/{{.NAME}} > /dev/null
-        && {{.THEN | default "true"}}; } || { rm -rf deps/{{.NAME}}; false; }
+      - '"{{.HX}}" {{.HOW | default "-delpathseg 1"}} "{{.URL}}" {{.TO | default (print "deps/" .NAME)}} > /dev/null' # hx knows what it has already taken
+      - '{{.THEN | default "true"}}'
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - '{{.FIRST | default "true"}}'
       - '"{{.ZIG}}" build-lib -target {{.TARGET}} -O ReleaseFast -lc -femit-bin={{.B}}/{{.NAME}}.a -cflags -w -fno-sanitize=all {{.OPTIONS}} -- {{.FILES}}'
@@ -258,9 +258,9 @@ tasks:
     run: once
     deps: [hx, source]
     vars: {NAME: 'zig-{{.CPU}}-{{.SYSTEM}}-{{.ZIG_VERSION}}'}
-    status: ['test -f "{{.ZIG}}"']
     cmds:
-      - '"{{.HX}}" -delpathseg 1 "https://ziglang.org/download/{{.ZIG_VERSION}}/{{.NAME}}.{{if eq OS "windows"}}zip{{else}}tar.xz{{end}}" "tools/{{.NAME}}" > /dev/null'
+      - if: '{{hasPrefix "tools/" .ZIG}}' # or it is one of the computer
+        cmd: '"{{.HX}}" -delpathseg 1 "https://ziglang.org/download/{{.ZIG_VERSION}}/{{.NAME}}.{{if eq OS "windows"}}zip{{else}}tar.xz{{end}}" "tools/{{.NAME}}" > /dev/null && chmod +x "{{.ZIG}}"' # hx does not keep it
 
   hx: # takes and unpacks everything else
     internal: true
@@ -269,7 +269,7 @@ tasks:
     status: ['test -f "{{.HX}}"']
     cmds:
       - mkdir -p tools
-      - curl -fsSL {{.URL}} -o "{{.HX}}.new" || wget -qO "{{.HX}}.new" {{.URL}} # task has no way of its own
+      - curl -fsSL --retry 3 {{.URL}} -o "{{.HX}}.new" || wget -qO "{{.HX}}.new" {{.URL}} # task has no way of its own
       - echo "{{.HX_SHA256}}  {{.HX}}.new" | sha256sum -c
       - chmod +x "{{.HX}}.new" && mv "{{.HX}}.new" "{{.HX}}"
 
