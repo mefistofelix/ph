@@ -220,6 +220,8 @@ enum { E_INDEX, E_FOREACH };
 #define HELPERS(H) \
     H(void, ph_free, (Th *, Value)) \
     H(void, ph_up, (u32 *)) \
+    H(void, ph_less, (u32 *)) \
+    H(bool, ph_many, (u32 *)) \
     H(bool, ph_down, (u32 *)) \
     H(bool, ph_truth, (Value *)) \
     H(int, ph_arith, (Th *, Ins *, Value *, Value *, Value *, int)) \
@@ -257,15 +259,31 @@ INL int arith(Th *th, Ins *pc, Value *a, Value *b, Value *c, int op) {
     return ph_arith(th, pc, a, b, c, op);
 }
 // A count with the first bit set belongs to a value that other threads have too: it is atomic, and nobody writes in that value any more, since it is
-// never 1. With the first two the value is of the program, a constant: it lasts as long, and nobody counts it.
-enum : u32 { SHARED = 1u << 31, FOREVER = 3u << 30, KEPT = 7u << 29 }; // KEPT: it is never freed, not even at the end
+// never 1. With the second one the value is of the program, a constant: it lasts as long, and nobody counts it.
+enum : u32 { FOREVER = 1u << 30, KEPT = 3u << 29, SHARED = 1u << 31 }; // KEPT: it is never freed, not even at the end
 #if __has_feature(thread_sanitizer) // it wants to be told that others may be changing it. The first bits, that tell what to do, stay
 #define COUNT(rc) __atomic_load_n(&(rc), __ATOMIC_RELAXED)
 #else
 #define COUNT(rc) (rc)
 #endif
-INL void rc_up(u32 *rc) { u32 n = COUNT(*rc); if (LIKELY(!(n & SHARED))) *rc = n + 1; else if (n < FOREVER) ph_up(rc); }
-INL bool rc_down(u32 *rc) { u32 n = COUNT(*rc); if (LIKELY(!(n & SHARED))) { *rc = n - 1; return n == 1; } return n < FOREVER && ph_down(rc); } // was it the last?
+INL bool rc_ever(u32 n) { return n >= FOREVER && n < SHARED; }
+INL void rc_add(u32 *rc, u32 k) { u32 n = COUNT(*rc); if (LIKELY(n < FOREVER)) *rc = n + k; else if (n & SHARED) __atomic_fetch_add(rc, k, __ATOMIC_RELAXED); } // k: what it takes away is not the last
+#ifdef PH_IR // the optimizer knows these: what is added or taken away waits until somebody has to see it, see ir_count
+INL void rc_up(u32 *rc) { ph_up(rc); }
+INL bool rc_down(u32 *rc) { // was it the last?
+    if (LIKELY(ph_many(rc))) { ph_less(rc); return false; }
+    if (COUNT(*rc) == 1) { *rc = 0; return true; }
+    return ph_down(rc);
+}
+#else
+INL void rc_up(u32 *rc) { rc_add(rc, 1); }
+INL bool rc_down(u32 *rc) {
+    u32 n = COUNT(*rc);
+    if (LIKELY(n - 2 < FOREVER - 2)) { *rc = n - 1; return false; }
+    if (n == 1) { *rc = 0; return true; }
+    return n & SHARED && __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == SHARED;
+}
+#endif
 INL Value copy(Value v) { if (v.t >= T_STR) rc_up(v.rc); return v; }
 INL Value share(Value *p) { i64 i = p->i; u32 t = p->t; if (t >= T_STR) rc_up((u32 *)i); return (Value){.i = i, .t = t}; } // copy(*p), without reading x
 // t and x are never read together: a wide load right after the narrow store of t would stall the CPU.
@@ -276,7 +294,7 @@ INL void dispose(Th *th, u32 *rc, u32 t) { // the same, where records often end
     Arr *a = (Arr *)rc;
     Mem *m = (Mem *)rc;
     size_t size = 0;
-    if (t == T_ARR && !*rc && !a->h && a->v == FIRST(a) && (!a->names || (COUNT(a->names->rc) > 1 && COUNT(a->names->rc) < SHARED) || COUNT(a->names->rc) >= FOREVER)) {
+    if (t == T_ARR && !*rc && !a->h && a->v == FIRST(a) && (!a->names || (COUNT(a->names->rc) > 1 && COUNT(a->names->rc) < SHARED))) {
         _Pragma("clang loop unroll(disable) vectorize(disable)")
         for (u32 i = 0; i < a->n; i++) release(th, a->v[i].rc, a->v[i].t);
         if (a->names) rc_down(&a->names->rc);

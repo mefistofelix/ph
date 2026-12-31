@@ -135,8 +135,10 @@ static void unname(Th *th, Names *k) {
     for (u32 i = 0; i < k->n; i++) drop(th, STR(k->k[i]));
     (k->rc ? give_all : give)(th, k, sizeof *k);
 }
-API void ph_up(u32 *rc) { __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED); }
-API bool ph_down(u32 *rc) { return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == SHARED; }
+API void ph_up(u32 *rc) { rc_up(rc); }
+API void ph_less(u32 *rc) { rc_add(rc, -1u); }
+API bool ph_many(u32 *rc) { return COUNT(*rc) - 2 < SHARED - 2; } // it cannot be the last one
+API bool ph_down(u32 *rc) { return rc_down(rc); }
 API void ph_free(Th *th, Value v) {
     Give *back = *v.rc ? give_all : give;
     if (v.t == T_STR) { back(th, v.s, STR_SIZE(v.s->cap)); return; }
@@ -397,7 +399,7 @@ static Arr *arr_new(Th *th) { return arr_make(th, 4); }
 static void arr_name(Th *th, Arr *a, Str *s) {
     Names *k = a->names;
     u32 n = a->n;
-    if (!k || (n < k->n && !str_eq(k->k[n], s)) || (n == k->n && COUNT(k->rc) >= SHARED)) { // others read it: it does not get longer
+    if (!k || (n < k->n && !str_eq(k->k[n], s)) || (n == k->n && COUNT(k->rc) >= FOREVER)) { // others read it: it does not get longer
         Names **last = th->names + (str_hash(s) + (n ? str_hash(k->k[n - 1]) * 31 : 0)) % 64, *o = *last;
         bool same = o && o->n > n && str_eq(o->k[n], s);
         for (u32 i = 0; i < n && same; i++) same = o->k[i] == k->k[i];
@@ -1118,7 +1120,7 @@ API int ph_echo(Th *th, Value *c) {
 }
 // The key found takes the address of the one used to look for it, so that next time named() finds it at once.
 static void adopt(Th *th, Arr *a, Value *v, Str *s) {
-    if (!v || !s || COUNT(s->rc) == 1 || COUNT(s->rc) == KEPT || COUNT(a->rc) >= SHARED || (a->names && COUNT(a->names->rc) >= SHARED)) return;
+    if (!v || !s || COUNT(s->rc) == 1 || COUNT(s->rc) == KEPT || COUNT(a->rc) >= FOREVER || (a->names && COUNT(a->names->rc) >= FOREVER)) return;
     Str **k = a->names ? a->names->k + (v - a->v) : &((Entry *)v)->k;
     if (*k == s) return;
     rc_up(&s->rc);
@@ -2382,7 +2384,7 @@ static const char *cross_in(Th *th, u8 *p, Ctype *t) { // the values in a layout
     return no;
 }
 static const char *cross(Th *th, Value *v) { // other threads will have it too, with what it holds. Or what cannot leave this one
-    if (v->t < T_STR || COUNT(*v->rc) >= SHARED) return NULL;
+    if (v->t < T_STR || COUNT(*v->rc) >= FOREVER) return NULL;
     const char *no = NULL;
     if (v->t == T_FN) {
         if (v->f->fn == th->vm->task || v->f->fn == th->vm->done) return "a task";
@@ -2392,7 +2394,7 @@ static const char *cross(Th *th, Value *v) { // other threads will have it too, 
         if (!v->m->type->end && !(no = cross_in(th, v->m->data, v->m->type->ct))) no = cross(th, &v->m->extra);
     } else if (v->t == T_ARR) {
         Names *k = v->a->names;
-        if (k && COUNT(k->rc) < SHARED) { for (u32 i = 0; i < k->n; i++) cross(th, &STR(k->k[i])); k->rc |= SHARED; }
+        if (k && COUNT(k->rc) < FOREVER) { for (u32 i = 0; i < k->n; i++) cross(th, &STR(k->k[i])); k->rc |= SHARED; }
         for (u32 i = 0; i < v->a->n && !no; i++) {
             if (v->a->h && ENTRY(v->a)[i].k) cross(th, &STR(ENTRY(v->a)[i].k));
             no = cross(th, v->a->h ? &ENTRY(v->a)[i].v : v->a->v + i);
@@ -2702,7 +2704,7 @@ static Value *std_get(Th *th, const char *name); // of the library, or NULL
 // place that has them, so that they can be released like anything else.
 static void fix(Value *v, bool end);
 static void fix_names(Names *k, bool end) {
-    if (end != (k->rc >= FOREVER)) { k->rc += end; return; }
+    if (end != rc_ever(k->rc)) { k->rc += end; return; }
     k->rc = end ? 1 : FOREVER;
     for (u32 i = 0; i < k->n; i++) fix(&STR(k->k[i]), end);
 }
@@ -2711,8 +2713,8 @@ static void fix_in(Arr *a, bool end) {
     EACH(a, i, x) { if (a->h) { Value k = key_at(a, i); fix(&k, end); } fix(x, end); }
 }
 static void fix(Value *v, bool end) {
-    if (v->t < T_STR || COUNT(*v->rc) >= KEPT) return;
-    if (end != (COUNT(*v->rc) >= FOREVER)) { *v->rc += end; return; }
+    if (v->t < T_STR || (rc_ever(COUNT(*v->rc)) && COUNT(*v->rc) >= KEPT)) return;
+    if (end != rc_ever(COUNT(*v->rc))) { *v->rc += end; return; }
     *v->rc = end ? 1 : FOREVER;
     if (v->t == T_FN) for (u32 i = 0; i < v->f->n; i++) fix(v->f->cap + i, end);
     if (v->t == T_MEM) fix(&v->m->extra, end);

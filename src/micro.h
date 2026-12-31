@@ -19,7 +19,7 @@
     IF(D2I, C = (i64)A) IF(INT, __builtin_memcpy(&C, &A, 8)) \
     AK(SET, A = K) AK(SETX, WIDE) AK(ADDK, A += K) AK(ANDK, A &= K) AK(ORK, A |= K) AK(XORK, A ^= K) AK(MULK, A *= K) \
     AK(SHLK, SHIFT(shlq, (i64)((u64)A << K))) AK(SHRK, SHIFT(shrq, (i64)((u64)A >> K))) AK(SARK, SHIFT(sarq, A >> K)) AK(OVAK, if (UNLIKELY(__builtin_add_overflow(A, K, &A))) AWAY) \
-    AK(IFEQK, UNLESS(SAME(A, K))) AK(IFLTK, UNLESS(A < K)) AK(IFULTK, UNLESS((u64)A < (u64)K)) \
+    AK(COUNTK, rc_add((u32 *)A, (u32)K)) AK(IFEQK, UNLESS(SAME(A, K))) AK(IFLTK, UNLESS(A < K)) AK(IFULTK, UNLESS((u64)A < (u64)K)) \
     TK(IFTAG, UNLESS(*(u32 *)(C + K) == T)) TK(S4T, *(u32 *)(C + K) = T) \
     NO(JMP, ) NO(CALL1, CALLED(u8)) NO(CALL4, CALLED(u32)) NO(CALL8, CALLED(i64)) NO(C_INT, DIRECT_INT(0)) NO(C_F64, DIRECT_REAL(double, 0)) NO(C_F32, DIRECT_REAL(float, 0)) \
     NO(C_INT_MORE, DIRECT_INT(1)) NO(C_F64_MORE, DIRECT_REAL(double, 1)) NO(C_F32_MORE, DIRECT_REAL(float, 1)) \

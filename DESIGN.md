@@ -76,8 +76,11 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
 - **A record that does not outlive its turn is not made.** A block just taken from the free ones is known to nobody else until its address is
   written where others look: until then its writes wait like those of a variable, and if it is free again before, they are dropped. There is no
   analysis for this: taking and giving back are written in the operations (`LIT`, `dispose`), and rule 1 does the rest.
-- **Values help.** No array holds itself, so the counters of a record and of what is in it are never the same memory, and those that go up
-  and down in the same turn are not written.
+- **Values help.** No array holds itself, so the counters of a record and of what is in it are never the same memory.
+- **Counting is one operation**, and the optimizer knows it: `ph_up`, `ph_many` (is there somebody else that holds it?), `ph_less`, and `ph_down` for the last one. What is added or taken
+  away waits as a sum, without looking at how much there was nor at whether other threads have the value too: a value taken for a moment and left again is never counted. Before, it saw
+  the load, the mark, two ways and a call, and everything had to be written back before each of them: loops over records took up to twice the time.
+- **What is behind a constant can be looked at while compiling**, even on a way that is never taken. So the places that a list of names does not use yet are zero, and zero is no address.
 - **Machine code**: `src/micro.h` is a table of about 80 small operations in C. Clang compiles each one for every choice of registers, so
   there is no encoder: allocating registers is choosing which one to copy. Nothing there is about x86 except a few shifts.
 - **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, a **dry run** takes its place.
@@ -903,7 +906,7 @@ A library is taken only if it is well maintained, well known and used by importa
 | HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done |
 | HTTP client that passes for a browser | curl-impersonate | done |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
-| TLS | AWS-LC | done; `openssl_*` not yet |
+| TLS, `hash` | AWS-LC | done; `openssl_*` and `hash_hmac` not yet. `crc32` is of zlib |
 | SQL | SQLite, turso | done |
 | HTML, XML and their DOM, CSS selectors | html5ever, selectors, xot | done |
 | XPath 3.1 | xee | done |
