@@ -461,7 +461,7 @@ tasks:
       - '"{{.HX}}" -delpathseg 1 https://www.nasm.us/pub/nasm/releasebuilds/{{.NASM_VERSION}}/nasm-{{.NASM_VERSION}}.tar.xz deps/nasm > /dev/null'
       - >-
         "{{.ZIG}}" cc -O1 -s -w -fno-sanitize=all -include time.h -Dinline=__inline__ -D_GNU_SOURCE -D_FORTIFY_SOURCE=0 -DHAVE_INTTYPES_H -DHAVE_SNPRINTF -DHAVE_VSNPRINTF -DHAVE_STRNLEN -DHAVE_FCNTL_H -DHAVE_SYS_STAT_H
-        {{if ne OS "darwin"}}-DHAVE_MEMPCPY{{end}} {{range splitList " " ". include x86 asm disasm output zlib"}}-Ideps/nasm/{{.}} {{end}}{{range splitList " " "asm common macros nasmlib output stdlib x86 zlib"}}deps/nasm/{{.}}/*.c {{end}}
+        {{if ne OS "darwin"}}-DHAVE_MEMPCPY{{end}} {{if eq OS "linux"}}-DHAVE_ENDIAN_H -DHAVE_HTOLE16 -DHAVE_HTOLE32 -DHAVE_HTOLE64{{end}} {{range splitList " " ". include x86 asm disasm output zlib"}}-Ideps/nasm/{{.}} {{end}}{{range splitList " " "asm common macros nasmlib output stdlib x86 zlib"}}deps/nasm/{{.}}/*.c {{end}}
         deps/nasm/disasm/disasm.c deps/nasm/disasm/prefix.c deps/nasm/disasm/sync.c -o "{{.NASM}}"
 
   nghttp2: # HTTP/2
