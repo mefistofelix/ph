@@ -404,7 +404,7 @@ static void arr_name(Th *th, Arr *a, Str *s) {
         if (!same) {
             if (o) unname(th, o);
             o = *last = take(th, sizeof *o);
-            o->rc = 1; o->n = n;
+            *o = (Names){.rc = 1, .n = n}; // and nothing after them: the optimizer may look there, on a way that is never taken
             for (u32 i = 0; i < n; i++) o->k[i] = copy(STR(k->k[i])).s;
         }
         rc_up(&o->rc);

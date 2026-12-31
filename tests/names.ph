@@ -19,3 +19,9 @@ $l = [$l[0], $l[1], $l[2], $l[3]]
 echo json_encode(walk($l, 4)), "\n", json_encode(before($l, 4)), "\n", json_encode(snapshot($l, 4)), "\n", json_encode(own($l, 4)), "\n", json_encode(names($l)), "\n", json_encode($l), "\n"
 $l[2] = 7
 try { walk($l, 4) } catch (Error $e) { echo $e.message, "\n" }
+
+// a record with only one name, gone through while others come and go: there is nothing to look at after the last one
+fn one_a($n) { $l = $h = $q = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; $u = "user"; for ($i = 0; $i < $n; $i++) { $y -= $c[$u] = $i; $t = $s = $u } return json_encode([$s, $t, $u, $y, $c, $l, $h, $q, $i]) }
+fn one_b($n) { $t = "bb"; for ($i = 0; $i < $n; $i++) { $y = $y ^ $i; $c[$t] += $y; foreach ($c as $k: $v) { if ($v == "user") $s = $v } } return json_encode([$s, $c]) }
+for ($k = 0; $k < 9; $k++) { $one = one_a(400) ~ one_b(10) }
+echo $one, "\n";
