@@ -665,7 +665,7 @@ static struct {
     Th *th; Fn *f; Loop *l; void **mem, **big; u8 *room; size_t left;
     Nod *n; int nn, cn; int hash[8192];
     At *ats[1024]; int nat; Spot **s; u32 ns, cs, nid;
-    bool ok, peel, again; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
+    bool ok, peel, again, cut; const char *why; At *at; Spot *spot; Eff eff[512]; u32 neff;
     u32 steps;
     State *last;
     State now; Fact m[FACTS + 8]; Know k[KNOWS + 8];
@@ -1009,6 +1009,16 @@ static void ir_unlink(Edge *e) {
     for (u32 i = 0; i < t->nin; i++) if (t->in[i] == e) { memmove(t->in + i, t->in + i + 1, (--t->nin - i) * sizeof *t->in); break; }
     t->todo = true;
     e->to = NULL;
+    g.cut |= t->head && t->nin;
+}
+static void ir_reach(Spot *first) { // a way that is no more may leave behind a loop that only comes from itself, and would go on for ever: who is not reached goes away
+    Spot **next = ir_room((g.ns + 1) * sizeof *next);
+    u32 n = 1;
+    for (u32 i = 0; i < g.ns; i++) g.s[i]->live = false;
+    (next[0] = first)->live = true;
+    while (n) { Spot *s = next[--n]; for (int j = 0; j < 2; j++) if (s->out[j].to && !s->out[j].to->live) (next[n++] = s->out[j].to)->live = true; }
+    for (u32 i = 0; i < g.ns; i++) for (int j = 0; j < 2; j++) if (!g.s[i]->live && g.s[i]->out[j].to) ir_unlink(g.s[i]->out + j);
+    g.cut = false;
 }
 static bool ir_after(const Spot *a, const Spot *b) { // or the same: then a way from a to b goes back
     int c = ir_order(a->at, b->at);
@@ -1241,7 +1251,7 @@ static int ir_read(const Inst *i, int base, int off, int size, int cls, int n) {
     int at = ir_fact(s, base, off, size);
     if (at >= 0) return ir_as(ir_look(s->m[at].val), real);
     if (ir_isk(base) && N(base).a) { // constants and functions do not change. A number is no address: we are where it never goes
-        if (cls != C_RC && cls != C_CHAIN && cls != C_INS) return ir_as(ir_constant(base, off, size, cls), real);
+        if (cls != C_CHAIN && cls != C_INS && (cls != C_RC || *(u32 *)(N(base).k + off) >= FOREVER)) return ir_as(ir_constant(base, off, size, cls), real);
         if (cls == C_CHAIN && i->mark >= 0) { // where a key was found the last time: any number will do, what is there is looked at
             Ways *w = ir_ways(g.at);
             if (w->set >> i->mark & 1 && !(w->many >> i->mark & 1)) return ir_num((i64)w->val[i->mark]);
@@ -1594,6 +1604,7 @@ static bool ir_analyze(Th *th, Fn *f, Loop *l, bool peel) {
             if (++g.steps > 1000 + 20 * g.ns) ir_fail("it never settles");
             while (i < g.ns && g.s[i] != x) i++;
         }
+        if (g.cut) ir_reach(s);
     }
     for (u32 i = 0; i < g.ns; i++) { // only those that are
         Spot *x = g.s[i];
