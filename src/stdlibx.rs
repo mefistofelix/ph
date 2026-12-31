@@ -2,7 +2,7 @@
 extern crate turso_sdk_kit;
 use jsonata_rs::{Context, Error, Expression, FunctionContext, ValueRef};
 use serde_json::Value as Json;
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, rc::Rc, slice, str};
+use std::{cell::RefCell, collections::HashMap, ffi::{c_char, c_void}, rc::Rc, slice, str};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -838,4 +838,463 @@ pub unsafe extern "C" fn dom_end(h: *mut Held) { // ph has it no more
     let d = &mut *h.d.borrow_mut();
     d.held.remove(&h.n);
     if !d.held.is_empty() { d.loose(h.n) }
+}
+
+// ---- Files that change: notify, and its debouncer that puts together what belongs together. They have threads of their own: what they see waits here, and ph is told once each time it asks
+use notify_debouncer_full::{Config, DebounceEventResult, FileIdCache, RecommendedCache, file_id::FileId, new_debouncer_opt, notify};
+use notify::{EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher, event::{ModifyKind::Name, RenameMode}};
+use std::{path::{MAIN_SEPARATOR_STR, Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+#[derive(Default)]
+struct Seen { list: Vec<(&'static str, String, Option<String>)>, last: HashMap<String, &'static str>, told: HashMap<String, Instant>, asked: bool } // last: the last thing that happened to each path. told: when the program knew of it
+impl Seen {
+    fn add(&mut self, what: &'static str, p: String, from: Option<String>, at: Instant) {
+        if what == "change" && self.told.get(&p).is_some_and(|t| *t >= at) { return } // who looked at it then has seen this one too
+        let old = self.last.insert(p.clone(), what);
+        if what == "change" && old.is_some_and(|o| o != "unlink") { self.last.insert(p, old.unwrap()); return } // it is new anyway, or it was said
+        if old == Some(what) && what != "move" { return }
+        self.list.push((what, p, from))
+    }
+}
+pub struct Watched { seen: Arc<Mutex<Seen>>, stop: Box<dyn FnOnce()> }
+#[derive(Default)]
+struct Ids { all: RecommendedCache, new: Arc<Mutex<HashMap<PathBuf, (FileId, Instant, bool, bool)>>> } // Windows says that a file that goes to another directory is gone, and that another is new: who they are tells. new: of late, if it is gone, and if it was said already
+impl Ids { fn note(&self, p: &Path, gone: bool) { if let Some(i) = self.all.cached_file_id(p) { self.new.lock().unwrap().insert(p.into(), (*i.as_ref(), Instant::now(), gone, false)); } } }
+impl FileIdCache for Ids {
+    fn cached_file_id(&self, p: &Path) -> Option<impl AsRef<FileId>> { self.all.cached_file_id(p) }
+    fn add_path(&mut self, p: &Path, m: RecursiveMode) { self.all.add_path(p, m); self.note(p, false) }
+    fn add_single_path(&mut self, p: &Path) { self.all.add_single_path(p); self.note(p, false) }
+    fn remove_path(&mut self, p: &Path) { self.note(p, true); self.all.remove_path(p) }
+}
+#[derive(Clone, Copy)]
+struct Tell(unsafe extern "C" fn(*mut c_void), *mut c_void);
+unsafe impl Send for Tell {} // it is there until watch_end, and nobody tells after that
+impl Tell { fn now(self) { unsafe { (self.0)(self.1) } } }
+fn watching<W: Watcher + 'static>(roots: &[PathBuf], skip: Vec<glob::Pattern>, all: bool, delay: Duration, poll: Duration, seen: Arc<Mutex<Seen>>, tell: Tell) -> notify::Result<Box<dyn FnOnce()>> {
+    let (from, ids, long) = (roots.to_vec(), Ids::default(), delay * 3 + Duration::from_secs(1));
+    let how = Config::default().with_timeout(delay).with_notify_config(notify::Config::default().with_poll_interval(poll));
+    let kept = move |p: &Path| { // the path as the program would write it, if it wants it
+        let Some((r, p)) = from.iter().find_map(|r| Some((r, p.strip_prefix(r).ok()?))) else { return Some(p.to_string_lossy().into_owned()) };
+        if skip.iter().any(|s| s.matches_path(p) || p.components().any(|c| s.matches(&c.as_os_str().to_string_lossy()))) { return None }
+        let r = r.to_string_lossy();
+        Some(if p.as_os_str().is_empty() { r.into() } else { format!("{}/{}", r.trim_end_matches('/'), p.to_string_lossy().replace(MAIN_SEPARATOR_STR, "/")) })
+    };
+    let new = ids.new.clone();
+    let mut d = new_debouncer_opt::<_, W, _>(how, move |r: DebounceEventResult| {
+        let (mut to, mut new) = (seen.lock().unwrap(), new.lock().unwrap());
+        new.retain(|_, i| i.1.elapsed() < long);
+        to.told.retain(|_, t| t.elapsed() < long);
+        match r {
+            Err(l) => for e in l { to.list.push(("error", e.to_string(), None)) },
+            Ok(l) => for e in l {
+                if e.need_rescan() { to.list.push(("lost", String::new(), None)) } // too many at once: some are missing
+                if let (EventKind::Modify(Name(RenameMode::Both)), [a, b]) = (&e.kind, &e.paths[..]) {
+                    match (kept(a), kept(b)) { (Some(a), Some(b)) => to.add("move", b, Some(a), e.time), (Some(a), _) => to.add("unlink", a, None, e.time), (_, Some(b)) => to.add("add", b, None, e.time), _ => {} }
+                    continue
+                }
+                for p in &e.paths {
+                    let Some(name) = kept(p) else { continue };
+                    let what = match e.kind {
+                        EventKind::Create(_) | EventKind::Modify(Name(RenameMode::To)) => "add",
+                        EventKind::Remove(_) | EventKind::Modify(Name(RenameMode::From)) => "unlink",
+                        EventKind::Modify(Name(_)) => if p.exists() { "add" } else { "unlink" },
+                        EventKind::Modify(_) if !p.is_dir() => "change",
+                        _ => continue
+                    };
+                    if what != "change" && let Some(&(id, _, _, said)) = new.get(p) {
+                        if said { new.remove(p); continue }
+                        if let Some((q, i)) = new.iter_mut().find(|(q, i)| i.0 == id && i.2 == (what == "add") && !i.3 && *q != p) && let Some(other) = kept(q) {
+                            i.3 = true;
+                            let (at, from) = if what == "add" { (name, other) } else { (other, name) };
+                            to.add("move", at, Some(from), e.time);
+                            continue
+                        }
+                    }
+                    to.add(what, name, None, e.time)
+                }
+            }
+        }
+        if to.asked && !to.list.is_empty() { to.asked = false; tell.now() }
+    }, ids)?;
+    for r in roots { d.watch(r, if all { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive })? }
+    Ok(Box::new(move || d.stop_nonblocking()))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn watch_new(paths: *const Text, n: usize, skip: *const Text, m: usize, all: bool, delay: f64, poll: f64, tell: unsafe extern "C" fn(*mut c_void), to: *mut c_void, wrong: unsafe extern "C" fn(*mut c_void, Text)) -> *mut Watched { // poll: seconds from a look to the next, where the system does not tell
+    let list = |p: *const Text, n: usize| if n > 0 { unsafe { slice::from_raw_parts(p, n) } } else { &[] }.iter().map(|t| String::from_utf8_lossy(unsafe { slice::from_raw_parts(t.s, t.len) }).into_owned()).collect::<Vec<_>>();
+    let (roots, seen) = (list(paths, n).into_iter().map(PathBuf::from).collect::<Vec<_>>(), Arc::<Mutex<Seen>>::default());
+    let r = tried(|| {
+        let skip = list(skip, m).iter().map(|s| glob::Pattern::new(s)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        (if poll > 0.0 { watching::<PollWatcher> } else { watching::<RecommendedWatcher> })(&roots, skip, all, Duration::from_secs_f64(delay), Duration::from_secs_f64(if poll > 0.0 { poll } else { 30.0 }), seen.clone(), Tell(tell, to)).map_err(|e| e.to_string())
+    }).flatten();
+    match r {
+        Ok(stop) => Box::into_raw(Box::new(Watched { seen, stop })),
+        Err(e) => { unsafe { wrong(to, e.as_str().into()) }; std::ptr::null_mut() }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn watch_take(w: &Watched, each: unsafe extern "C" fn(*mut c_void, Text, Text, Text), to: *mut c_void) { // all there is. Nothing: it will be told
+    let mut s = w.seen.lock().unwrap();
+    s.asked = s.list.is_empty();
+    s.last.clear();
+    let now = Instant::now();
+    for (what, p, from) in std::mem::take(&mut s.list) {
+        s.told.insert(p.clone(), now);
+        unsafe { each(to, what.into(), p.as_str().into(), from.as_deref().unwrap_or("").into()) }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn watch_end(w: *mut Watched) { let w = unsafe { Box::from_raw(w) }; w.seen.lock().unwrap().asked = false; (w.stop)() }
+
+// ---- Images: image reads and writes; fast_image_resize, jpeg-encoder and libwebp for what it does slowly or not at all. What to do is a list, as JSON: [["resize", 800], ["webp", {"quality": 80}]]
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+use image::{ColorType, DynamicImage as Pic, ExtendedColorType, GenericImageView, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult, Rgba, RgbaImage, codecs::png, imageops, metadata::Orientation};
+use std::io::Cursor;
+unsafe extern "C" { // of libwebp
+    fn WebPEncodeRGBA(p: *const u8, w: i32, h: i32, line: i32, quality: f32, to: *mut *mut u8) -> usize;
+    fn WebPEncodeLosslessRGBA(p: *const u8, w: i32, h: i32, line: i32, to: *mut *mut u8) -> usize;
+    fn WebPFree(p: *mut u8);
+}
+type Res<T> = Result<T, String>;
+fn why(e: impl ToString) -> String { e.to_string() }
+fn at<'a>(j: &'a Json, k: &str) -> &'a Json { j.get(k).unwrap_or(&Json::Null) }
+fn whole(j: &Json) -> Option<i64> { j.as_i64().or(j.as_f64().map(|f| f.round() as i64)) }
+fn colour(j: &Json, or: [u8; 4]) -> Res<Rgba<u8>> { // "#rrggbb", a name of CSS, or its parts
+    let part = |k, or| at(j, k).as_f64().unwrap_or(or);
+    Ok(Rgba(match j {
+        Json::Null => or,
+        Json::String(s) if s == "transparent" => [0; 4],
+        Json::String(s) => match s.strip_prefix('#') {
+            Some(h) => cssparser::color::parse_hash_color(h.as_bytes()).map(|(r, g, b, a)| [r, g, b, (a * 255.0).round() as u8]),
+            None => cssparser::color::parse_named_color(s).map(|(r, g, b)| [r, g, b, 255])
+        }.map_err(|_| format!("{s} is not a colour"))?,
+        _ => [part("r", 0.0) as u8, part("g", 0.0) as u8, part("b", 0.0) as u8, (part("alpha", 1.0) * 255.0).round() as u8]
+    }))
+}
+fn place(j: &Json) -> (f64, f64) { // "right top", "southeast": 0 is the left or the top, 1 the other side
+    let s = j.as_str().unwrap_or("");
+    let one = |a: [&str; 2], b: [&str; 2]| if a.iter().any(|x| s.contains(x)) { 0.0 } else if b.iter().any(|x| s.contains(x)) { 1.0 } else { 0.5 };
+    (one(["left", "west"], ["right", "east"]), one(["top", "north"], ["bottom", "south"]))
+}
+fn ready(p: Pic) -> Pic { // eight bits for each part, whatever it was
+    match p { Pic::ImageLuma8(_) | Pic::ImageLumaA8(_) | Pic::ImageRgb8(_) | Pic::ImageRgba8(_) => p, p if p.color().has_alpha() => p.to_rgba8().into(), p => p.to_rgb8().into() }
+}
+fn each(p: Pic, f: impl Fn([f32; 3]) -> [f32; 3]) -> Pic {
+    let (alpha, mut p) = (p.color().has_alpha(), p.to_rgba8());
+    for x in p.pixels_mut() { let c = f([x[0] as f32, x[1] as f32, x[2] as f32]); for i in 0..3 { x[i] = c[i].round() as u8 } } // as: from 0 to 255 anyway
+    if alpha { p.into() } else { Pic::from(p).to_rgb8().into() }
+}
+fn onto(p: &Pic, w: u32, h: u32, x: i64, y: i64, back: Rgba<u8>) -> Pic {
+    let mut to = RgbaImage::from_pixel(w, h, back);
+    if back[3] == 0 { imageops::replace(&mut to, &p.to_rgba8(), x, y) } else { imageops::overlay(&mut to, &p.to_rgba8(), x, y) }
+    if back[3] == 255 { Pic::from(to).to_rgb8().into() } else { to.into() }
+}
+fn resize(p: Pic, w: Option<i64>, h: Option<i64>, o: &Json) -> Res<Pic> {
+    let (sw, sh, fit) = (p.width() as f64, p.height() as f64, at(o, "fit").as_str().unwrap_or("cover"));
+    let given = |v: Option<i64>| v.map(|v| if (1..=65535).contains(&v) { Ok(v as f64) } else { Err(format!("a side of {v} pixels")) }).transpose();
+    let (w, h) = (given(w)?, given(h)?);
+    let (mut tw, mut th) = (w.or(h.map(|h| sw * h / sh)).unwrap_or(sw), h.or(w.map(|w| sh * w / sw)).unwrap_or(sh));
+    let (bw, bh) = (tw, th);
+    if matches!(fit, "inside" | "contain" | "outside") { let k = if fit == "outside" { f64::max } else { f64::min }(tw / sw, th / sh); (tw, th) = (sw * k, sh * k) }
+    if at(o, "withoutEnlargement") == true && (tw > sw || th > sh) { if matches!(fit, "cover" | "fill") { (tw, th) = (tw.min(sw), th.min(sh)) } else { (tw, th) = (sw, sh) } }
+    if at(o, "withoutReduction") == true && (tw < sw || th < sh) { (tw, th) = (tw.max(sw), th.max(sh)) }
+    let (tw, th) = (tw.round().max(1.0) as u32, th.round().max(1.0) as u32);
+    let how = match at(o, "kernel").as_str().unwrap_or("lanczos3") {
+        "nearest" => ResizeAlg::Nearest,
+        k => ResizeAlg::Convolution(match k { "lanczos3" => FilterType::Lanczos3, "linear" => FilterType::Bilinear, "cubic" => FilterType::CatmullRom, "mitchell" => FilterType::Mitchell, "box" => FilterType::Box, _ => return Err(format!("there is no kernel {k}")) })
+    };
+    let mut to = Pic::new(tw, th, p.color());
+    let mut opt = ResizeOptions::new().resize_alg(how);
+    match fit { "cover" => opt = opt.fit_into_destination(Some(place(at(o, "position")))), "fill" | "inside" | "outside" | "contain" => {}, _ => return Err(format!("there is no fit {fit}")) }
+    Resizer::new().resize(&p, &mut to, &opt).map_err(why)?;
+    if fit != "contain" { return Ok(to) }
+    let ((x, y), (w, h)) = (place(at(o, "position")), (bw.round() as u32, bh.round() as u32));
+    Ok(onto(&to, w, h, ((w as f64 - tw as f64) * x).floor() as i64, ((h as f64 - th as f64) * y).floor() as i64, colour(at(o, "background"), [0, 0, 0, 255])?))
+}
+fn name_of(f: ImageFormat) -> &'static str { match f.extensions_str()[0] { "jpg" => "jpeg", e => e } }
+fn format_of(f: &str) -> Res<&'static str> { if f == "raw" { Ok("raw") } else if f == "avif" { Ok("avif") } else { ImageFormat::from_extension(f).filter(|f| f.writing_enabled()).map(name_of).ok_or_else(|| format!("{f} cannot be written")) } }
+type Head = (&'static str, Orientation, Option<Vec<u8>>);
+#[repr(C)]
+struct Avif { d: *mut c_void, w: u32, h: u32, turn: u8, alpha: bool, deep: u8, icc: Text }
+unsafe extern "C" { // of stdlibx.c, over libavif. What they give is what is wrong, or null
+    fn avif_open(a: *mut Avif, b: *const u8, len: usize, most: u64) -> *const c_char; // empty: it is something else
+    fn avif_read(a: *mut Avif, to: *mut u8) -> *const c_char;
+    fn avif_close(a: *mut Avif);
+}
+impl Drop for Avif { fn drop(&mut self) { unsafe { avif_close(self) } } }
+enum Ours { Avif(Avif), Svg(Box<resvg::usvg::Tree>, f32) } // what image does not read
+impl ImageDecoder for Ours {
+    fn dimensions(&self) -> (u32, u32) { match self { Ours::Avif(a) => (a.w, a.h), Ours::Svg(t, k) => t.size().scale_by(*k).map_or((u32::MAX, u32::MAX), |s| (s.to_int_size().width(), s.to_int_size().height())) } }
+    fn color_type(&self) -> ColorType { if matches!(self, Ours::Avif(Avif { alpha: false, .. })) { ColorType::Rgb8 } else { ColorType::Rgba8 } }
+    fn original_color_type(&self) -> ExtendedColorType { match self { Ours::Avif(a) if a.deep > 8 => if a.alpha { ExtendedColorType::Rgba16 } else { ExtendedColorType::Rgb16 }, d => d.color_type().into() } }
+    fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> { Ok(match self { Ours::Avif(a) if a.icc.len > 0 => Some(unsafe { slice::from_raw_parts(a.icc.s, a.icc.len) }.to_vec()), _ => None }) }
+    fn orientation(&mut self) -> ImageResult<Orientation> { Ok(match self { Ours::Avif(a) => Orientation::from_exif(a.turn), _ => None }.unwrap_or(Orientation::NoTransforms)) }
+    fn read_image(mut self, to: &mut [u8]) -> ImageResult<()> {
+        let (w, h) = self.dimensions();
+        match &mut self {
+            Ours::Avif(a) => said(unsafe { avif_read(a, to.as_mut_ptr()) }).map_err(|e| ImageError::IoError(std::io::Error::other(e))),
+            Ours::Svg(t, k) => {
+                let mut p = resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| ImageError::IoError(std::io::Error::other("it has no pixels")))?;
+                resvg::render(t, resvg::tiny_skia::Transform::from_scale(*k, *k), &mut p.as_mut());
+                to.copy_from_slice(&p.take_demultiplied());
+                Ok(())
+            }
+        }
+    }
+    fn read_image_boxed(self: Box<Self>, to: &mut [u8]) -> ImageResult<()> { (*self).read_image(to) }
+}
+fn said(e: *const c_char) -> Res<()> { if e.is_null() { Ok(()) } else { Err(unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into()) } }
+fn svg(b: &[u8], o: &Json) -> Res<Ours> { // it can ask for no file: who wrote it is not always a friend. The fonts are those of the system, read the first time there is some text
+    use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree};
+    static FONTS: std::sync::LazyLock<FontdbResolver> = std::sync::LazyLock::new(FontdbResolver::system);
+    let from = Resolvers { image_href: ImageHrefResolver { resolve_data: ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _, _| None) }, font: &*FONTS };
+    Ok(Ours::Svg(Box::new(Tree::from_data(b, &Options::default(), &from).map_err(why)?), at(o, "density").as_f64().unwrap_or(72.0).clamp(1.0, 100000.0) as f32 / 72.0))
+}
+fn decoder<'a>(b: &'a [u8], o: &Json, most: u64) -> Res<(&'static str, Box<dyn ImageDecoder + 'a>)> {
+    let mut a = Avif { d: std::ptr::null_mut(), w: 0, h: 0, turn: 1, alpha: false, deep: 8, icc: Text { s: std::ptr::null(), len: 0 } };
+    match said(unsafe { avif_open(&mut a, b.as_ptr(), b.len(), most) }) { Ok(()) => return Ok(("avif", Box::new(Ours::Avif(a)))), Err(e) if e == "" => {}, Err(e) => return Err(e) }
+    if b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b).trim_ascii_start().starts_with(b"<") { return Ok(("svg", Box::new(svg(b, o)?))) }
+    let mut r = ImageReader::new(Cursor::new(b)).with_guessed_format().map_err(why)?;
+    let f = r.format().ok_or("it is not an image of a known format")?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(most.saturating_mul(8));
+    r.limits(limits);
+    Ok((name_of(f), Box::new(r.into_decoder().map_err(why)?)))
+}
+fn opened(plan: &Json, look: impl FnOnce(&mut dyn ImageDecoder, &Head, usize)) -> Res<(Pic, Option<&'static str>)> {
+    let o = at(plan, "o");
+    let most = at(o, "limitInputPixels").as_u64().unwrap_or(0x3fff * 0x3fff);
+    if let Some(n) = plan.get("create") {
+        let (w, h) = (at(n, "width").as_u64().unwrap_or(0), at(n, "height").as_u64().unwrap_or(0));
+        if w < 1 || h < 1 || w.saturating_mul(h) > most { return Err(format!("an image of {w} by {h} pixels")) }
+        let c = colour(at(n, "background"), [0, 0, 0, 255])?;
+        let p = Pic::from(RgbaImage::from_pixel(w as u32, h as u32, c));
+        return Ok((if c[3] == 255 { p.to_rgb8().into() } else { p }, None));
+    }
+    let own;
+    let b = match at(plan, "bytes").as_array() { Some(b) => unsafe { slice::from_raw_parts(b[0].as_u64().unwrap() as usize as *const u8, b[1].as_u64().unwrap() as usize) }, None => { let f = at(plan, "file").as_str().unwrap_or(""); own = std::fs::read(f).map_err(|_| format!("Cannot open file '{f}'"))?; &own } }; // ph holds the bytes
+    let (f, mut d) = decoder(b, o, most)?;
+    let head = (f, d.orientation().map_err(why)?, d.icc_profile().map_err(why)?);
+    let (w, h) = d.dimensions();
+    look(&mut *d, &head, b.len());
+    if w as u64 * h as u64 > most { return Err(format!("it has {w} by {h} pixels, more than limitInputPixels")) }
+    if at(plan, "look") == true { return Ok((Pic::new_rgb8(0, 0), Some(f))) }
+    let mut p = ready(Pic::from_decoder(d).map_err(why)?);
+    if let Some(from) = head.2.as_deref().and_then(|i| moxcms::ColorProfile::new_from_slice(i).ok()) && p.color().has_color() { // to sRGB, that everybody understands
+        let (l, mut to) = (if p.color().has_alpha() { moxcms::Layout::Rgba } else { moxcms::Layout::Rgb }, vec![0; p.as_bytes().len()]);
+        if from.color_space == moxcms::DataColorSpace::Rgb && let Ok(t) = from.create_transform_8bit(l, &moxcms::ColorProfile::new_srgb(), l, Default::default()) && t.transform(p.as_bytes(), &mut to).is_ok() {
+            p = if p.color().has_alpha() { RgbaImage::from_raw(w, h, to).unwrap().into() } else { image::RgbImage::from_raw(w, h, to).unwrap().into() }
+        }
+    }
+    if at(o, "autoOrient") != false { p.apply_orientation(head.1) }
+    Ok((p, Some(f)))
+}
+fn drawn(plan: &Json) -> Res<(Pic, Option<&'static str>, Option<(&'static str, &Json)>)> { // and the format it asked for
+    let (mut p, from) = opened(plan, |_, _, _| {})?;
+    let mut to = None;
+    for o in at(plan, "ops").as_array().into_iter().flatten() {
+        let (all, name, a, o) = (o, o[0].as_str().unwrap_or(""), &o[1], o.as_array().and_then(|o| o.last()).filter(|o| o.is_object()).unwrap_or(&o[1]));
+        let (n, side) = (a.as_f64(), |k| whole(at(o, k)).or(whole(a)).unwrap_or(0).clamp(0, 65535));
+        p = match name {
+            "resize" => resize(p, whole(at(o, "width")).or(whole(a)), whole(at(o, "height")).or(whole(&all[2])), o)?,
+            "extract" => {
+                let (x, y, w, h) = (side("left"), side("top"), side("width"), side("height"));
+                if w < 1 || h < 1 || x + w > p.width() as i64 || y + h > p.height() as i64 { return Err("extract(): the area is outside the image".into()) }
+                p.crop_imm(x as u32, y as u32, w as u32, h as u32)
+            }
+            "extend" => { let (l, t) = (side("left"), side("top")); onto(&p, p.width() + (l + side("right")) as u32, p.height() + (t + side("bottom")) as u32, l, t, colour(at(o, "background"), [0, 0, 0, 255])?) }
+            "trim" => {
+                let (q, k) = (p.to_rgba8(), at(o, "threshold").as_i64().unwrap_or(10));
+                let c = colour(at(o, "background"), q.get_pixel(0, 0).0)?;
+                let (mut x, mut y, mut r, mut b) = (u32::MAX, u32::MAX, 0, 0);
+                for (i, j, v) in q.enumerate_pixels() { if (0..4).any(|n| (v[n] as i64 - c[n] as i64).abs() > k) { x = x.min(i); y = y.min(j); r = r.max(i + 1); b = b.max(j + 1) } }
+                if r > 0 { p.crop_imm(x, y, r - x, b - y) } else { p }
+            }
+            "rotate" => match whole(a).unwrap_or(0).rem_euclid(360) { 0 => p, 90 => p.rotate90(), 180 => p.rotate180(), 270 => p.rotate270(), _ => return Err("rotate(): only by 90, 180 or 270 degrees".into()) },
+            "flip" => p.flipv(),
+            "flop" => p.fliph(),
+            "blur" => p.fast_blur(n.unwrap_or(1.0).clamp(0.3, 1000.0) as f32),
+            "sharpen" => p.unsharpen(n.unwrap_or(1.0).clamp(0.3, 100.0) as f32, 0),
+            "greyscale" => p.grayscale(),
+            "negate" => { p.invert(); p }
+            "gamma" => { let g = 1.0 / n.unwrap_or(2.2) as f32; each(p, |c| c.map(|v| (v / 255.0).powf(g) * 255.0)) }
+            "linear" => { let (k, b) = (n.unwrap_or(1.0) as f32, all[2].as_f64().unwrap_or(0.0) as f32); each(p, |c| c.map(|v| v * k + b)) }
+            "modulate" => { // as the filters of CSS do
+                let get = |k, or| at(o, k).as_f64().unwrap_or(or) as f32;
+                let (l, s, (sin, cos)) = (get("brightness", 1.0), get("saturation", 1.0), get("hue", 0.0).to_radians().sin_cos());
+                each(p, |c| {
+                    let y = c[0] * 0.213 + c[1] * 0.715 + c[2] * 0.072;
+                    let [r, g, b] = c.map(|v| y + (v - y) * s);
+                    [y + (r - y) * cos - (0.213 * r + 0.715 * g - 0.928 * b) * sin, y + (g - y) * cos + (0.143 * r + 0.140 * g - 0.283 * b) * sin, y + (b - y) * cos + (-0.787 * r + 0.715 * g + 0.072 * b) * sin].map(|v| v * l)
+                })
+            }
+            "flatten" => onto(&p, p.width(), p.height(), 0, 0, colour(at(o, "background"), [0, 0, 0, 255])?),
+            "removeAlpha" => p.to_rgb8().into(),
+            "ensureAlpha" => p.to_rgba8().into(),
+            "composite" => {
+                let mut q = p.to_rgba8();
+                for i in a.as_array().into_iter().flatten() {
+                    let (mut top, ..) = drawn(at(i, "input"))?;
+                    if let Some(k) = at(i, "opacity").as_f64() { let mut t = top.to_rgba8(); for v in t.pixels_mut() { v[3] = (v[3] as f64 * k).round() as u8 } top = t.into() }
+                    let ((x, y), top) = (place(at(i, "gravity")), top.to_rgba8());
+                    if at(i, "tile") == true { for y in (0..q.height()).step_by(top.height() as usize) { for x in (0..q.width()).step_by(top.width() as usize) { imageops::overlay(&mut q, &top, x as i64, y as i64) } } continue }
+                    let along = |k, x: f64, big: u32, small: u32| whole(at(i, k)).unwrap_or(((big as f64 - small as f64) * x).floor() as i64);
+                    let (x, y) = (along("left", x, q.width(), top.width()), along("top", y, q.height(), top.height()));
+                    imageops::overlay(&mut q, &top, x, y)
+                }
+                if p.color().has_alpha() { q.into() } else { Pic::from(q).to_rgb8().into() }
+            }
+            f => { to = Some((format_of(f)?, o)); p }
+        }
+    }
+    Ok((p, from, to))
+}
+fn written(p: &Pic, f: &str, o: &Json) -> Res<Vec<u8>> {
+    let (q, (w, h), mut b) = (at(o, "quality").as_f64().unwrap_or(80.0).clamp(1.0, 100.0), p.dimensions(), vec![]);
+    let most = match f { "jpeg" => 65535, "webp" => 16383, "gif" | "avif" => 65535, "ico" => 256, _ => u32::MAX };
+    if w.max(h) > most { return Err(format!("{f}: a side cannot be longer than {most} pixels")) }
+    match f {
+        "raw" => b = p.as_bytes().to_vec(),
+        "avif" => {
+            use ravif::{Encoder, Img, RGB8, RGBA8};
+            let e = Encoder::new().with_quality(at(o, "quality").as_f64().unwrap_or(60.0).clamp(1.0, 100.0) as f32).with_speed(10 - at(o, "effort").as_u64().unwrap_or(4).min(9) as u8);
+            let (w, h) = (w as usize, h as usize);
+            b = if p.color().has_alpha() { e.encode_rgba(Img::new(&p.to_rgba8().pixels().map(|p| RGBA8::new(p[0], p[1], p[2], p[3])).collect::<Vec<_>>(), w, h)) } else { e.encode_rgb(Img::new(&p.to_rgb8().pixels().map(|p| RGB8::new(p[0], p[1], p[2])).collect::<Vec<_>>(), w, h)) }.map_err(why)?.avif_file
+        }
+        "jpeg" => {
+            use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+            let p = if p.color().has_alpha() { onto(p, w, h, 0, 0, Rgba([0, 0, 0, 255])) } else { p.clone() };
+            let mut e = Encoder::new(&mut b, q as u8);
+            e.set_sampling_factor(if at(o, "chromaSubsampling") == "4:4:4" { SamplingFactor::F_1_1 } else { SamplingFactor::F_2_2 });
+            e.set_optimized_huffman_tables(true);
+            e.set_progressive(at(o, "progressive") == true);
+            e.encode(p.as_bytes(), w as u16, h as u16, if p.color().has_color() { ColorType::Rgb } else { ColorType::Luma }).map_err(why)?
+        }
+        "png" => p.write_with_encoder(png::PngEncoder::new_with_quality(&mut b, match at(o, "compressionLevel").as_u64().unwrap_or(6) { 0 => png::CompressionType::Uncompressed, n => png::CompressionType::Level(n.min(9) as u8) }, png::FilterType::Adaptive)).map_err(why)?,
+        "webp" => unsafe {
+            let (p, mut to) = (p.to_rgba8(), std::ptr::null_mut());
+            let n = if at(o, "lossless") == true { WebPEncodeLosslessRGBA(p.as_ptr(), w as i32, h as i32, w as i32 * 4, &mut to) } else { WebPEncodeRGBA(p.as_ptr(), w as i32, h as i32, w as i32 * 4, q as f32, &mut to) };
+            if n == 0 { return Err("webp: it could not be written".into()) }
+            b.extend_from_slice(slice::from_raw_parts(to, n));
+            WebPFree(to)
+        },
+        _ => {
+            let f = ImageFormat::from_extension(f).unwrap();
+            (if f == ImageFormat::Gif || f == ImageFormat::Ico { Pic::from(p.to_rgba8()) } else { p.clone() }).write_to(&mut Cursor::new(&mut b), f).map_err(why)?
+        }
+    }
+    Ok(b)
+}
+#[derive(Default)]
+pub struct Made { info: String, bytes: Vec<u8>, wrong: bool }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_run(plan: Text, path: Text) -> *mut Made { // on another thread. With a path it writes there, and gives only what it is
+    let r = tried(|| -> Res<Made> {
+        let plan: Json = serde_json::from_str(&unsafe { plan.get() }.map_err(why)?).map_err(why)?;
+        if at(&plan, "look") == true {
+            let mut info = Json::Null;
+            opened(&plan, |d, (f, turn, icc), size| { let ((w, h), c) = (d.dimensions(), d.original_color_type()); info = serde_json::json!({ "format": f, "size": size, "width": w, "height": h, "channels": c.channel_count(), "depth": c.bits_per_pixel() / c.channel_count() as u16, "hasAlpha": d.color_type().has_alpha(), "hasProfile": icc.is_some(), "orientation": turn.to_exif() }) })?;
+            return Ok(Made { info: info.to_string(), ..Default::default() });
+        }
+        let path = unsafe { path.get() }.map_err(why)?;
+        let (p, from, to) = drawn(&plan)?;
+        let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase());
+        let (f, o) = match (to, &ext) { (Some(t), _) => t, (None, Some(e)) => (format_of(e)?, &Json::Null), _ => (from.filter(|f| *f != "svg").unwrap_or("png"), &Json::Null) };
+        let b = written(&p, f, o)?;
+        let info = serde_json::json!({ "format": f, "width": p.width(), "height": p.height(), "channels": p.color().channel_count(), "size": b.len() }).to_string();
+        if path != "" { std::fs::write(path, &b).map_err(|e| format!("Cannot write file '{path}': {e}"))?; return Ok(Made { info, ..Default::default() }) }
+        Ok(Made { info, bytes: b, wrong: false })
+    }).flatten();
+    Box::into_raw(Box::new(r.unwrap_or_else(|e| Made { info: e, bytes: vec![], wrong: true })))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_made(m: *mut Made, to: unsafe extern "C" fn(*mut c_void, bool, Text, Text), x: *mut c_void) { let m = unsafe { Box::from_raw(m) }; unsafe { to(x, m.wrong, m.info.as_str().into(), Text { s: m.bytes.as_ptr(), len: m.bytes.len() }) } }
+
+// ---- Mail and its MIME parts: mail-parser and mail-builder. What is in the parts goes apart from the JSON, since it can be anything
+use mail_builder::{MessageBuilder, headers::{Header as _, address::Address, content_type::ContentType, date::Date, message_id::{MessageId, generate_message_id_header}, text::Text as Words}, mime::MimePart};
+use mail_parser::{HeaderForm, MessageParser};
+type Take = unsafe extern "C" fn(*mut c_void, Text, *const Text, usize);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mail_parse(t: Text, to: Take, x: *mut c_void) { // nothing at all if there is no header in it
+    let raw = unsafe { slice::from_raw_parts(t.s, t.len) };
+    let _ = tried(|| {
+        let Some(m) = MessageParser::default().parse(raw).filter(|m| !m.headers().is_empty()) else { return };
+        let (mut j, mut heads, mut parts, mut data) = (serde_json::Map::new(), serde_json::Map::new(), vec![], vec![]);
+        for h in m.headers().iter() {
+            let (k, v) = (h.raw_name().to_lowercase(), Json::from(h.parse_as(HeaderForm::Text).value().as_text().map_or_else(|| String::from_utf8_lossy(h.raw_value()).trim().into(), String::from)));
+            match heads.get_mut(&k) { Some(Json::Array(a)) => a.push(v), Some(o) => *o = Json::Array(vec![o.take(), v]), None => { heads.insert(k, v); } }
+        }
+        j.insert("headers".into(), heads.into());
+        j.insert("subject".into(), m.subject().into());
+        j.insert("date".into(), m.date().map(|d| d.to_timestamp()).into());
+        j.insert("message_id".into(), m.message_id().into());
+        for (k, l) in [("from", m.from()), ("to", m.to()), ("cc", m.cc()), ("bcc", m.bcc()), ("reply_to", m.reply_to())] {
+            j.insert(k.into(), l.map_or(vec![], |l| l.mailboxes().map(|b| serde_json::json!({ "name": b.name(), "address": b.address() })).collect()).into());
+        }
+        for (k, l) in [("in_reply_to", m.in_reply_to()), ("references", m.references())] { j.insert(k.into(), l.map_or(vec![], |l| l.iter().map(Json::from).collect()).into()); }
+        j.insert("text".into(), Some(m.text_bodies().collect::<Vec<_>>()).filter(|l| !l.is_empty()).map(|l| l.join("\n")).into());
+        j.insert("html".into(), m.html_body().next().filter(|p| p.is_content_type("text", "html")).and_then(|p| p.html_utf8()).into());
+        for p in m.root().parts().filter(|p| !p.is_multipart() && (p.is_attachment() || !p.is_text())) {
+            let kind = p.content_type().map_or(if p.is_message() { "message/rfc822".into() } else { "text/plain".into() }, |c| c.subtype().map_or(c.ctype().into(), |s| format!("{}/{s}", c.ctype())).to_lowercase());
+            parts.push(serde_json::json!({ "name": p.attachment_name(), "type": kind, "cid": p.content_id(), "inline": p.content_disposition().is_some_and(|d| d.is_inline()) }));
+            data.push(match p.nested() { Some(n) => n.raw().to_vec(), None => p.decoded().into_owned() });
+        }
+        j.insert("attachments".into(), parts.into());
+        let data = data.iter().map(|d| Text { s: d.as_ptr(), len: d.len() }).collect::<Vec<_>>();
+        unsafe { to(x, Json::from(j).to_string().as_str().into(), data.as_ptr(), data.len()) }
+    });
+}
+fn people(j: &Json) -> Option<Address<'_>> { // "a@b", "Name <a@b>, …", {"name", "address"}, or a list of them
+    match j {
+        Json::String(s) => {
+            let l = HeaderForm::Addresses.parse(s.as_bytes()).value().as_address().map_or(vec![], |l| l.mailboxes().filter_map(|b| Some(Address::new_address(b.name().map(String::from), b.address()?.to_string()))).collect::<Vec<_>>());
+            if l.is_empty() { None } else { Some(Address::new_list(l)) }
+        }
+        Json::Array(a) => { let l = a.iter().filter_map(people).flat_map(|a| match a { Address::List(l) => l, a => vec![a] }).collect::<Vec<_>>(); if l.is_empty() { None } else { Some(Address::new_list(l)) } }
+        j => Some(Address::new_address(at(j, "name").as_str().filter(|n| !n.is_empty()), at(j, "address").as_str()?))
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mail_build(j: Text, data: *const Text, n: usize, to: Take, x: *mut c_void) { // the reverse. data: of the attachments
+    let data = if n > 0 { unsafe { slice::from_raw_parts(data, n) } } else { &[] };
+    let _ = tried(|| {
+        let Some(j) = unsafe { j.get() }.ok().and_then(|j| serde_json::from_str::<Json>(&j).ok()) else { return };
+        let list = |k| match at(&j, k) { Json::String(s) => vec![s.clone()], Json::Array(a) => a.iter().filter_map(|s| Some(s.as_str()?.to_string())).collect(), _ => vec![] };
+        let mut m = MessageBuilder::new();
+        for (k, name) in [("from", "From"), ("reply_to", "Reply-To"), ("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] { if let Some(a) = people(at(&j, k)) { m = m.header(name, a) } }
+        if let Some(s) = at(&j, "subject").as_str() { m = m.subject(s) }
+        if let Some(d) = at(&j, "date").as_i64() { m = m.date(Date::new(d)) }
+        let id = at(&j, "message_id").as_str().map_or_else(|| { // the library would put the name of this computer in it
+            let mut id = vec![];
+            let from = people(at(&j, "from")).and_then(|a| match a { Address::List(l) => l.into_iter().next(), a => Some(a) });
+            generate_message_id_header(&mut id, match &from { Some(Address::Address(a)) => a.email.rsplit('@').next().unwrap_or("localhost"), _ => "localhost" });
+            String::from_utf8_lossy(&id).trim_matches(['<', '>']).to_string()
+        }, String::from);
+        m = m.message_id(id);
+        for (k, name) in [("in_reply_to", "In-Reply-To"), ("references", "References")] { let l = list(k); if !l.is_empty() { m = m.header(name, MessageId::from(l)) } }
+        if let Some(h) = at(&j, "headers").as_object() {
+            let own = ["from", "reply-to", "to", "cc", "bcc", "subject", "date", "message-id", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding", "content-disposition"];
+            for (k, v) in h { if !own.contains(&k.to_lowercase().as_str()) { for v in v.as_array().map_or(slice::from_ref(v), |a| a) { m = m.header(k.clone(), Words::new(v.as_str().map_or(v.to_string(), String::from))) } } }
+        }
+        if let Some(s) = at(&j, "text").as_str() { m = m.text_body(s) }
+        if let Some(s) = at(&j, "html").as_str() { m = m.html_body(s) }
+        for (a, d) in at(&j, "attachments").as_array().into_iter().flatten().zip(data) {
+            let (name, kind) = (at(a, "name").as_str(), at(a, "type").as_str().unwrap_or("application/octet-stream"));
+            let inline = at(a, "inline") == true;
+            let mut how = ContentType::new(if inline { "inline" } else { "attachment" });
+            if let Some(n) = name { how = how.attribute("filename", n) }
+            let mut p = MimePart::new(ContentType::new(kind), unsafe { slice::from_raw_parts(d.s, d.len) }).header("Content-Disposition", how);
+            if let Some(c) = at(a, "cid").as_str() { p = p.cid(c) }
+            m.attachments.get_or_insert_default().push(p)
+        }
+        if let Ok(b) = m.write_to_vec() { unsafe { to(x, Text { s: b.as_ptr(), len: b.len() }, std::ptr::null(), 0) } }
+    });
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mail_words(t: Text, write: bool, to: Take, x: *mut c_void) { // a header with its =?UTF-8?…?= words
+    let raw = unsafe { slice::from_raw_parts(t.s, t.len) };
+    let _ = tried(|| {
+        let mut b = vec![];
+        if write { Words::new(String::from_utf8_lossy(raw)).write_header(&mut b, 0); b.truncate(b.trim_ascii_end().len()) } else if let Some(t) = HeaderForm::Text.parse(raw).value().as_text() { b.extend_from_slice(t.as_bytes()) }
+        unsafe { to(x, Text { s: b.as_ptr(), len: b.len() }, std::ptr::null(), 0) }
+    });
 }

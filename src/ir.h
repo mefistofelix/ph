@@ -540,7 +540,7 @@ static void dry_run(Th *th) { // the function whose frame is at th->r, that then
         Ins *p = f->code + i, *pc = p;
         Value *r = th->r, *a = r + p->a, *b = r + p->b, *c = r + p->c;
         u32 op = base_op[p->op], to = jumps(p->op) ? i + (u32)(int)(int16_t)p->a : i + 1, base = (u32)(r - th->stack);
-        bool k = op != p->op, call = op == O_CALL || op == O_CALLR || op == O_TCALL, leaves = op == O_RET || op == O_RETR || op == O_TCALL, out = false;
+        bool k = op != p->op, call = op == O_CALL || op == O_CALLR || op == O_TCALL, leaves = op == O_RET || op == O_RETR, out = false;
         for (u32 j = 0; j < f->nloops; j++) {
             Loop *l = f->loops + j;
             bool inside = i >= l->start && i <= l->end;
@@ -568,6 +568,7 @@ static void dry_run(Th *th) { // the function whose frame is at th->r, that then
         if (op == O_LREF && unknown(a)) lost = true;
         Fn *f2 = call ? (k ? f->k + p->c : c)->t == T_FN ? (k ? f->k + p->c : c)->f->fn : NULL : NULL;
         if (f2 && f2->id >= tries.n) dry_room(th);
+        leaves |= op == O_TCALL && f2 && f2->code; // a native one gives its result here, and RET comes next
         if (f2 && f2->code && (tries.f[f2->id].times >= TRY_TIMES || tries.steps >= TRY_STEPS)) { // enough
             for (u32 j = 0; j < p->b; j++) if (op != O_CALLR || !IS_REF(f2, j)) leave(th, a + 2 + j);
             a[1].t = T_NULL;

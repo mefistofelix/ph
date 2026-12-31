@@ -94,7 +94,7 @@ Two rules of PHP were dropped for clarity and speed (DESIGN.md, section 4), 5 mi
 | `$i / 3`, was an int or a float depending on the values | 24 | 5 |
 | `"123" == "1234"`, was a comparison of numbers | 205 | 8 |
 
-Parsing plus code generation: about 2 µs per line. The executable is 1.8 MB: 0.6 are the IR of the operations, as text.
+Parsing plus code generation: about 2 µs per line. Of the executable, the language is 1.8 MB, and 0.6 of these are the IR of the operations, as text: the rest is libraries.
 An empty program takes about 27 ms from bash on Windows, mostly process creation.
 
 ## Why C

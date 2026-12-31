@@ -1,0 +1,33 @@
+Image 255,0,0 0,255,0,128 1,2,3,128
+png 40x20x3, jpeg 40x20x3, webp 40x20x3, gif 40x20x4, tiff 40x20x3, bmp 40x20x3, ico 16x16x4
+webp: 255,0,0 alpha 0,0,255,128
+sizes: png 20x10x3 png 20x10x3 png 10x10x3 png 10x5x3 png 20x10x3 png 10x10x3 png 40x20x3 png 8x2x3
+contain: 255,255,255 255,0,0
+cover: 255,0,0 0,0,255
+turned: png 20x40x3 255,0,0 0,0,255 0,0,255
+extend: png 45x23x3 255,255,255 trim: png 40x20x3
+colours: 54 0,255,255 138,10,10 128,0,0 54,54,54 255,0,0
+blur: mixed flatten: 255,127,127 255,0,0,255
+over: 255,255,255 127,0,0 tile 0,255,0
+exif: 6 40x20 jpeg 20x40x3 jpeg 40x20x3
+webp 10x5 written webp
+together: webp 5x3x3 webp 10x5x3 webp 15x8x3
+Error: Image: Cannot open file 'nothing.png'
+Error: Image: it is not an image of a known format
+Error: Image: unexpected end of file
+TypeError: image(): an image is a path, ["bytes": …], ["create": …] or another image
+Error: Image: a side of 0 pixels
+Error: Image: there is no fit x
+Error: Image: rotate(): only by 90, 180 or 270 degrees
+Error: Image: extract(): the area is outside the image
+Error: Image: txt cannot be written
+Error: Image: nothing cannot be written
+Error: Image: reddish is not a colour
+Error: Image: it has 40 by 20 pixels, more than limitInputPixels
+Error: Image: an image of 100000 by 100000 pixels
+Error: Image: webp: a side cannot be longer than 16383 pixels
+TypeError: Image.composite(): an image is a path, ["bytes": …], ["create": …] or another image
+avif: avif 64x32x4 same colour
+svg: svg 20x10 png 40x20 [0,0,255,255]0
+Error Image: SVG data parsing failed cause the document does not have a root node
+Error Image: BMFF parsing failed

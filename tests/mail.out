@@ -1,0 +1,15 @@
+["Caffè at five",1798707600,"1@example.org",["a@x","b@x"],[{"name":"André","address":"andre@example.org"}],[{"name":"Ann","address":"ann@example.org"},{"name":null,"address":"bob@example.org"},{"name":"Zed, Q","address":"z@example.org"}],[]]
+["Caffè?","<p>Coffee?</p>",2,"Caffè at five"]
+["menù.bin","application/octet-stream",false,4,"000102ff"]
+[null,"message/rfc822",false,24,"5375626a"]
+inside
+[false,false,"only"]
+[[{"name":"Ann","address":"ann@example.org"}],[{"name":null,"address":"bob@example.org"},{"name":"Zoë","address":"zoe@example.org"}],[{"name":"A, B","address":"ab@example.org"},{"name":null,"address":"c@example.org"}],"Perché no? ☕",1798707600,"2@example.org","Ciao è\n.\nend","<b>Ciao</b> <img src='cid:pic'>",["a","è"],"1","1.0"]
+["naïve.txt","text/plain",null,false,"736f6d652074657874"]
+["p.png","image/png","pic",true,"89504e4700ff"]
+["a file","application/octet-stream",null,false,true]
+alternative 7 bits short lines
+[true,true,true,true]
+["example.org","example.net","localhost"]
+[false,[]]
+["plain","=?utf-8?B?UGVyY2jDqSDimJU=?=","Perché ☕","Caffè☕ x"]

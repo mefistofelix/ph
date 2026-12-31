@@ -898,7 +898,7 @@ API int ph_method(Th *th, Ins *pc, Value *base, Value *name) {
     bool hit = known->type == any && known->name == name->s && known->kind == base[2].t;
     names_lock(th, true);
     Value *f = hit ? NULL : method_of(th, base + 2, name->s);
-    if (!f && t && t->end) f = std_method(th, t, name->s->s);
+    if (!f && t && (t->end || base[2].t == T_ARR)) f = std_method(th, t, name->s->s);
     Clo *m = f && f->t == T_FN ? f->f : NULL;
     names_lock(th, false);
     if (!f && base[2].t == T_ARR && ((f = named(base + 2, name)) || (f = arr_at(base[2].a, str_hash(name->s), name->s))) && f->t == T_FN && f->f->fn->c) { // $lib.f(): no $this
@@ -2671,15 +2671,21 @@ static const PhDef natives[] = {
     {"Function.cancel", n_task_cancel, 1, 1, T_NULL, false}, {"{task}", n_task, 0, 0, T_UNDEF, false}, {"{done}", n_done, 0, 1, T_NULL, false}, {"loop.add", n_loop_add, 1, 1, T_NULL, false},
     {"{apply}", n_apply, 2, 2, T_UNDEF, false}, {"{array}", n_array, 1, 1, T_UNDEF, true}, {"{throw}", n_throw, 1, 1, T_NULL, true}, {"{unmatched}", n_unmatched, 1, 1, T_NULL, true},
 };
+static bool known(const Value *v) { // also what is in it: in an array, what nobody knows would look like something that was taken away
+    if (v->t != T_ARR) return v->t != T_UNDEF;
+    u32 there = 0;
+    for (u32 i = 0; i < v->a->n; i++) { const Value *x = v->a->h ? &ENTRY(v->a)[i].v : v->a->v + i; if (x->t == T_ARR && !known(x)) return false; there += x->t != T_UNDEF; }
+    return there == v->a->count;
+}
 static Value native_dry(Th *th, const Fn *f, int n, Value *v) { // what a native function would give
     bool run = f->pure;
     for (int i = 0; i < n; i++) {
-        run &= v[i].t != T_UNDEF;
+        run &= known(v + i);
         if (v[i].t == T_INT) v[i].i = v[i].i > 100 ? 100 : v[i].i < -100 ? -100 : v[i].i; // it is only an example
     }
     if (run) return f->native(th, n, v);
     u32 t = f->gives;
-    return t == T_STR ? str_lit(th, "text") : t == T_FLT ? FLT(1.5) : (Value){.i = t == T_INT, .t = t};
+    return t == T_STR ? str_lit(th, "text") : t == T_FLT ? FLT(1.5) : (Value){.i = t == T_INT, .t = t > T_STR ? T_UNDEF : t};
 }
 static API u64 c_nothing(void) { static u64 none[8]; return (u64)(uintptr_t)none; } // in a dry run, all the functions of C
 // Functions that call ph code are written in ph: no C frame in between.
@@ -3457,6 +3463,9 @@ static bool c_test(Cpp *c, const char *s, const char *e) {
     return v.t == T_FLT ? v.d != 0 : v.i != 0;
 }
 static char *file_read(const char *file, size_t *len);
+#ifdef PH_AOT
+static char *disk_read(const char *file, size_t *len); // there file_read has only what is inside
+#endif
 static const char *path_from(Th *th, const char *file, const char *path);
 static char *c_open(Parser *p, const char *file, size_t *len) { // and remembers the file: an executable needs it inside
     Th *th = p->th;
@@ -3467,7 +3476,7 @@ static char *c_open(Parser *p, const char *file, size_t *len) { // and remembers
     for (u32 i = 0; i < th->vm->nunits; i++) if (!strcmp(th->vm->units[i]->file, file)) return text;
     Unit *u = keep(th, sizeof *u);
     *u = (Unit){.file = file, .names = p->unit->names};
-    GROW(th, th->vm->units, th->vm->nunits);
+    WIDEN(th, th->vm->units, th->vm->nunits);
     th->vm->units[th->vm->nunits++] = u;
     return text;
 }
@@ -3601,6 +3610,7 @@ static Csig *signature(Parser *p, Ctype *ret) { // from the open parenthesis
     return c;
 }
 static Value c_native(Th *th, int n, Value *v) { (void)th; (void)n; (void)v; return NIL; } // never called: see c_call
+static const char *c_after(const char *s, const char *end);
 static void c_declaration(Parser *p) {
     Th *th = p->th;
     if (eat(p, ';')) return;
@@ -3626,11 +3636,12 @@ static void c_declaration(Parser *p) {
         if (!id) unexpected(p, "a name");
         char *name = strcpy(keep(th, id->len + 1), id->s);
         Csig *c = p->tok == '(' ? signature(p, t) : NULL;
-        if (p->tok != ';' && p->tok != ',') unexpected(p, ";");
+        if (p->tok != ';' && p->tok != ',' && !(c && !def && p->tok == '{')) unexpected(p, ";");
         if (c && !def) {
             Fn *f = fn_new(th, name, p->file);
             f->native = c_native; f->c = keep(th, sizeof(Cfn)); f->c->sig = c;
             define(th, p->unit->names, name, f);
+            if (p->tok == '{') { p->pos = c_after(p->at, p->end); next(p); return; } // its body is for a compiler
         } else if (def) {
             if (c) { t = keep(th, sizeof *t); *t = (Ctype){.name = "function", .kind = C_VOID, .sig = c}; }
             Type *type = t->type;
@@ -3718,31 +3729,31 @@ static bool header(Th *th, Unit *u, const char *src, size_t len) { // false: mes
     unmem(th, s);
     return ok;
 }
-// lib("SDL3", SDL), lib("m", "double hypot(double x, double y);"): an ordinary array, name => function.
-static Value n_lib(Th *th, int n, Value *v) {
-    (void)n;
-    if (v[0].t != T_NULL) NEED(0, T_STR);
-    Type *t = v[1].t == T_INT && (u64)v[1].i < th->vm->ntypes ? th->vm->types[v[1].i] : NULL;
-    bool text = v[1].t == T_STR;
-    if (!text && (!t || t->kind != K_FILE)) RAISE("TypeError", "lib(): argument 2: expected C declarations or the name of a header");
-    const char *name = v[0].t == T_STR ? v[0].s->s : "";
-    void *lib = dry.on ? (void *)c_nothing : lib_open(name);
-    if (!lib) RAISE("Error", "cannot load the library %s", name);
+static Type *c_names(Th *th, Value *v) { Type *t = v->t == T_INT && (u64)v->i < th->vm->ntypes ? th->vm->types[v->i] : NULL; return t && t->kind == K_FILE ? t : NULL; } // of a file of C
+// An ordinary array, name => function. t: what describes them, or it is the text. name: of the library, or null: C that has just been compiled, where who describes is also what there is
+static Value c_functions(Th *th, const char *name, void *lib, void *(*symbol)(void *, const char *), Type *t, Str *text) {
     names_lock(th, true);
     if (text) {
-        Unit u = {.file = "lib", .names = t = type_new(th, "lib", K_FILE)};
-        if (!header(th, &u, v[1].s->s, v[1].s->len)) { names_lock(th, false); RAISE("Error", "%s", th->msg); }
+        Unit u = {.file = name ? "lib" : "cc", .names = t = type_new(th, "lib", K_FILE)};
+        if (!header(th, &u, text->s, text->len)) { names_lock(th, false); RAISE("Error", "%s", th->msg); }
     }
     Arr *a = arr_new(th), *from = t->names.t == T_ARR ? t->names.a : NULL;
     if (from) EACH(from, i, x) {
         if (x->t != T_FN || !x->f->fn->c) continue;
         Fn *f = x->f->fn;
-        void *at = dry.on ? lib : lib_symbol(lib, f->name);
+        void *at = dry.on ? (void *)c_nothing : symbol(lib, f->name);
         if (!at) {
-            if (!text) continue; // headers describe more than each version of a library has
+            if (!text || !name) continue; // headers describe more than each version of a library has
             drop(th, ARR(a));
             names_lock(th, false);
             RAISE("Error", "%s has no function %s", *name ? name : "the program", f->name);
+        }
+        for (u32 k = 0; !name && k <= f->c->sig->n; k++) { // TinyCC puts such a struct in other registers than all the others do
+            Ctype *s = k < f->c->sig->n ? f->c->sig->arg[k] : f->c->sig->ret;
+            if (s->kind != C_STRUCT || s->size <= 8 || !c_whole(s) || C_KIND(s) % 3 == 0) continue;
+            drop(th, ARR(a));
+            names_lock(th, false);
+            RAISE("Error", "%s(): a struct with integers and floats cannot be given or returned by value here: use a pointer, or make the function static", f->name);
         }
         Fn *g = fn_new(th, f->name, f->file);
         g->native = f->native;
@@ -3753,6 +3764,16 @@ static Value n_lib(Th *th, int n, Value *v) {
     }
     names_lock(th, false);
     return ARR(a);
+}
+static Value n_lib(Th *th, int n, Value *v) { // lib("SDL3", SDL), lib("m", "double hypot(double x, double y);")
+    (void)n;
+    if (v[0].t != T_NULL) NEED(0, T_STR);
+    Type *t = c_names(th, v + 1);
+    if (!t && v[1].t != T_STR) RAISE("TypeError", "lib(): argument 2: expected C declarations or the name of a header");
+    const char *name = v[0].t == T_STR ? v[0].s->s : "";
+    void *lib = dry.on ? (void *)c_nothing : lib_open(name);
+    if (!lib) RAISE("Error", "cannot load the library %s", name);
+    return c_functions(th, name, lib, lib_symbol, t, t ? NULL : v[1].s);
 }
 NATIVE(cstr) { // the text at an address that C returned
     if (v[0].t == T_NULL) return NIL;
@@ -5956,7 +5977,7 @@ static bool load(Th *th, Unit *u, const char *src, size_t len, bool text) { // f
 }
 // ---- the library. A function made in C is described as in the manual of PHP, and gets values that are already of those types; one made in ph is its source.
 // Each comes into being when a program names it.
-typedef struct { const char *sig; Native fn; } Std; // a sig that starts with ! is of a function that is not pure
+typedef struct { const char *sig; Native fn; } Std; // a sig that starts with ! is of a function that is not pure: it waits, or looks at or changes something else than its arguments. The others are also run while a program is compiled, to see what they give
 #include "stdlib.c"
 #ifdef PH_X
 #include "stdlibx.c"
@@ -6045,6 +6066,11 @@ static Fn *std_make(Th *th, const Std *std) {
     f->gives = gives == 1 << T_STR ? T_STR : gives == 1 << T_INT ? T_INT : gives == 1 << T_FLT ? T_FLT : gives == 1 << T_BOOL ? T_BOOL : gives == 1 << T_NULL ? T_NULL : T_UNDEF;
     return f;
 }
+static void std_load(Th *th, const char *s) { // what is in ph
+    Unit *u = keep(th, sizeof *u);
+    *u = (Unit){.file = "prelude", .names = th->vm->root};
+    if (!load(th, u, s, strlen(s), false)) { fprintf(stderr, "%s\n", th->msg); exit(70); }
+}
 static Value *std_get(Th *th, const char *name) { // it comes into being now
     size_t n = strlen(name);
     if (!n) return NULL;
@@ -6053,21 +6079,17 @@ static Value *std_get(Th *th, const char *name) { // it comes into being now
         if (!std->fn) s += 3; // fn name(
         if (*s != *name || strncmp(s, name, n) || s[n] != '(' || !strncmp(s + n, "(object $this", 13)) continue; // a method is only of its things
         if (std->fn) define(th, th->vm->root, strcpy(keep(th, n + 1), name), std_make(th, std));
-        else {
-            Unit *u = keep(th, sizeof *u);
-            *u = (Unit){.file = "prelude", .names = th->vm->root};
-            if (!load(th, u, s - 3, strlen(s - 3), false)) { fprintf(stderr, "%s\n", th->msg); exit(70); }
-        }
+        else std_load(th, s - 3);
         return names_get(th->vm->root, name);
     }
     return NULL;
 }
-static Value *std_method(Th *th, Type *t, const char *name) { // of a thing of C
+static Value *std_method(Th *th, Type *t, const char *name) { // of a thing of C, or of an array of a type of the library, whose methods are in ph
     size_t n = strlen(t->name), m = strlen(name);
     EACH_STD(fns, std) {
-        const char *s = std->sig + (*std->sig == '!');
-        if (!std->fn || strncmp(s, t->name, n) || s[n] != '.' || strncmp(s + n + 1, name, m) || s[n + 1 + m] != '(') continue;
-        define(th, t, strcpy(keep(th, m + 1), name), std_make(th, std));
+        const char *s = std->fn ? std->sig + (*std->sig == '!') : std->sig + 3; // fn name(
+        if (!std->fn == !!t->end || strncmp(s, t->name, n) || s[n] != '.' || strncmp(s + n + 1, name, m) || s[n + 1 + m] != '(') continue;
+        if (std->fn) define(th, t, strcpy(keep(th, m + 1), name), std_make(th, std)); else std_load(th, s - 3);
         memset(th->found, 0, sizeof th->found); // the names may have moved
         return names_get(t, name);
     }
@@ -6138,7 +6160,9 @@ static char *file_read(const char *file, size_t *len) {
     return NULL;
 }
 #else
-static char *file_read(const char *file, size_t *len) {
+#define disk_read file_read
+#endif
+static char *disk_read(const char *file, size_t *len) {
     FILE *in = fopen(file, "rb");
     if (!in) return NULL;
     size_t cap = 1 << 16;
@@ -6148,7 +6172,6 @@ static char *file_read(const char *file, size_t *len) {
     fclose(in);
     return src;
 }
-#endif
 static Unit *unit_load(Th *th, const char *file, bool loose) { // NULL: message in th->msg
     size_t len, n = strlen(file);
     char *src = file_read(file, &len);
@@ -6157,7 +6180,7 @@ static Unit *unit_load(Th *th, const char *file, bool loose) { // NULL: message 
     *u = (Unit){.file = file, .names = type_new(th, file, K_FILE), .loose = loose};
     WIDEN(th, th->vm->units, th->vm->nunits);
     th->vm->units[th->vm->nunits++] = u;
-    bool ok = n > 2 && !strcmp(file + n - 2, ".h") ? header(th, u, src, len) : load(th, u, src, len, n > 6 && !strcmp(file + n - 6, ".phtml"));
+    bool ok = n > 2 && (!strcmp(file + n - 2, ".h") || !strcmp(file + n - 2, ".c")) ? header(th, u, src, len) : load(th, u, src, len, n > 6 && !strcmp(file + n - 6, ".phtml"));
     free(src);
     return ok ? u : NULL;
 }

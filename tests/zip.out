@@ -1,0 +1,21 @@
+zip: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+tar: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+tar.gz: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+tar.bz2: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+tar.xz: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+tar.zst: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+7z: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","src/a.txt","src/sub/b.bin","src/sub/","empty/","src/"] hello names from a file same [true,true,true,true,true]["u.txt","src/a.txt","src/sub/b.bin","src/sub/","empty/","src/"]hello again 100000 true again 100000 dir
+cpio: [9,true,true,true,true,true,true] ["t.txt","è/ü.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"] hello names from a file same [true,true,true,true,true]["u.txt","empty/","src/","src/a.txt","src/sub/","src/sub/b.bin"]hello again 100000 true again 100000 dir
+[9,"No such file",19,10]
+["u.txt",0,5,true,false,0,3,false,false,false,false,false]
+[true,true,true,1000000000]
+STORE whole 12000, DEFLATE small 12000, BZIP2 small 12000, LZMA small 12000, ZSTD small 12000, XZ small 12000, 
+not in a 7z: [false,"s.7z: only a zip can have a password",false]
+encrypted: [true,false,true,true,false,true,"nobody knows"]
+going out: [true,false]
+inside: ["/abs.txt","g/a.txt"][true,"in",false,true,true,true,false]
+together: 100000 100000 100000
+bz small same empty [false,false] bzdecompress(): data error
+zstd small same empty [false,false] zstd_uncompress(): data error
+brotli small same empty [false,false] brotli_uncompress(): data error
+xz small same empty [false,false] xzdecode(): data error

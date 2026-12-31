@@ -7,7 +7,7 @@
 #
 # Only task is needed (https://taskfile.dev): its shell is its own, the same everywhere. The rest comes the first time it is needed: curl or
 # wget, of the system, take hx; hx takes and unpacks the compiler, in tools/, and the sources of ph and of the libraries, in deps/. The build system of a library is never used: its files and its options are written here.
-# Only for Turso, that is in Rust, there is cargo.
+# Only for what is in Rust there is cargo.
 version: '3'
 set: [errexit, nounset, pipefail]
 
@@ -34,12 +34,12 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/rust.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} {{.B}}/CoreFoundation.tbd{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/rust.a {{.B}}/webp.a -isystem deps/avif/include {{.B}}/avif.a {{.B}}/dav1d.a -isystem deps/tcc --embed-dir={{.B}} {{.B}}/tcc.a -isystem deps/cares/include -DCARES_STATICLIB {{.B}}/cares.a {{.B}}/impersonate.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a -isystem deps/archive/libarchive -DLIBARCHIVE_STATIC {{.B}}/archive.a -isystem deps/zstd/lib {{.B}}/zstd.a -isystem deps/brotli/c/include {{.B}}/brotli.a -isystem deps/bzip2 -isystem deps/xz/src/liblzma/api -DLZMA_API_STATIC {{.B}}/bzip2.a {{.B}}/xz.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} -lc++ {{range splitList " " "CoreFoundation CoreServices Security iconv icucore"}} {{$.B}}/{{.}}.tbd{{end}}{{end}} -lm -lpthread
 
 tasks:
   default:
     desc: ph, for this computer or for TARGET
-    deps: [stencils, timelib, pcre2, sqlite, rustlibs, libuv, curl, llhttp, libyaml]
+    deps: [stencils, apple, timelib, pcre2, sqlite, webp, avif, tcc, cares, impersonate, brotli, archive, rustlibs, libuv, curl, llhttp, libyaml]
     cmds:
       - mkdir -p {{.O}}
       - >-
@@ -82,6 +82,22 @@ tasks:
         "{{.ZIG}}" cc -target x86_64-freestanding-none {{.C}} -DPH_STENCIL {{.WIN}} -g0 -ffreestanding -fno-pic -fno-pie -mcmodel=small -mno-red-zone
         -fno-jump-tables -fno-asynchronous-unwind-tables -fno-unwind-tables {{.HOW}} -o {{.B}}/{{.TO}}
 
+  apple: # what macOS has and zig does not know: for the linker the names are enough
+    internal: true
+    if: '{{contains "macos" .TARGET}}'
+    cmds:
+      - |
+        mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
+        has() { # name, place, what is in it
+          printf "%s !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos, x86_64-macos]\ninstall-name: '%s'\nexports:\n  - targets: [arm64-macos, x86_64-macos]\n    symbols: [_%s]\n...\n" --- "$2" "${3// /, _}" > {{.B}}/$1.tbd
+        }
+        F=/System/Library/Frameworks
+        has CoreFoundation $F/CoreFoundation.framework/Versions/A/CoreFoundation "CFArrayAppendValue CFArrayCreateMutable CFArrayGetCount CFArrayGetValueAtIndex CFArrayInsertValueAtIndex CFCopyDescription CFDataCreate CFDateCreate CFDateGetAbsoluteTime CFErrorCopyDescription CFErrorGetCode CFGetRetainCount CFRelease CFRetain CFRunLoopAddSource CFRunLoopGetCurrent CFRunLoopRunInMode CFRunLoopSourceCreate CFRunLoopSourceInvalidate CFRunLoopSourceSignal CFRunLoopStop CFRunLoopWakeUp CFStringCreateWithCString CFStringGetBytes CFStringGetCString CFStringGetCStringPtr CFStringGetLength CFStringGetMaximumSizeForEncoding CFTimeZoneCopySystem CFTimeZoneGetName CFTimeZoneResetSystem CFURLCopyAbsoluteURL CFURLCopyFileSystemPath CFURLCopyLastPathComponent CFURLCreateCopyAppendingPathComponent CFURLCreateCopyDeletingLastPathComponent CFURLCreateFilePathURL CFURLCreateFileReferenceURL CFURLCreateFromFileSystemRepresentation CFURLGetFileSystemRepresentation CFURLGetString CFURLResourceIsReachable kCFAbsoluteTimeIntervalSince1970 kCFAllocatorDefault kCFRunLoopDefaultMode kCFTypeArrayCallBacks"
+        has CoreServices $F/CoreServices.framework/Versions/A/CoreServices "FSEventStreamCreate FSEventStreamGetLatestEventId FSEventStreamInvalidate FSEventStreamRelease FSEventStreamScheduleWithRunLoop FSEventStreamStart FSEventStreamStop FSEventsGetCurrentEventId"
+        has Security $F/Security.framework/Versions/A/Security "SecCertificateCreateWithData SecPolicyCreateRevocation SecPolicyCreateSSL SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetOCSPResponse"
+        has iconv /usr/lib/libiconv.2.dylib "iconv iconv_close iconv_open"
+        has icucore /usr/lib/libicucore.A.dylib "uidna_close uidna_nameToASCII_UTF8 uidna_nameToUnicodeUTF8 uidna_openUTS46"
+
   # ---- the libraries of others: their sources in deps/, an archive of each for each target
   timelib: # dates. From PHP, that has the files made by re2c
     internal: true
@@ -116,7 +132,7 @@ tasks:
         vars:
           NAME: llhttp
           FILES: deps/llhttp/src/llhttp.c deps/llhttp/src/api.c deps/llhttp/src/http.c
-          URL: https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.3.0.tar.gz
+          URL: https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.5.0.tar.gz
           OPTIONS: -Ideps/llhttp/include
 
   libyaml:
@@ -142,6 +158,209 @@ tasks:
             -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
             -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
 
+  dav1d: # AVIF, read
+    internal: true
+    deps: [nasm]
+    vars:
+      X: '{{if hasPrefix "x86_64" .TARGET}}1{{else}}0{{end}}'
+      HOW: >- # all it asks to its build system
+        -w -fno-sanitize=all -std=gnu11 -Ideps/dav1d -Ideps/dav1d/include -Ideps/dav1d/include/dav1d -Ideps/dav1d/src {{range splitList " " "HAVE_ASM CONFIG_8BPC CONFIG_16BPC HAVE_SYS_TYPES_H HAVE_UNISTD_H HAVE_CLOCK_GETTIME HAVE_C11_GENERIC HAVE_AS_ARCH_DIRECTIVE HAVE_DOTPROD HAVE_I8MM
+        HAVE_SVE HAVE_SVE2 HAVE_AS_ARCHEXT_DOTPROD_DIRECTIVE HAVE_AS_ARCHEXT_I8MM_DIRECTIVE HAVE_AS_ARCHEXT_SVE_DIRECTIVE HAVE_AS_ARCHEXT_SVE2_DIRECTIVE"}}-D{{.}}=1 {{end}}-DAS_ARCH_LEVEL=armv8.6-a -DARCH_X86={{.X}} -DARCH_X86_64={{.X}} -DARCH_AARCH64={{sub 1 (atoi .X)}}
+        {{if .WIN}}-DHAVE_IO_H=1 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE{{else}}-DHAVE_POSIX_MEMALIGN=1 {{if contains "macos" .TARGET}}-DPREFIX=1{{else}}-D_GNU_SOURCE -DHAVE_GETAUXVAL=1{{end}}{{end}}
+    cmds:
+      - task: lib
+        vars:
+          NAME: dav1d
+          URL: github://videolan/dav1d?ref=1.6.0
+          HOW: ' '
+          THEN: >-
+            true > deps/dav1d/include/config.h && echo '#define DAV1D_VERSION "1.6.0"' > deps/dav1d/include/vcs_version.h &&
+            printf '%%%s\n' 'define private_prefix dav1d' 'define ARCH_X86_64 1' 'define ARCH_X86_32 0' 'define PIC 1' 'define STACK_ALIGNMENT 16' 'define FORCE_VEX_ENCODING 0' 'ifidn __OUTPUT_FORMAT__,macho64' 'define PREFIX 1' 'endif' > deps/dav1d/include/config.asm
+          FIRST: >- # eight files at a time
+            {{if eq .X "1"}}mkdir -p {{.B}}/dav1d && i=0 && for f in deps/dav1d/src/x86/*.asm; do o=${f##*[/\\]}; case $o in filmgrain_common*) continue ;; esac;
+            "{{.NASM}}" -f {{if .WIN}}win64{{else if contains "macos" .TARGET}}macho64{{else}}elf64{{end}} -Ideps/dav1d/include/ -Ideps/dav1d/src/ $f -o {{.B}}/dav1d/${o%.asm}.o & i=$((i + 1)); if [ $((i % 8)) = 0 ]; then wait; fi; done; wait{{end}}
+          OPTIONS: '{{.HOW}}'
+          FILES: >-
+            {{$d := "deps/dav1d/src/"}}{{range splitList " " "cdf cpu ctx data decode dequant_tables getbits intra_edge itx_1d lf_mask lib log mem msac obu pal picture qm ref refmvs scan tables thread_task warpmv wedge"}}{{$d}}{{.}}.c {{end}}{{if .WIN}}{{$d}}win32/thread.c {{end}}
+            {{if eq .X "1"}}{{$d}}x86/cpu.c {{.B}}/dav1d/*.o{{else}}{{$d}}arm/cpu.c {{range splitList " " "cdef cdef16 filmgrain filmgrain16 ipred ipred16 itx itx16 loopfilter loopfilter16 looprestoration looprestoration16 looprestoration_common lf_mask mc mc16 mc16_sve mc_dotprod msac refmvs"}}{{$d}}arm/64/{{.}}.S {{end}}{{end}}
+            -cflags {{.HOW}} -DBITDEPTH=8 -- {{$d}}*_tmpl.c -cflags {{.HOW}} -DBITDEPTH=16 -- {{$d}}*_tmpl.c
+
+  avif: # its container. To write it there is ravif, in stdlibx.rs
+    internal: true
+    deps: [dav1d]
+    cmds:
+      - task: lib
+        vars:
+          NAME: avif
+          URL: github://AOMediaCodec/libavif?ref=v1.4.2
+          HOW: ' '
+          FILES: >-
+            {{range splitList " " "alpha avif codec_dav1d colr colrconvert diag exif gainmap io mem obu properties rawdata read reformat reformat_libsharpyuv reformat_libyuv sampletransform scale stream utils write"}}deps/avif/src/{{.}}.c {{end}} deps/avif/third_party/libyuv/source/*.c
+          OPTIONS: -Ideps/avif/include -Ideps/avif/third_party/libyuv/include -Ideps/dav1d/include -DAVIF_CODEC_DAV1D=1
+
+  tcc: # C compiled while ph runs. The headers and the sources of its own that it reads then go in one file, for stdlibx.c
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: tcc
+          URL: github://TinyCC/tinycc?ref=ec246b34fea6d0ff5851f954194a9cfa392067ce
+          HOW: ' '
+          FILES: deps/tcc/libtcc.c
+          THEN: true > deps/tcc/config.h
+          FIRST: >-
+            for d in . {{if .WIN}}win32{{end}}; do for f in $(cd deps/tcc/$d && ls include/*.h include/*/*.h include/*/*/*.h lib/*.c lib/*.S 2>/dev/null); do f=${f//\\//}; printf '\001%s\n' $f; cat deps/tcc/$d/$f; done; done > {{.B}}/tcc.txt &&
+            printf '\001%s\n' lib/libc.a '!<arch>' >> {{.B}}/tcc.txt # the C library is that of ph
+          OPTIONS: >-
+            -DONE_SOURCE=1 -DTCC_VERSION=\"0.9.28\" -DCONFIG_TCC_PREDEFS=0 -DTCC_LIBTCC1=\"\" -DCONFIG_TCC_BACKTRACE=0 -DCONFIG_TCC_BCHECK=0 -Dopen=cc_open -Dread=cc_read -Dlseek=cc_seek -Dclose=cc_close
+            {{if contains "linux" .TARGET}}-DCONFIG_TRIPLET=\"{{index (splitList "-" .TARGET) 0}}-linux-gnu\" {{if contains "musl" .TARGET}}-DCONFIG_TCC_MUSL{{end}}{{end}}
+
+  cares: # DNS
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: cares
+          URL: https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz
+          FILES: deps/cares/src/lib/*.c deps/cares/src/lib/*/*.c
+          THEN: >- # Apple's header is not there without its SDK, and these two numbers are all that is wanted of it
+            true > deps/cares/src/lib/ares_config.h && mkdir -p deps/cares/src/lib/SystemConfiguration
+            && printf '#define kSCNetworkFlagsReachable 2\n#define kSCNetworkReachabilityFlagsConnectionOnTraffic 8\n' > deps/cares/src/lib/SystemConfiguration/SCNetworkConfiguration.h
+          OPTIONS: >-
+            -Ideps/cares/include -Ideps/cares/src/lib -Ideps/cares/src/lib/include -DCARES_BUILDING_LIBRARY -DCARES_STATICLIB {{if .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00{{else}}-DHAVE_CONFIG_H -D_GNU_SOURCE -D_DARWIN_C_SOURCE {{range splitList " "
+            "AF_INET6 ARPA_INET_H ARPA_NAMESER_COMPAT_H ARPA_NAMESER_H ASSERT_H CLOCK_GETTIME_MONOTONIC CONNECT DLFCN_H ERRNO_H POLL_H POLL PIPE FCNTL FCNTL_H FCNTL_O_NONBLOCK FREEADDRINFO GETADDRINFO GETENV GETHOSTNAME GETNAMEINFO GETTIMEOFDAY IF_INDEXTONAME IF_NAMETOINDEX INET_NTOP INET_PTON INTTYPES_H
+            IOCTL IOCTL_FIONBIO IOCTL_SIOCGIFADDR LIMITS_H LONGLONG MEMMEM NETDB_H NETINET_IN_H NETINET_TCP_H NET_IF_H PF_INET6 RECV RECVFROM SEND SENDTO SETSOCKOPT SIGNAL_H STRNLEN STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDBOOL_H STDINT_H STDLIB_H STRCASECMP STRDUP STRINGS_H STRING_H STRNCASECMP STRUCT_ADDRINFO
+            STRUCT_IN6_ADDR STRUCT_SOCKADDR_IN6 STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_IOCTL_H SYS_PARAM_H SYS_RANDOM_H SYS_SELECT_H SYS_SOCKET_H SYS_STAT_H SYS_TIME_H SYS_TYPES_H SYS_UIO_H TIME_H IFADDRS_H GETIFADDRS UNISTD_H WRITEV STAT PTHREAD_H"}}-DHAVE_{{.}}=1 {{end}}
+            -DGETHOSTNAME_TYPE_ARG2=size_t "-DGETNAMEINFO_TYPE_ARG1=struct sockaddr *" -DGETNAMEINFO_TYPE_ARG2=socklen_t -DGETNAMEINFO_TYPE_ARG46=socklen_t -DGETNAMEINFO_TYPE_ARG7=int
+            -DRECV_TYPE_ARG1=int "-DRECV_TYPE_ARG2=void *" -DRECV_TYPE_ARG3=size_t -DRECV_TYPE_ARG4=int -DRECV_TYPE_RETV=ssize_t -DSEND_TYPE_ARG1=int "-DSEND_TYPE_ARG2=const void *" -DSEND_TYPE_ARG3=size_t -DSEND_TYPE_ARG4=int -DSEND_TYPE_RETV=ssize_t
+            -DRECVFROM_TYPE_ARG1=int "-DRECVFROM_TYPE_ARG2=void *" -DRECVFROM_TYPE_ARG3=size_t -DRECVFROM_TYPE_ARG4=int "-DRECVFROM_TYPE_ARG5=struct sockaddr *" "-DRECVFROM_TYPE_ARG6=socklen_t *" -DRECVFROM_TYPE_RETV=ssize_t
+            {{if contains "macos" .TARGET}}-DHAVE_KQUEUE=1 -DHAVE_SYS_EVENT_H=1 -DHAVE_ARC4RANDOM_BUF=1 -DHAVE_CONNECTX=1 -DHAVE_AVAILABILITYMACROS_H=1{{else}}-DHAVE_PIPE2=1 -DHAVE_EPOLL=1 -DHAVE_SYS_EPOLL_H=1 -DHAVE_GETRANDOM=1 -DHAVE_MSG_NOSIGNAL=1 {{if not (contains "musl" .TARGET)}}-DHAVE_GETSERVBYPORT_R=1 -DHAVE_GETSERVBYNAME_R=1 -DGETSERVBYPORT_R_ARGS=6 -DGETSERVBYNAME_R_ARGS=6 {{end}}{{end}}{{end}}
+
+  impersonate: # a second curl, whose connections are those of a browser. Its archives are made by its authors, for every system: what is in them has the names of our curl and of our
+    internal: true # libraries, so each gets ci_ in front
+    label: impersonate for {{.TARGET}}
+    deps: [rust]
+    status: ['test -s {{.B}}/impersonate.a']
+    vars:
+      VERSION: v2.5.0
+      CPU: '{{index (splitList "-" .TARGET) 0}}'
+      NAME: '{{if .WIN}}{{if eq .CPU "aarch64"}}arm64{{else}}{{.CPU}}{{end}}-win32{{else if contains "macos" .TARGET}}{{if eq .CPU "aarch64"}}arm64{{else}}{{.CPU}}{{end}}-macos{{else}}{{regexReplaceAll "(gnu|musl).*" .TARGET "$1"}}{{end}}'
+      IN: 'deps/impersonate-{{.NAME}}'
+    cmds:
+      - '"{{.HX}}" -delpathseg 0 https://github.com/lexiforest/curl-impersonate/releases/download/{{.VERSION}}/libcurl-impersonate-{{.VERSION}}.{{.NAME}}.tar.gz {{.IN}} > /dev/null'
+      - |
+        mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
+        cat > {{.B}}/names.c <<'END'
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        static int by(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
+        int main(int n, char **v) { // the names that an archive defines, once each: its index has them. As "name ci_name", after the first letters, that are skipped
+            FILE *f = fopen(v[1], "rb");
+            unsigned char h[68];
+            if (!f || fread(h, 1, 68, f) != 68) return 1;
+            size_t len = strtoul((char *)h + 56, 0, 10), k = 0, all, skip = atoi(v[2]);
+            unsigned char *p = malloc(len + 1), *s = p;
+            if (fread(p, 1, len, f) != len) return 1;
+            p[len] = 0;
+            if (h[8] == '#') { s += atoi((char *)h + 11); all = *(unsigned *)s / 8; s += 4 + all * 8 + 4; } // of a Mac: how long, places, how long, names
+            else { all = s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3]; s += 4 + all * 4; }
+            char **l = malloc(all * sizeof *l);
+            for (; k < all && s < p + len; s += strlen((char *)s) + 1) if (*s) l[k++] = (char *)s;
+            qsort(l, k, sizeof *l, by);
+            for (size_t i = 0; i < k; i++) if (!i || strcmp(l[i], l[i - 1])) printf("%s %.*sci_%s\n", l[i], (int)skip, l[i], l[i] + skip);
+            return !k;
+        }
+        END
+      - '"{{.ZIG}}" cc -O1 {{.B}}/names.c -o {{.B}}/names{{exeExt}}'
+      - rm -f {{.B}}/ci.a && "{{.ZIG}}" ar qcLs {{.B}}/ci.a {{if .WIN}}{{.IN}}/lib/libcurl-impersonate.lib {{.IN}}/lib/curl-impersonate/*.lib{{else}}{{.IN}}/libcurl-impersonate.a{{end}}
+      - '{{.B}}/names{{exeExt}} {{.B}}/ci.a {{if contains "macos" .TARGET}}1{{else}}0{{end}} > {{.B}}/names.txt'
+      - >-
+        tools/rust/toolchains/{{.RUST_VERSION}}-{{.RUST_HOST}}/lib/rustlib/{{.RUST_HOST}}/bin/rust-objcopy{{exeExt}} --redefine-syms={{.B}}/names.txt --strip-debug {{if .WIN}}--remove-section=.drectve{{end}}
+        {{.B}}/ci.a {{.B}}/impersonate.a && rm {{.B}}/ci.a
+
+  zstd: # what is compressed, in other ways
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: zstd
+          FILES: deps/zstd/lib/common/*.c deps/zstd/lib/compress/*.c deps/zstd/lib/decompress/*.c
+          URL: github://facebook/zstd?ref=v1.6.0
+          HOW: ' '
+          OPTIONS: -DXXH_NAMESPACE=ZSTD_ -DZSTD_DISABLE_ASM
+
+  brotli:
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: brotli
+          FILES: deps/brotli/c/common/*.c deps/brotli/c/dec/*.c deps/brotli/c/enc/*.c
+          URL: github://google/brotli?ref=v1.2.1
+          HOW: ' '
+          OPTIONS: -Ideps/brotli/c/include
+
+  bzip2:
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: bzip2
+          FILES: '{{range splitList " " "blocksort huffman crctable randtable compress decompress bzlib"}}deps/bzip2/{{.}}.c {{end}}'
+          URL: https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+
+  xz:
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: xz
+          FILES: >-
+            deps/xz/src/liblzma/common/*.c deps/xz/src/liblzma/delta/*.c deps/xz/src/liblzma/lz/*.c deps/xz/src/liblzma/simple/*.c deps/xz/src/liblzma/lzma/*.c deps/xz/src/liblzma/rangecoder/price_table.c
+            {{range splitList " " "check crc32_fast crc64_fast sha256"}}deps/xz/src/liblzma/check/{{.}}.c {{end}} deps/xz/src/common/tuklib_cpucores.c deps/xz/src/common/tuklib_physmem.c
+          URL: https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz
+          THEN: for f in deps/xz/src/liblzma/lzma/*_tablegen.c; do if test -f $f; then rm $f; fi; done
+          OPTIONS: >-
+            {{range splitList " " "liblzma/api liblzma/common liblzma/check liblzma/lz liblzma/rangecoder liblzma/lzma liblzma/delta liblzma/simple common"}}-Ideps/xz/src/{{.}} {{end}}
+            {{range splitList " " "STDBOOL_H _BOOL STDINT_H INTTYPES_H CHECK_CRC32 CHECK_CRC64 CHECK_SHA256 MF_HC3 MF_HC4 MF_BT2 MF_BT3 MF_BT4 ENCODERS DECODERS LZIP_DECODER"}}-DHAVE_{{.}} {{end}}
+            {{range $w := splitList " " "ENCODER DECODER"}}{{range splitList " " "LZMA1 LZMA2 DELTA X86 ARM ARMTHUMB ARM64 POWERPC IA64 SPARC RISCV"}}-DHAVE_{{$w}}_{{.}} {{end}}{{end}}
+            -DLZMA_API_STATIC -DHAVE_VISIBILITY=0 -DTUKLIB_SYMBOL_PREFIX=lzma_ -DTUKLIB_FAST_UNALIGNED_ACCESS -DMYTHREAD_{{if .WIN}}VISTA{{else}}POSIX{{end}}
+
+  archive: # libarchive: zip, tar and the others. What its configure would find is said here
+    internal: true
+    deps: [zlib, zstd, bzip2, xz, aws-lc] # it needs their headers
+    cmds:
+      - task: lib
+        vars:
+          NAME: archive
+          FILES: deps/archive/libarchive/*.c
+          URL: https://github.com/libarchive/libarchive/releases/download/v3.8.12/libarchive-3.8.12.tar.gz
+          OPTIONS: >-
+            -DPLATFORM_CONFIG_H='<stddef.h>' -DLIBARCHIVE_STATIC -DLZMA_API_STATIC -DSTDC_HEADERS -Ideps/zstd/lib -Ideps/bzip2 -Ideps/xz/src/liblzma/api -Ideps/zlib -Ideps/aws-lc/aws-lc/include
+            {{range splitList " " "MD5 SHA1 SHA256 SHA384 SHA512"}}-DARCHIVE_CRYPTO_{{.}}_OPENSSL {{end}}
+            {{range splitList " " "ZLIB_H LIBZ BZLIB_H LIBBZ2 LZMA_H LIBLZMA ZSTD_H LIBZSTD ZSTD_compressStream LIBCRYPTO OPENSSL_EVP_H PKCS5_PBKDF2_HMAC_SHA1 CTYPE_H ERRNO_H FCNTL_H INTTYPES_H LIMITS_H LOCALE_H SIGNAL_H STDARG_H STDINT_H STDLIB_H
+            STRING_H TIME_H WCHAR_H WCTYPE_H UNISTD_H DIRENT_H SYS_STAT_H SYS_TIME_H SYS_TYPES_H INTMAX_T UINTMAX_T WCHAR_T MBRTOWC WCRTOMB WCTOMB WCSCMP WCSCPY WCSLEN WMEMCMP WMEMCPY WMEMMOVE MEMMOVE MEMSET STRCHR STRDUP STRERROR STRRCHR VPRINTF
+            SETLOCALE EILSEQ STRFTIME TZSET FTRUNCATE MKDIR GETPID FSTAT DECL_INT32_MAX DECL_INT32_MIN DECL_INT64_MAX DECL_INT64_MIN DECL_INTMAX_MAX DECL_INTMAX_MIN DECL_SIZE_MAX DECL_SSIZE_MAX DECL_UINT32_MAX DECL_UINT64_MAX DECL_UINTMAX_MAX"}}-DHAVE_{{.}} {{end}}
+            {{if .WIN}}{{range splitList " " "IO_H WINDOWS_H WINCRYPT_H WINIOCTL_H BCRYPT_H _FSEEKI64 CTIME_S LOCALTIME_S GMTIME_S"}}-DHAVE_{{.}} {{end}}-DSIZEOF_WCHAR_T=2 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Duid_t=short -Dgid_t=short -Did_t=int
+            {{else}}{{range splitList " " "PWD_H GRP_H POLL_H LANGINFO_H SPAWN_H SYS_WAIT_H SYS_PARAM_H SYS_IOCTL_H SYS_SELECT_H SYS_UTSNAME_H SYS_STATVFS_H PATHS_H UTIME_H CHOWN CHROOT FCHDIR FCHMOD FCHOWN FCNTL FDOPENDIR FORK FSTATAT FUTIMENS FUTIMES GETEUID
+            GETGRGID_R GETGRNAM_R GETPWNAM_R GETPWUID_R GMTIME_R LCHOWN LINK LINKAT LOCALTIME_R LSTAT LUTIMES MKFIFO MKNOD MKSTEMP NL_LANGINFO OPENAT PIPE POLL POSIX_SPAWNP READDIR_R READLINK READLINKAT SELECT SETENV SIGACTION STATVFS FSTATVFS SYMLINK
+            TIMEGM UNLINKAT UNSETENV UTIME UTIMENSAT UTIMES VFORK FSEEKO NANOSLEEP STRUCT_TM_TM_GMTOFF"}}-DHAVE_{{.}} {{end}}-DSIZEOF_WCHAR_T=4 -D_FILE_OFFSET_BITS=64
+            {{range splitList " " (ternary "SYS_MOUNT_H COPYFILE_H SYS_DISK_H STATFS FSTATFS CHFLAGS FCHFLAGS LCHFLAGS LCHMOD ARC4RANDOM_BUF STRUCT_STAT_ST_MTIMESPEC_TV_NSEC STRUCT_STAT_ST_FLAGS STRUCT_STAT_ST_BIRTHTIME STRUCT_STATFS_F_NAMEMAX"
+            "SYS_STATFS_H LINUX_FS_H LINUX_FIEMAP_H LINUX_TYPES_H LINUX_MAGIC_H SYS_MOUNT_H SYS_VFS_H SYS_SYSMACROS_H STATFS FSTATFS STRERROR_R DECL_STRERROR_R STRUCT_STAT_ST_MTIM_TV_NSEC STRUCT_STATVFS_F_NAMEMAX" (contains "macos" .TARGET))}}-DHAVE_{{.}} {{end}}
+            {{if not (contains "macos" .TARGET)}}-D_GNU_SOURCE -DMAJOR_IN_SYSMACROS{{end}}{{end}}
+
+  webp: # images, for stdlibx.rs
+    internal: true
+    cmds:
+      - task: lib
+        vars:
+          NAME: webp
+          FILES: deps/webp/src/dec/*.c deps/webp/src/dsp/*.c deps/webp/src/enc/*.c deps/webp/src/utils/*.c deps/webp/sharpyuv/*.c
+          URL: github://webmproject/libwebp?ref=v1.6.0
+          HOW: ' '
+          OPTIONS: -Ideps/webp -DWEBP_USE_THREAD
+
   rustlibs: # Turso, SQLite done again, and JSONata, in one archive with src/stdlibx.rs. cargo is the only build system in use, since for a Rust library there is no other way: its C goes to zig
     internal: true
     label: rustlibs for {{.TARGET}}
@@ -162,16 +381,13 @@ tasks:
       - >-
         mkdir -p build/rust && cp deps/turso/Cargo.lock build/rust/ && printf '%s\n' '[package]' 'name = "stdlibx"' 'version = "0.0.0"' 'edition = "2024"' '[lib]' 'path = "../../src/stdlibx.rs"' 'crate-type = ["staticlib"]' '[dependencies]'
         'turso_sdk_kit = { path = "turso" }' 'jsonata-rs = { path = "../../deps/jsonata" }' 'serde_json = { version = "1", features = ["preserve_order"] }' 'html5ever = "0.40.1"' 'selectors = "0.44.0"' 'cssparser = "0.38.0"' 'precomputed-hash = "0.1.1"' 'encoding_rs = "0.8.44"'
-        'xot = "0.31.2"' 'xee-xpath-compiler = "0.1.5"' > build/rust/Cargo.toml
+        'xot = "0.31.2"' 'xee-xpath-compiler = "0.1.5"' 'notify-debouncer-full = "0.8.0"' 'glob = "0.3"'
+        'image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp", "ico"] }' 'fast_image_resize = { version = "6.2.0", features = ["image"] }' 'jpeg-encoder = { version = "0.7.1", features = ["simd"] }' 'ravif = { version = "0.13.0", default-features = false, features = ["threading"] }' 'resvg = "0.51.0"' 'moxcms = "0.8.2"' 'mail-parser = { version = "1.1.2", features = ["full_encoding"] }' 'mail-builder = { version = "2.1.0", default-features = false }' > build/rust/Cargo.toml
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
         {{.RUST}} && tools/rust/bin/rustup target add {{.TO}} && export PATH="$PWD/{{dir .ZIG}}{{if eq OS "windows"}};$PWD/tools/rust/toolchains/$RUSTUP_TOOLCHAIN/lib/rustlib/{{.RUST_HOST}}/bin/self-contained;{{else}}:{{end}}$PATH" CC="zig cc" CC_KNOWN_WRAPPER_CUSTOM=zig AR=zig ARFLAGS=ar CRATE_CC_NO_DEFAULTS=1 CARGO_BUILD_WARNINGS=allow
         CFLAGS="-O3 -fno-sanitize=all" TARGET_CFLAGS="-target {{.TARGET}}" HOST_CFLAGS="{{if eq .TO .RUST_HOST}}-target {{.TARGET}}{{end}}" {{if ne OS "windows"}}CARGO_TARGET_{{.RUST_HOST | upper | replace "-" "_"}}_LINKER="$PWD/tools/rust/cc"{{end}} &&
         tools/rust/bin/cargo build --quiet --manifest-path build/rust/Cargo.toml --target-dir build/rust --release --target {{.TO}}
-      - if: '{{contains "macos" .TARGET}}' # what the system has and zig does not know, for the name of the time zone
-        cmd: >-
-          printf '%s\n' '--- !tapi-tbd' 'tbd-version: 4' 'targets: [arm64-macos, x86_64-macos]' "install-name: '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'" 'exports:' '  - targets: [arm64-macos, x86_64-macos]'
-          '    symbols: [_CFRelease, _CFStringGetBytes, _CFStringGetCStringPtr, _CFStringGetLength, _CFTimeZoneCopySystem, _CFTimeZoneGetName, _CFTimeZoneResetSystem]' '...' > {{.B}}/CoreFoundation.tbd
       - cp build/rust/{{.TO}}/release/libstdlibx.a {{.B}}/rust.a
 
   rust: # its compiler, in tools/ with all it has: what is on the computer is not touched
@@ -191,7 +407,7 @@ tasks:
       - task: lib
         vars:
           NAME: libuv
-          URL: github://libuv/libuv?ref=v1.52.1
+          URL: github://libuv/libuv?ref=v1.53.0
           HOW: ' '
           FILES: >-
             {{$d := "deps/libuv/src/"}}{{range splitList " " "fs-poll idna inet random strscpy strtok thread-common threadpool timer uv-common uv-data-getter-setters version"}}{{$d}}{{.}}.c {{end}}{{if .WIN}}{{$d}}win/*.c{{else}}{{range
@@ -208,7 +424,7 @@ tasks:
         vars:
           NAME: zlib
           FILES: deps/zlib/*.c
-          URL: github://madler/zlib?ref=v1.3.2
+          URL: github://madler/zlib?ref=v1.4
           HOW: ' '
           OPTIONS: '{{if not .WIN}}-DHAVE_UNISTD_H{{end}}'
 
@@ -235,10 +451,10 @@ tasks:
             {{$d := "-Ideps/aws-lc/aws-lc/"}}{{$d}}include {{$d}}third_party/s2n-bignum/include {{$d}}third_party/s2n-bignum/s2n-bignum-imported/include -DS2N_BN_HIDE_SYMBOLS=1 -DDISABLE_CPU_JITTER_ENTROPY=1 -fno-exceptions -fno-rtti
             {{if .WIN}}-DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00{{else if hasPrefix "linux" .KIND}}-D_XOPEN_SOURCE=700{{else}}-D_DARWIN_C_SOURCE{{end}}
 
-  nasm: # the assembler that AWS-LC wants for Windows. Compiled here: ready there is not one for each system
+  nasm: # the assembler that dav1d wants, and AWS-LC for Windows. Compiled here: ready there is not one for each system
     internal: true
     run: once
-    if: '{{and (contains "windows" .TARGET) (hasPrefix "x86_64" .TARGET)}}'
+    if: '{{hasPrefix "x86_64" .TARGET}}'
     deps: [zig, hx]
     status: ['test -f "{{.NASM}}"']
     cmds:
@@ -255,7 +471,7 @@ tasks:
         vars:
           NAME: nghttp2
           FILES: deps/nghttp2/lib/*.c
-          URL: https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.gz
+          URL: https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.gz
           OPTIONS: -Ideps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -DBUILDING_NGHTTP2 {{if .WIN}}-DHAVE_WINDOWS_H -DHAVE_GETTICKCOUNT64{{else}}-DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_CLOCK_GETTIME{{end}}
 
   nghttp3: # HTTP/3
@@ -283,26 +499,26 @@ tasks:
 
   curl: # HTTP and the like, for who asks
     internal: true
-    deps: [zlib, nghttp2, aws-lc, nghttp3, ngtcp2] # it needs their headers
+    deps: [zlib, brotli, zstd, nghttp2, aws-lc, nghttp3, ngtcp2] # it needs their headers
     cmds:
       - task: lib
         vars:
           NAME: curl
           FILES: deps/curl/lib/*.c deps/curl/lib/*/*.c
-          URL: https://curl.se/download/curl-8.22.0.tar.gz
+          URL: https://curl.se/download/curl-8.24.0.tar.gz
           # on macOS it asks for the proxies, and forgets them, so that the system sees to IPv4 addresses in networks without IPv4. zig does not have the headers for that
           THEN: >-
             rm -f deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir -p deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
             '#define SCDynamicStoreCopyProxies(x) 0' '#define CFRelease(x)' > deps/curl/lib/SystemConfiguration/SCDynamicStoreCopySpecific.h
           OPTIONS: >-
             -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/aws-lc/aws-lc/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DUSE_NGTCP2 -DUSE_NGHTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB -Ideps/ngtcp2/lib/includes -Ideps/ngtcp2/crypto/includes -Ideps/nghttp3/lib/includes -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
-            -DHAVE_LIBZ -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
-            "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDDEF_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
-            }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_SSIZE_T=8 -DSIZEOF_TIME_T=8 {{if
+            -DCURL_HAVE_ZLIB -DHAVE_BROTLI -DHAVE_ZSTD -Ideps/brotli/c/include -Ideps/zstd/lib -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
+            "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
+            }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_TIME_T=8 {{if
             .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DUSE_WIN32_IDN -DUSE_WIN32_CRYPTO -D_FILE_OFFSET_BITS=64 {{range splitList " " "CLOSESOCKET IOCTLSOCKET IOCTLSOCKET_FIONBIO IO_H SYS_UTIME_H"}}-DHAVE_{{.}}=1 {{end}}{{else}}-D_GNU_SOURCE {{range splitList " "
             "ALARM ARPA_INET_H FCNTL FCNTL_O_NONBLOCK FNMATCH FSEEKO GETEUID GETIFADDRS GETPWUID GETPWUID_R GMTIME_R IFADDRS_H IF_NAMETOINDEX IOCTL_FIONBIO NETDB_H NETINET_IN_H NETINET_TCP_H NETINET_UDP_H NET_IF_H PIPE POLL POLL_H PWD_H REALPATH SA_FAMILY_T SCHED_YIELD SENDMSG SIGACTION SIGSETJMP SOCKETPAIR STRERROR_R SUSECONDS_T SYS_IOCTL_H SYS_POLL_H SYS_SELECT_H SYS_UN_H THREADS_POSIX"
             }}-DHAVE_{{.}}=1 {{end}}{{if contains "macos" .TARGET}}-DHAVE_POSIX_STRERROR_R=1 -DHAVE_MACH_ABSOLUTE_TIME=1 -DHAVE_SYS_SOCKIO_H=1{{else}}-DHAVE_ACCEPT4=1 -DHAVE_EVENTFD=1 -DHAVE_SYS_EVENTFD_H=1 -DHAVE_PIPE2=1
-            -DHAVE_SENDMMSG=1 -DHAVE_LINUX_TCP_H=1 -DHAVE_MEMRCHR=1 {{if contains "musl" .TARGET}}-DHAVE_POSIX_STRERROR_R=1{{else}}-DHAVE_GLIBC_STRERROR_R=1{{end}}{{end}}{{end}}
+            -DHAVE_SENDMMSG=1 -DHAVE_MEMRCHR=1 {{if contains "musl" .TARGET}}-DHAVE_POSIX_STRERROR_R=1{{else}}-DHAVE_GLIBC_STRERROR_R=1{{end}}{{end}}{{end}}
 
   lib: # URL is an archive, HOW says to hx what to take of it, THEN prepares the files, and may do it again, FIRST what a target needs of its own
     internal: true
@@ -395,6 +611,7 @@ tasks:
     cmds:
       - {task: native, vars: {FILE: '{{.FILE}}', NAME: '{{.NAME}}', RUN: '{{.RUN}}'}}
       - {task: same, vars: {RUN: '{{.NAME}}{{exeExt}}', OUT: '{{.OUT}}', GOT: '{{.NAME}}.aot'}}
+      - rm -f "{{.NAME}}{{exeExt}}" "{{.NAME}}.pdb" # all together they are 8 GB
 
   same: # RUN writes what is in OUT, and ends well
     internal: true

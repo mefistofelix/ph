@@ -8,9 +8,21 @@
 #include "turso.h"
 #include "timelib.h"
 #define CURL_DISABLE_DEPRECATION // the names of PHP
+#include <locale.h>
 #include "curl/curl.h"
 #include "zlib.h"
+#include "archive.h"
+#include "archive_entry.h"
+#include "bzlib.h"
+#include "zstd.h"
+#include "lzma.h"
+#include "brotli/decode.h"
+#include "brotli/encode.h"
+#include "avif/avif.h"
 #include "llhttp.h"
+#include "libtcc.h"
+#include "ares.h"
+#include "ares_dns_record.h"
 #include "nghttp2/nghttp2.h"
 #include "yaml.h"
 #ifdef _WIN32
@@ -33,7 +45,8 @@
 #include "ngtcp2/ngtcp2_crypto_boringssl.h"
 #include "nghttp3/nghttp3.h"
 
-struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket, *node, *tokens, *xpath; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; CURLM *curl; uv_timer_t tick; struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; char *burst; struct Http *soon, *next; }; // what each thread has. eyes: see Door
+typedef struct { Th *th; const struct CurlLib *l; CURLM *m; uv_timer_t tick; } Curls; // the transfers of a thread, with one of the two curls
+struct Stdx { struct Zone *zones; timelib_tzinfo *zone; Value regex; pcre2_match_context *match; pcre2_jit_stack *stack; int wrong; Type *pdo, *query, *stream, *proc, *handle, *socket, *node, *tokens, *xpath; Value io_error, std[3], heads; uv_loop_t *uv; uv_async_t always; Curls curls[2];  struct Eye *eyes; void *look, *peer; char *spare, *wire; size_t nspare; X509_STORE *roots; Str *line; char *burst; struct Http *soon, *next; ares_channel_t *dns; uv_timer_t dns_tick; struct Watch *dns_on; Value dns_how; }; // what each thread has. eyes: see Door
 static struct Stdx *stdx_of(Th *th) { struct Std *s = std_of(th); if (!s->x) s->x = keep(th, sizeof *s->x); return s->x; }
 
 // --------------------------------------------------------------------------- dates: timelib, as in PHP
@@ -1038,6 +1051,8 @@ static void sock_mine(uv_os_sock_t s) { SetHandleInformation((HANDLE)s, HANDLE_F
 #define uv_os_poll WSAPoll
 static int sock_lend(uv_os_sock_t s) { HANDLE h, me = GetCurrentProcess(); return DuplicateHandle(me, (HANDLE)s, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS) ? _open_osfhandle((intptr_t)h, 0) : -1; } // as a number for a child
 static uv_os_sock_t sock_given(int fd) { return (uv_os_sock_t)_get_osfhandle(fd); }
+#define sock_back(fd)
+#define sock_door(s)
 static uv_os_sock_t sock_accept(uv_os_sock_t s) { // accept() here looks if somebody is there, and then waits: if another thread or process took them meanwhile it stays there, also if the socket never waits. This gives up
     if (WSAPoll(&(WSAPOLLFD){.fd = s, .events = POLLIN}, 1, 0) < 1) { WSASetLastError(WSAEWOULDBLOCK); return INVALID_SOCKET; }
     struct sockaddr_storage at;
@@ -1087,6 +1102,9 @@ static void sock_mine(int s) { fcntl(s, F_SETFD, FD_CLOEXEC); fcntl(s, F_SETFL, 
 #define uv_os_poll poll
 static int sock_lend(int s) { return dup(s); }
 static int sock_given(int fd) { return fd; }
+// Whether accept() waits is said by a flag that all the processes with this socket share, and libuv clears it in what it gives to a child. It is put back at once; if a thread loses a race just then, it waits a moment and not for the next connection
+#define sock_back(fd) sock_mine(fd)
+#define sock_door(s) setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 1000}, sizeof(struct timeval))
 #define sock_accept(s) accept(s, NULL, NULL)
 #define sock_limit(s, t) setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &(struct timeval){(time_t)t, (int)((t - (double)(time_t)t) * 1e6) + 1}, sizeof(struct timeval))
 #define sock_again(s) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) // after a restart
@@ -1531,7 +1549,7 @@ static void uv_shut(uv_handle_t *h, void *x) {
     if (h->type == UV_TCP || h->type == UV_NAMED_PIPE) stream_shut(h->data); // it was connecting
     else if (!uv_is_closing(h)) uv_close(h, NULL);
 }
-static void curl_leave(Th *th);
+static void curl_leave(Th *th), dns_leave(Th *th);
 static void doors_leave(Th *th), looks_over(struct Stdx *x);
 static void uv_end(Th *th) { // the values are gone already: what is left is ours
     struct Stdx *x = stdx_of(th);
@@ -1540,6 +1558,7 @@ static void uv_end(Th *th) { // the values are gone already: what is left is our
     for (int i = 0; i < 3; i++) drop(th, x->std[i]);
     if (!x->uv) return;
     curl_leave(th);
+    dns_leave(th);
     doors_leave(th);
     uv_walk(x->uv, uv_shut, NULL);
     uv_run(x->uv, UV_RUN_DEFAULT);
@@ -2341,6 +2360,7 @@ static Value door_wait(Th *th, Door *d, double limit) {
     return NIL;
 }
 static Value door_value(Th *th, uv_os_sock_t fd) { // of a socket that listens
+    sock_door(fd);
     Stream *s = stream_new(th, S_DOOR);
     s->door = calloc(1, sizeof *s->door);
     s->door->fd = fd;
@@ -4366,6 +4386,513 @@ STD(xpath_quote) { // a text as XPath writes it: no quote can be inside its own 
 STD(xpath_query) { return dom_path(th, "query", v); }
 STD(xpath_evaluate) { return dom_path(th, "evaluate", v); }
 
+// ---- files that change: what notify sees, see stdlibx.rs. Its threads call watch_tell, and the coroutine that waits gets all there is
+
+typedef struct { PhJob j; void *of; Text *paths, *skip; size_t npaths, nskip; Value hold; bool all, gone; double delay, poll; atomic_int told; char why[300]; } Watcher; // told: how many times, not seen here yet
+void *watch_new(const Text *paths, size_t n, const Text *skip, size_t m, bool all, double delay, double poll, void (*tell)(void *), void *to, void (*wrong)(void *, Text)), watch_take(void *of, void (*each)(void *, Text, Text, Text), void *to), watch_end(void *of);
+static void watch_tell(void *x) { Watcher *w = x; w->told++; ph_done(w->j.th, (PhTicket){0}, (PhValue){PH_JOB, .i = (i64)(intptr_t)w}); }
+static void watch_wrong(void *x, Text t) { Watcher *w = x; snprintf(w->why, sizeof w->why, "%.*s", (int)t.len, t.s); }
+static void watch_one(void *to, Text what, Text path, Text from) {
+    Said *a = to;
+    Arr *e = arr_new(a->th);
+    arr_put(a->th, e, "type", STR(str_new(a->th, what.s, what.len)));
+    arr_put(a->th, e, *what.s == 'e' ? "message" : "path", STR(str_new(a->th, path.s, path.len)));
+    if (from.len) arr_put(a->th, e, "from", STR(str_new(a->th, from.s, from.len)));
+    arr_push(a->th, a->out.a, ARR(e));
+}
+static Value watch_list(Th *th, Watcher *w) { Said a = {th, ARR(arr_new(th))}; watch_take(w->of, watch_one, &a); if (a.out.a->count) return a.out; drop(th, a.out); return (Value){.t = T_UNDEF}; }
+static void watch_free(Th *th, void *x) {
+    Watcher *w = x;
+    if (w->of) watch_end(w->of);
+    w->of = NULL; w->gone = true;
+    if (!w->told) unmem(th, w);
+}
+static Value watch_told(Th *th, PhJob *j) {
+    Watcher *w = (Watcher *)j;
+    w->told--;
+    if (w->gone && !w->told) unmem(th, w);
+    else if (w->of && task_at(th, j->who)) return watch_list(th, w);
+    return (Value){.t = T_UNDEF};
+}
+static void watch_open(PhJob *j) { Watcher *w = (Watcher *)j; w->of = watch_new(w->paths, w->npaths, w->skip, w->nskip, w->all, w->delay, w->poll, watch_tell, w, watch_wrong); }
+static Value watch_opened(Th *th, PhJob *j) {
+    Watcher *w = (Watcher *)j;
+    unmem(th, w->paths);
+    drop(th, w->hold);
+    if (!w->of) { Value e = error_new(th, "Error", "watch(): %s", w->why); unmem(th, w); th->failed = true; return e; }
+    j->after = watch_told;
+    return thing(th, thing_type(th, "Watcher", watch_free, NULL, NULL), w);
+}
+STD(_watch) { // $paths, $ignore, $recursive, $delay, $poll
+    Watcher *w = memset(mem(th, NULL, sizeof *w), 0, sizeof *w);
+    u32 np = v[0].a->count, ns = v[1].a->count, k = 0;
+    Text *t = mem(th, NULL, (np + ns + 1) * sizeof(Text));
+    w->hold = ARR(arr_new(th));
+    for (int i = 0; i < 2; i++) EACH(v[i].a, at, x) { Value s = STR(to_str(th, x)); arr_push(th, w->hold.a, s); t[k++] = text_of(&s); }
+    w->j.work = watch_open; w->j.after = watch_opened;
+    w->paths = t; w->npaths = np; w->skip = t + np; w->nskip = ns; w->all = v[2].i; w->delay = v[3].d; w->poll = v[4].d;
+    return ph_job(th, &w->j);
+}
+STD(watch_next) {
+    Watcher *w = THING(*v);
+    if (!w->of) return NIL;
+    if (task_at(th, w->j.who)) RAISE("Error", "(): somebody else is waiting already");
+    Value l = watch_list(th, w);
+    if (l.t != T_UNDEF) return l;
+    w->j.who = ph_waits(th, v[1].t == T_FLT ? v[1].d : -1);
+    return NIL;
+}
+STD(watch_close) {
+    Watcher *w = THING(*v);
+    if (w->of) { watch_end(w->of); w->of = NULL; ends(th, w->j.who, NIL); }
+    return NIL;
+}
+
+// ---- C compiled here, by TinyCC. Its headers and the few functions it needs are inside of ph, so it is built to ask for its files here
+static const char cc_own[] = { // \1, the name and a new line before each
+#embed "tcc.txt"
+, 0};
+static thread_local struct { char *s; size_t n, at; } cc_files[64]; // TinyCC calls from the thread that asked
+int cc_open(const char *name, int how, ...) {
+    int i = 0;
+    while (i < 64 && cc_files[i].s) i++;
+    if (i == 64) return -1;
+    char path[1024], *up;
+    snprintf(path, sizeof path, "\1%s\n", name);
+    while ((up = strstr(path, "/../"))) { char *b = up; while (b > path && *--b != '/') {} memmove(b, up + 3, strlen(up + 3) + 1); }
+    size_t len;
+    char *s = NULL;
+    if (!strncmp(path, "\1/tcc/", 6)) {
+        const char *at = strstr(cc_own, (path[5] = 1, path + 5));
+        if (at) { at += strlen(path + 5); len = strcspn(at, "\1"); s = memcpy(malloc(len + 1), at, len); }
+    } else s = file_read(name, &len);
+#ifdef PH_AOT
+    if (!s) s = disk_read(name, &len);
+#endif
+    if (!s) return -1;
+    cc_files[i].s = s; cc_files[i].n = len; cc_files[i].at = 0;
+    return i + 1000;
+}
+i64 cc_read(int d, void *to, unsigned n) {
+    typeof(*cc_files) *f = cc_files + d - 1000;
+    if (n > f->n - f->at) n = f->n - f->at;
+    memcpy(to, f->s + f->at, n);
+    f->at += n;
+    return n;
+}
+long cc_seek(int d, long at, int from) { typeof(*cc_files) *f = cc_files + d - 1000; size_t to = at + (from == SEEK_SET ? 0 : from == SEEK_CUR ? f->at : f->n); return f->at = to > f->n ? f->n : to; }
+int cc_close(int d) { free(cc_files[d - 1000].s); cc_files[d - 1000].s = NULL; return 0; }
+static void cc_said(void *x, const char *m) { Said *d = x; if (d->out.t != T_STR) d->out = STR(str_new(d->th, "", 0)); else d->out.s = str_add(d->th, d->out.s, "\n", 1); d->out.s = str_add(d->th, d->out.s, m, strlen(m)); }
+static void *cc_symbol(void *s, const char *name) { return tcc_get_symbol(s, name); }
+STD(cc) { // what it makes stays, as a library that has been loaded
+    Type *t = c_names(th, v);
+    if (!t && v[0].t != T_STR) RAISE("TypeError", "cc(): expected C, or the name of a file of C taken with require");
+    if (dry.on) return c_functions(th, NULL, NULL, NULL, t, t ? NULL : v[0].s);
+    static const char *const more[] = {
+#ifdef __x86_64__
+        "libtcc1.c",
+#else
+        "lib-arm64.c",
+#endif
+#ifdef _WIN32
+        "chkstk.S",
+#elifdef __x86_64__
+        "va_list.c",
+#else
+        "armflush.c",
+#endif
+        "stdatomic.c", "atomic.S", "builtin.c", "alloca.S"};
+    Said d = {.th = th};
+    TCCState *s = tcc_new();
+    tcc_set_error_func(s, &d, cc_said);
+    tcc_set_lib_path(s, "/tcc");
+    bool ok = !tcc_set_output_type(s, TCC_OUTPUT_MEMORY) && !(t ? tcc_add_file(s, t->name) : tcc_compile_string(s, v[0].s->s));
+    for (u32 i = 0; ok && i < sizeof more / sizeof *more; i++) { char f[32]; snprintf(f, sizeof f, "/tcc/lib/%s", more[i]); ok = !tcc_add_file(s, f); }
+    ok = ok && !tcc_relocate(s);
+    Value e = d.out.t == T_STR ? d.out : NIL;
+    if (!ok) { tcc_delete(s); th->failed = true; Value r = error_new(th, "Error", "cc(): %s", e.t == T_STR ? e.s->s : "it does not compile"); drop(th, e); return r; }
+    drop(th, e);
+    return c_functions(th, NULL, s, cc_symbol, t, t ? NULL : v[0].s);
+}
+
+// ---- images: what to do is a list, that stdlibx.rs does on another thread when the result is asked for
+
+typedef struct { Value plan, held; } Image; // held: the bytes that the plan points to
+typedef struct { PhJob j; Value json, path, held; bool look; void *made; Th *th; Value out; } Drawing;
+void *image_run(Text plan, Text path), image_made(void *made, void (*to)(void *, bool, Text, Text), void *x);
+typedef struct { avifDecoder *d; u32 w, h; u8 turn; bool alpha; u8 deep; Text icc; } Avif; // for stdlibx.rs. turn: as in EXIF
+const char *avif_open(Avif *a, const u8 *b, size_t len, u64 most) {
+    if (!avifPeekCompatibleFileType(&(avifROData){b, len})) return "";
+    avifDecoder *d = a->d = avifDecoderCreate();
+    if (!d) return "no memory";
+    d->ignoreExif = d->ignoreXMP = true;
+    d->strictFlags = AVIF_STRICT_ALPHA_ISPE_REQUIRED; // as Chrome: many files are wrong in what does not matter
+    if (most < d->imageSizeLimit) d->imageSizeLimit = most;
+    avifResult r = avifDecoderSetIOMemory(d, b, len);
+    if (!r) r = avifDecoderParse(d);
+    if (r) return avifResultToString(r);
+    avifImage *i = d->image;
+    u32 q = i->transformFlags & AVIF_TRANSFORM_IROT ? (4 - i->irot.angle) % 4 : 0; // quarters, clockwise
+    bool other = i->transformFlags & AVIF_TRANSFORM_IMIR;
+    if (other && !i->imir.axis) q = (q + 2) % 4; // upside down is left to right, and half a turn
+    a->w = i->width; a->h = i->height; a->alpha = d->alphaPresent; a->deep = i->depth;
+    a->turn = other ? (u8[]){2, 5, 4, 7}[q] : (u8[]){1, 6, 3, 8}[q];
+    a->icc = (Text){(char *)i->icc.data, i->icc.size};
+    return NULL;
+}
+const char *avif_read(Avif *a, u8 *to) {
+    avifResult r = avifDecoderNextImage(a->d);
+    if (r) return avifResultToString(r);
+    avifRGBImage o;
+    avifRGBImageSetDefaults(&o, a->d->image);
+    o.depth = 8; o.format = a->alpha ? AVIF_RGB_FORMAT_RGBA : AVIF_RGB_FORMAT_RGB; o.pixels = to; o.rowBytes = a->w * (a->alpha ? 4 : 3);
+    return (r = avifImageYUVToRGB(a->d->image, &o)) ? avifResultToString(r) : NULL;
+}
+void avif_close(Avif *a) { if (a->d) avifDecoderDestroy(a->d); }
+static void image_end(Th *th, void *x) { Image *m = x; drop(th, m->plan); drop(th, m->held); give(th, m, sizeof *m); }
+static bool image_from(Th *th, Value *in, Arr *held, Value *plan) { // a path, ["bytes": …], ["create": …] or an image
+    Value *b = in->t == T_ARR ? arr_get(in->a, "bytes") : NULL, *c = in->t == T_ARR ? arr_get(in->a, "create") : NULL;
+    if (in->t == T_MEM && in->m->type->end == image_end) {
+        Image *m = THING(*in);
+        *plan = copy(m->plan);
+        EACH(m->held.a, i, x) arr_push(th, held, copy(*x));
+        return true;
+    }
+    if (in->t != T_STR && (!b || b->t != T_STR) && !c) return false;
+    *plan = ARR(arr_new(th));
+    if (in->t == T_STR) arr_put(th, plan->a, "file", copy(*in));
+    else if (b) {
+        Arr *a = arr_make(th, 2);
+        arr_push(th, a, INT((i64)(intptr_t)b->s->s)); arr_push(th, a, INT(b->s->len));
+        arr_push(th, held, copy(*b));
+        arr_put(th, plan->a, "bytes", ARR(a));
+    } else arr_put(th, plan->a, "create", copy(*c));
+    arr_put(th, plan->a, "ops", ARR(arr_new(th)));
+    return true;
+}
+#define NOT_IMAGE RAISE("TypeError", "(): an image is a path, [\"bytes\": …], [\"create\": …] or another image")
+STD(image) {
+    Value plan, held = ARR(arr_new(th));
+    if (!image_from(th, v, held.a, &plan)) { drop(th, held); NOT_IMAGE; }
+    arr_put(th, writable(th, &plan), "o", copy(v[1]));
+    Image *m = take(th, sizeof *m);
+    *m = (Image){plan, held};
+    return thing(th, thing_type(th, "Image", image_end, NULL, NULL), m);
+}
+static Value image_op(Th *th, const char *name, int n, Value *v) {
+    Image *m = THING(*v);
+    Arr *op = arr_new(th);
+    if (*name) arr_push(th, op, TXT(name, strlen(name)));
+    for (int i = 1; i < n; i++) arr_push(th, op, copy(v[i]));
+    Arr *p = writable(th, &m->plan);
+    arr_push(th, writable(th, arr_get(p, "ops")), ARR(op));
+    return copy(*v);
+}
+#define IMAGE(name) STD(image_##name) { return image_op(th, #name, n, v); }
+IMAGE(resize) IMAGE(extract) IMAGE(extend) IMAGE(trim) IMAGE(rotate) IMAGE(flip) IMAGE(flop) IMAGE(blur) IMAGE(sharpen) IMAGE(greyscale) IMAGE(negate) IMAGE(gamma) IMAGE(linear) IMAGE(modulate) IMAGE(flatten) IMAGE(removeAlpha) IMAGE(ensureAlpha) IMAGE(jpeg) IMAGE(png) IMAGE(webp) IMAGE(avif) IMAGE(gif) IMAGE(tiff) IMAGE(raw)
+#undef IMAGE
+STD(image_toFormat) { return image_op(th, "", n, v); }
+STD(image_composite) { // each: ["input": an image, …]
+    Image *m = THING(*v);
+    Value list = ARR(arr_new(th)), plan;
+    EACH(v[1].a, i, x) {
+        Value *in = x->t == T_ARR ? arr_get(x->a, "input") : NULL;
+        if (!in || !image_from(th, in, writable(th, &m->held), &plan)) { drop(th, list); NOT_IMAGE; }
+        Value one = copy(*x);
+        arr_put(th, writable(th, &one), "input", plan);
+        arr_push(th, list.a, one);
+    }
+    Value r = image_op(th, "composite", 2, (Value[]){*v, list});
+    drop(th, list);
+    return r;
+}
+static void image_work(PhJob *j) { Drawing *d = (Drawing *)j; d->made = image_run(text_of(&d->json), d->path.t == T_STR ? text_of(&d->path) : (Text){"", 0}); }
+static void image_got(void *to, bool wrong, Text info, Text bytes) {
+    Drawing *d = to;
+    if (wrong) { d->out = error_new(d->th, "Error", "Image: %.*s", (int)info.len, info.s); d->th->failed = true; }
+    else d->out = d->look || d->path.t == T_STR ? json_value(d->th, info) : STR(str_new(d->th, bytes.s, bytes.len));
+}
+static Value image_over(Th *th, PhJob *j) {
+    Drawing *d = (Drawing *)j;
+    image_made(d->made, image_got, d);
+    Value out = d->out;
+    drop(th, d->json); drop(th, d->path); drop(th, d->held);
+    give(th, d, sizeof *d);
+    return out;
+}
+static Value image_go(Th *th, Value *v, bool look, Value path) {
+    Image *m = THING(*v);
+    Value plan = copy(m->plan), json = NIL;
+    if (look) arr_put(th, writable(th, &plan), "look", YES);
+    bool ok = json_of(th, &plan, &json);
+    drop(th, plan);
+    if (!ok) { th->failed = true; return json; }
+    Drawing *d = take(th, sizeof *d);
+    *d = (Drawing){.j = {.work = image_work, .after = image_over}, .json = json, .path = copy(path), .held = copy(m->held), .look = look, .th = th};
+    return ph_job(th, &d->j);
+}
+STD(image_toBuffer) { return image_go(th, v, false, NIL); }
+STD(image_toFile) { return image_go(th, v, false, v[1]); }
+STD(image_metadata) { return image_go(th, v, true, NIL); }
+STD(image_clone) {
+    Image *m = THING(*v), *c = take(th, sizeof *c);
+    *c = (Image){copy(m->plan), copy(m->held)};
+    return thing(th, v->m->type, c);
+}
+
+// ---- archives: libarchive reads and writes them, on another thread. What an archive has inside is an array, and ZipArchive in ph changes it: see the table at the end
+
+typedef struct { char *name, *link, *b; i64 size, mtime; int mode, at; bool crypt; } Packed; // b: what is inside, if it was asked for
+typedef struct { PhJob j; Value hold; const char *path, *from, *key, *old; Arr *want; Packed *all; u32 n, room; int format, filter; char why[400]; } Packing;
+static bool pack_no(Packing *p, const char *what, const char *why) { snprintf(p->why, sizeof p->why, "%s: %s", what, why ? why : "it failed"); return false; }
+static uv_file pack_fd(const char *path, int how) { uv_fs_t q; uv_file f = uv_fs_open(NULL, &q, path, how, 0666, NULL); uv_fs_req_cleanup(&q); return f; }
+static void pack_shut(uv_file f) { uv_fs_t q; if (f >= 0) uv_fs_close(NULL, &q, f, NULL); }
+static const char *pack_name(struct archive_entry *e) { const char *s = archive_entry_pathname_utf8(e); return s ? s : archive_entry_pathname(e); } // or as it is
+static void pack_call(struct archive_entry *e, const char *s) { if (!archive_entry_update_pathname_utf8(e, s)) archive_entry_set_pathname(e, s); }
+static struct archive *pack_open(Packing *p, const char *path, const char *key, uv_file *f) {
+    struct archive *a = archive_read_new();
+    archive_read_support_filter_all(a); archive_read_support_format_all(a);
+    if (key) archive_read_add_passphrase(a, key);
+    *f = pack_fd(path, UV_FS_O_RDONLY);
+    if (*f < 0) pack_no(p, path, uv_strerror(*f));
+    else if (archive_read_open_fd(a, *f, 1 << 16) == ARCHIVE_OK) return a;
+    else pack_no(p, path, archive_error_string(a));
+    archive_read_free(a); pack_shut(*f);
+    return NULL;
+}
+static bool pack_out(Packing *p, struct archive *a, struct archive_entry *e, const char *name, const char *to) { // under to, whatever the name says
+    struct archive *d = archive_write_disk_new();
+    archive_write_disk_set_options(d, ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_SECURE_NODOTDOT | ARCHIVE_EXTRACT_SECURE_SYMLINKS);
+    char b[8192];
+    const char *hard = archive_entry_hardlink_utf8(e);
+    if (hard && snprintf(b, sizeof b, "%s/%s", to, hard) < (int)sizeof b) archive_entry_update_hardlink_utf8(e, b);
+    bool ok = snprintf(b, sizeof b, "%s/%s", to, name + strspn(name, "/\\")) < (int)sizeof b;
+    if (!ok) pack_no(p, name, "its name is too long");
+    else {
+        pack_call(e, b);
+        int r = archive_read_extract2(a, e, d);
+        if (r < ARCHIVE_WARN) ok = pack_no(p, name, archive_error_string(a) ? archive_error_string(a) : archive_error_string(d));
+        else if (archive_write_finish_entry(d) < ARCHIVE_WARN) ok = pack_no(p, name, archive_error_string(d));
+    }
+    archive_write_free(d);
+    return ok;
+}
+#ifdef _WIN32
+#define NAMES_ARE_UTF8
+#else // libarchive asks what the bytes of a name are to the locale, that here is of this thread
+static void pack_locale(locale_t *was) { uselocale(*was); }
+static locale_t pack_utf8(void) { static locale_t l; if (!l) l = newlocale(LC_CTYPE_MASK, "C.UTF-8", 0); if (!l) l = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", 0); return l; }
+#define NAMES_ARE_UTF8 [[gnu::cleanup(pack_locale)]] locale_t was = uselocale(pack_utf8())
+#endif
+static void pack_read(PhJob *j) { // want: none for the list, or which entries. from: where they go, or their content is given
+    NAMES_ARE_UTF8;
+    Packing *p = (Packing *)j;
+    uv_file f;
+    struct archive *a = pack_open(p, p->path, p->key, &f);
+    if (!a) return;
+    struct archive_entry *e;
+    u32 left = p->want ? p->want->count : 1;
+    int r = 0;
+    for (int at = 0; left && (r = archive_read_next_header(a, &e)) >= ARCHIVE_WARN && r != ARCHIVE_EOF; at++) {
+        const char *name = pack_name(e), *link = archive_entry_symlink_utf8(e);
+        if (!name) name = "";
+        if (p->want) { if (!arr_at(p->want, at, NULL)) continue; left--; if (p->from) { if (!pack_out(p, a, e, name, p->from)) break; continue; } }
+        if (p->n == p->room) p->all = realloc(p->all, (p->room = p->room ? p->room * 2 : 64) * sizeof *p->all);
+        Packed *x = p->all + p->n++;
+        *x = (Packed){.name = strdup(name), .link = link ? strdup(link) : NULL, .size = archive_entry_size(e), .mtime = archive_entry_mtime(e), .mode = archive_entry_mode(e), .crypt = archive_entry_is_encrypted(e), .at = at};
+        if (!p->want) continue;
+        size_t room = x->size > 0 && x->size < 1 << 28 ? x->size + 1 : 1 << 16;
+        la_ssize_t k;
+        x->size = 0;
+        x->b = malloc(room);
+        while ((k = archive_read_data(a, x->b + x->size, room - x->size)) > 0) if ((size_t)(x->size += k) == room) x->b = realloc(x->b, room *= 2);
+        if (k < 0) { pack_no(p, name, archive_error_string(a)); break; }
+    }
+    if (left && r < ARCHIVE_WARN) pack_no(p, p->path, archive_error_string(a));
+    p->format = archive_format(a); p->filter = archive_filter_code(a, 0);
+    archive_read_free(a); pack_shut(f);
+}
+static bool pack_put(Packing *p, struct archive *w, Arr *x, const char *s, size_t n) { // the data of one
+    const char *name = arr_get(x, "name")->s->s;
+    while (n) { la_ssize_t k = archive_write_data(w, s, n); if (k <= 0) return pack_no(p, name, archive_error_string(w)); s += k; n -= k; }
+    return true;
+}
+static bool pack_one(Packing *p, struct archive *w, struct archive *a, Arr *x, int *at) {
+    const char *name = arr_get(x, "name")->s->s;
+    Value *old = arr_get(x, "at"), *data = arr_get(x, "data"), *file = arr_get(x, "file"), *how = arr_get(x, "method"), *k;
+    struct archive_entry *e = NULL, *own = NULL;
+    uv_file f = -1;
+    uv_stat_t s = {.st_mode = 0100644};
+    bool ok = true;
+    int r;
+    if (old) {
+        for (; *at <= old->i; ++*at) if ((r = archive_read_next_header(a, &e)) < ARCHIVE_WARN || r == ARCHIVE_EOF) return pack_no(p, name, "it is not in the archive any more");
+    } else {
+        e = own = archive_entry_new();
+        if (file) {
+            uv_fs_t q;
+            if ((f = pack_fd(file->s->s, UV_FS_O_RDONLY)) < 0 || uv_fs_fstat(NULL, &q, f, NULL) < 0) { ok = pack_no(p, file->s->s, uv_strerror(f < 0 ? f : UV_EIO)); goto end; }
+            s = q.statbuf;
+        } else if (data) s.st_size = data->s->len;
+        else s.st_mode = 0040755;
+        archive_entry_set_size(e, s.st_size);
+        archive_entry_set_mtime(e, file ? s.st_mtim.tv_sec : time(NULL), 0);
+        archive_entry_set_mode(e, s.st_mode);
+    }
+    pack_call(e, name);
+    if ((k = arr_get(x, "mtime")) && k->t == T_INT) archive_entry_set_mtime(e, k->i, 0);
+    if ((k = arr_get(x, "mode")) && k->t == T_INT) archive_entry_set_mode(e, k->i);
+    if ((archive_format(w) & ARCHIVE_FORMAT_BASE_MASK) == ARCHIVE_FORMAT_ZIP) {
+        i64 m = how && how->t == T_INT ? how->i : 8;
+        r = m == 0 ? archive_write_zip_set_compression_store(w) : m == 12 ? archive_write_zip_set_compression_bzip2(w) : m == 14 ? archive_write_zip_set_compression_lzma(w) : m == 95 ? archive_write_zip_set_compression_xz(w)
+            : m == 93 ? archive_write_zip_set_compression_zstd(w) : archive_write_zip_set_compression_deflate(w);
+        if (r < ARCHIVE_WARN) { ok = pack_no(p, name, archive_error_string(w)); goto end; }
+    }
+    if (archive_write_header(w, e) < ARCHIVE_WARN) ok = pack_no(p, name, archive_error_string(w));
+    else if (data) ok = pack_put(p, w, x, data->s->s, data->s->len);
+    else if (old || file) {
+        char *b = malloc(1 << 16);
+        i64 n;
+        uv_fs_t q;
+        while (ok && (n = old ? archive_read_data(a, b, 1 << 16) : uv_fs_read(NULL, &q, f, &(uv_buf_t){.base = b, .len = 1 << 16}, 1, -1, NULL)) != 0)
+            ok = n > 0 ? pack_put(p, w, x, b, n) : pack_no(p, name, old ? archive_error_string(a) : uv_strerror((int)n));
+        free(b);
+    }
+end:
+    if (own) archive_entry_free(own);
+    pack_shut(f);
+    return ok;
+}
+static void pack_write(PhJob *j) { // all of want, in that order: what was there in from, and what is new. It takes the place of path once it is complete
+    NAMES_ARE_UTF8;
+    Packing *p = (Packing *)j;
+    uv_file f = -1, g = -1;
+    struct archive *a = p->from ? pack_open(p, p->from, p->old, &f) : NULL, *w = archive_write_new();
+    char tmp[4096];
+    uv_fs_t q;
+    int at = 0, r;
+    if (p->from && !a) goto end;
+    r = p->format ? archive_write_set_format(w, p->format) : archive_write_set_format_filter_by_ext_def(w, p->path, ".zip");
+    if (r == ARCHIVE_OK && p->format) r = archive_write_add_filter(w, p->filter);
+    if (r == ARCHIVE_OK && p->key) {
+        archive_write_set_passphrase(w, p->key);
+        if (archive_write_set_options(w, "zip:encryption=aes256") != ARCHIVE_OK) { pack_no(p, p->path, "only a zip can have a password"); goto end; }
+    }
+    if (r < ARCHIVE_WARN) { pack_no(p, p->path, archive_error_string(w)); goto end; }
+    archive_write_set_options(w, "zip:hdrcharset=UTF-8"); archive_write_set_bytes_in_last_block(w, 1);
+    if (snprintf(tmp, sizeof tmp, "%s.%d.tmp", p->path, (int)uv_os_getpid()) >= (int)sizeof tmp || (g = pack_fd(tmp, UV_FS_O_WRONLY | UV_FS_O_CREAT | UV_FS_O_TRUNC)) < 0) { pack_no(p, p->path, uv_strerror(g)); goto end; }
+    bool ok = archive_write_open_fd(w, g) == ARCHIVE_OK || pack_no(p, p->path, archive_error_string(w));
+    for (u32 i = 0; ok && i < p->want->n; i++) if (p->want->v[i].t == T_ARR) ok = pack_one(p, w, a, p->want->v[i].a, &at);
+    if (ok && archive_write_close(w) < ARCHIVE_WARN) ok = pack_no(p, p->path, archive_error_string(w));
+    pack_shut(g);
+    if (a) { archive_read_free(a); a = NULL; pack_shut(f); }
+    r = ok ? uv_fs_rename(NULL, &q, tmp, p->path, NULL) : 0;
+    if (r < 0) ok = pack_no(p, p->path, uv_strerror(r));
+    if (!ok) uv_fs_unlink(NULL, &q, tmp, NULL);
+end:
+    archive_write_free(w);
+    if (a) { archive_read_free(a); pack_shut(f); }
+}
+static Value pack_over(Th *th, PhJob *j) { // the list, the contents, true, or why not
+    Packing *p = (Packing *)j;
+    Value out = YES;
+    if (j->work == pack_read && !p->from) {
+        out = ARR(arr_new(th));
+        for (u32 i = 0; i < p->n; i++) {
+            Packed *x = p->all + i;
+            if (p->want) arr_slot(th, out.a, x->at, NULL)[0] = TXT(x->b ? x->b : "", x->b ? x->size : 0);
+            else {
+                Arr *e = arr_new(th);
+                arr_put(th, e, "name", TXT(x->name, strlen(x->name))); arr_put(th, e, "at", INT(x->at)); arr_put(th, e, "size", INT(x->size)); arr_put(th, e, "mtime", INT(x->mtime)); arr_put(th, e, "mode", INT(x->mode));
+                if (x->link) arr_put(th, e, "link", TXT(x->link, strlen(x->link)));
+                if (x->crypt) arr_put(th, e, "encrypted", YES);
+                arr_push(th, out.a, ARR(e));
+            }
+            free(x->name); free(x->link); free(x->b);
+        }
+        free(p->all);
+        if (!p->want) { Arr *a = arr_new(th); arr_put(th, a, "list", out); arr_put(th, a, "format", INT(p->format)); arr_put(th, a, "filter", INT(p->filter)); out = ARR(a); }
+    }
+    if (*p->why) { drop(th, out); out = TXT(p->why, strlen(p->why)); }
+    drop(th, p->hold);
+    give(th, p, sizeof *p);
+    return out;
+}
+static Value pack_job(Th *th, void (*work)(PhJob *), int n, Value *v, Packing how) {
+    Packing *p = take(th, sizeof *p);
+    *p = how;
+    p->j.work = work; p->j.after = pack_over;
+    p->hold = ARR(arr_new(th));
+    for (int i = 0; i < n; i++) arr_push(th, p->hold.a, copy(v[i]));
+    return ph_job(th, &p->j);
+}
+#define ASTEXT(x) ((x).t == T_STR ? (x).s->s : NULL)
+STD(_pack_read) { return pack_job(th, pack_read, n, v, (Packing){.path = v->s->s, .key = ASTEXT(v[1]), .want = v[2].t == T_ARR ? v[2].a : NULL, .from = ASTEXT(v[3])}); } // $path, $password, $want, $to
+STD(_pack_write) { // $path, $password, $list, $from, $old password, $format, $filter
+    return pack_job(th, pack_write, n, v, (Packing){.path = v->s->s, .key = ASTEXT(v[1]), .want = v[2].a, .from = ASTEXT(v[3]), .old = ASTEXT(v[4]), .format = (int)v[5].i, .filter = (int)v[6].i});
+}
+
+// ---- mail, as arrays: see stdlibx.rs
+
+typedef void Mailed(void *, Text, const Text *, size_t);
+void mail_parse(Text t, Mailed *to, void *x), mail_build(Text j, const Text *data, size_t n, Mailed *to, void *x), mail_words(Text t, bool write, Mailed *to, void *x);
+static void mail_text(void *to, Text t, const Text *data, size_t n) { Said *a = to; a->out = STR(str_new(a->th, t.s, t.len)); }
+static void mail_read(void *to, Text t, const Text *data, size_t n) {
+    Said *a = to;
+    a->out = json_value(a->th, t);
+    for (size_t i = 0; i < n; i++) arr_put(a->th, writable(a->th, arr_at(writable(a->th, arr_get(a->out.a, "attachments")), i, NULL)), "data", STR(str_new(a->th, data[i].s, data[i].len)));
+}
+STD(mail_parse) { Said a = {th, NO}; mail_parse(text_of(v), mail_read, &a); return a.out; }
+STD(mb_decode_mimeheader) { Said a = {th, NO}; mail_words(text_of(v), false, mail_text, &a); return a.out; }
+STD(mb_encode_mimeheader) { Said a = {th, NO}; mail_words(text_of(v), true, mail_text, &a); return a.out; }
+STD(_mail_build) { // the message, and what is in each attachment
+    Said a = {th, NO};
+    Value json = NIL;
+    if (!json_of(th, v, &json)) { th->failed = true; return json; }
+    Text *data = take(th, (v[1].a->count + 1) * sizeof *data);
+    u32 k = 0, room = v[1].a->count + 1;
+    EACH(v[1].a, i, x) data[k++] = text_of(x);
+    mail_build(text_of(&json), data, k, mail_text, &a);
+    give(th, data, room * sizeof *data);
+    drop(th, json);
+    return a.out;
+}
+
+// ---- texts in other compressions: bzip2, Zstandard, Brotli
+
+static Value packed_text(Th *th, char *b, size_t n, bool ok) { Value r = ok ? TXT(b, n) : NO; free(b); return r; }
+#define UNPACK(name, open, step, more, over, close) STD(name) { /* step: takes from in, and puts at most sizeof b in b */ \
+    const u8 *in = (u8 *)v->s->s; size_t left = v->s->len; u8 b[1 << 14]; size_t got; Str *s = str_new(th, "", 0); \
+    open; \
+    do { got = 0; step; s = str_add(th, s, (char *)b, got); } while (more); \
+    bool ok = over; close; \
+    if (ok) return STR(s); \
+    drop(th, STR(s)); return io_wrong(th, 0, #name "(): data error"); }
+STD(bzcompress) {
+    unsigned size = v->s->len + v->s->len / 100 + 601;
+    char *b = malloc(size);
+    int e = BZ2_bzBuffToBuffCompress(b, &size, v->s->s, v->s->len, (int)v[1].i, 0, (int)v[2].i);
+    if (!e) return packed_text(th, b, size, true);
+    free(b);
+    return INT(e);
+}
+UNPACK(bzdecompress, bz_stream z = {0}; z.next_in = (char *)in; z.avail_in = (u32)left; int e = BZ2_bzDecompressInit(&z, 0, 0), z.next_out = (char *)b; z.avail_out = sizeof b; if (!e) e = BZ2_bzDecompress(&z); got = sizeof b - z.avail_out,
+    e == BZ_OK && (z.avail_in || !z.avail_out), e == BZ_STREAM_END, BZ2_bzDecompressEnd(&z))
+STD(zstd_compress) { size_t size = ZSTD_compressBound(v->s->len); char *b = malloc(size); size = ZSTD_compress(b, size, v->s->s, v->s->len, (int)v[1].i); return packed_text(th, b, size, !ZSTD_isError(size)); }
+UNPACK(zstd_uncompress, ZSTD_DStream *z = ZSTD_createDStream(); ZSTD_inBuffer i = {0}; i.src = in; i.size = left; size_t e, ZSTD_outBuffer o = {0}; o.dst = b; o.size = sizeof b; e = ZSTD_decompressStream(z, &o, &i); got = o.pos,
+    !ZSTD_isError(e) && (i.pos < i.size || got == sizeof b), !e, ZSTD_freeDStream(z))
+STD(brotli_compress) {
+    size_t size = BrotliEncoderMaxCompressedSize(v->s->len);
+    u8 *b = malloc(size);
+    bool ok = BrotliEncoderCompress((int)v[1].i, BROTLI_DEFAULT_WINDOW, (BrotliEncoderMode)v[2].i, v->s->len, (u8 *)v->s->s, &size, b);
+    return packed_text(th, (char *)b, size, ok);
+}
+UNPACK(brotli_uncompress, BrotliDecoderState *z = BrotliDecoderCreateInstance(NULL, NULL, NULL); BrotliDecoderResult e, u8 *o = b; size_t room = sizeof b; e = BrotliDecoderDecompressStream(z, &left, &in, &room, &o, NULL); got = sizeof b - room,
+    e == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT, e == BROTLI_DECODER_RESULT_SUCCESS && !left, BrotliDecoderDestroyInstance(z))
+STD(xzencode) { size_t size = 0, most = lzma_stream_buffer_bound(v->s->len); u8 *b = malloc(most); bool ok = !lzma_easy_buffer_encode((u32)v[1].i, LZMA_CHECK_CRC64, NULL, (u8 *)v->s->s, v->s->len, b, &size, most); return packed_text(th, (char *)b, size, ok); }
+UNPACK(xzdecode, lzma_stream z = LZMA_STREAM_INIT; z.next_in = in; z.avail_in = left; lzma_ret e = lzma_auto_decoder(&z, UINT64_MAX, 0), z.next_out = b; z.avail_out = sizeof b; if (!e) e = lzma_code(&z, LZMA_FINISH); got = sizeof b - z.avail_out,
+    e == LZMA_OK, e == LZMA_STREAM_END, lzma_end(&z))
+
 // ---- processes
 
 typedef struct { uv_process_t h; Th *th; bool over; i64 code; int sig; PhTicket who; u32 left; Value command; } Proc;
@@ -4422,7 +4949,7 @@ STD(_spawn) { // $command, what it gets as 0, 1, 2...: "r" or "w" for a pipe, a 
     Proc *p = take(th, sizeof *p);
     *p = (Proc){.th = th, .left = 2, .command = v[0].t == T_ARR ? copy(arr_at(v[0].a, 0, NULL) ? *arr_at(v[0].a, 0, NULL) : NIL) : copy(v[0])};
     int e = uv_spawn(uv(th), &p->h, &o);
-    while (nlent) FS(close(NULL, &r, lent[--nlent], NULL));
+    for (int i = 0; i < nlent; i++) { sock_back(lent[i]); FS(close(NULL, &r, lent[i], NULL)); }
     drop(th, held);
     free(line);
     if (!x->proc) x->proc = thing_type(th, "Process", proc_end, NULL, NULL);
@@ -4461,12 +4988,40 @@ STD(escapeshellarg) {
 // All the transfers of a VM are in one group of curl, in the loop of libuv: who does curl_exec waits, the others go on, and connections are kept for the next ones.
 // curl never runs ph code: what it brings for a function or a file of the program is a list, that curl_exec empties from the coroutine that called it. If that one is
 // slow the transfer stops until it has room. So these functions can wait, throw, and use anything.
+// There are two of them: the second is curl-impersonate, whose connections are those of a browser, see curl_impersonate_init(). It is the same interface, with other names in the program.
 // The options are an array, set again at each run: a copy of the handle is a copy of it, a reset empties it. Their names and types come from curl itself.
+
+#define CURL_ALL(X) X(easy_init) X(easy_cleanup) X(easy_reset) X(easy_setopt) X(easy_getinfo) X(easy_pause) X(easy_option_by_id) X(slist_append) X(slist_free_all) X(free) \
+    X(mime_init) X(mime_free) X(mime_addpart) X(mime_name) X(mime_data) X(mime_filedata) X(mime_type) X(mime_filename) X(multi_init) X(multi_cleanup) X(multi_add_handle) \
+    X(multi_remove_handle) X(multi_setopt) X(multi_socket_action) X(multi_info_read) X(multi_assign) X(multi_get_handles)
+#define MEMBER(f) typeof(curl_##f) *f;
+#define SECOND(f) extern typeof(curl_##f) ci_curl_##f;
+#define OF_CURL(f) curl_##f,
+#define OF_SECOND(f) ci_curl_##f,
+struct CurlLib { CURL_ALL(MEMBER) };
+CURL_ALL(SECOND)
+extern CURLcode ci_curl_easy_impersonate(CURL *h, const char *as, int headers);
+extern const struct curl_easyoption *ci_curl_easy_option_by_name(const char *name);
+static const struct CurlLib curl_libs[] = {{CURL_ALL(OF_CURL)}, {CURL_ALL(OF_SECOND)}};
+#ifdef _WIN32 // its archive comes from another compiler: these are the few things that it wants from there
+int _fltused; void *ms_info[2] __asm__("??_7type_info@@6B@"); void (*ms_raise)(const void *) __asm__("?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA");
+void ms_delete(void *p, size_t n) __asm__("??3@YAXPEAX_K@Z"); void ms_delete(void *p, size_t n) { free(p); }
+_Noreturn void ms_range(const char *what) __asm__("?_Xout_of_range@std@@YAXPEBD@Z"); void ms_range(const char *what) { abort(); }
+_Noreturn void __std_terminate(void) { abort(); }
+const void *__std_find_trivial_1(const u8 *p, const u8 *end, u8 x) { while (p < end && *p != x) p++; return p; }
+const void *__std_find_trivial_2(const u16 *p, const u16 *end, u16 x) { while (p < end && *p != x) p++; return p; }
+void __std_reverse_trivially_swappable_1(u8 *p, u8 *end) { while (p < end) { u8 x = *p; *p++ = *--end; *end = x; } }
+void *RtlSetVolatileMemory(void *to, int x, size_t n) { for (volatile u8 *p = to; n--;) *p++ = (u8)x; return to; }
+u64 __security_cookie = 0x2b992ddfa232;
+[[gnu::constructor]] static void ms_cookie(void) { __security_cookie ^= (__builtin_ia32_rdtsc() * 0x9e3779b97f4a7c15 ^ (u64)&__security_cookie) >> 16; }
+[[gnu::naked]] void __security_check_cookie(u64 x) { __asm__("cmpq __security_cookie(%rip), %rcx\n jne 1f\n ret\n1: ud2"); } // nobody expects it to change a register
+#endif
 
 enum { BODY, HEAD, UPLOAD, PROGRESS, MANY = 1 << 20 }; // what curl brings. MANY: how much waits for the program
 enum { TO_OUTPUT, TO_TEXT, TO_FILE, TO_FUNCTION };
 typedef struct Curl {
-    CURL *h; Th *th;
+    CURL *h; Th *th; Curls *in;
+    char as[24]; bool plain;                 // as: the browser, for the second curl. plain: without its headers
     Value opt, list, heads, self;            // opt: by number. list: of [what, data], for the program. heads: the lines, of who wants them. self: of a transfer without a handle in ph
     struct curl_slist **lists; u32 nlists; curl_mime *form;
     Str *body, *up; Value asked;             // body: what came, with CURLOPT_RETURNTRANSFER. up: the piece to send, up to sent. asked: what the program is looking at
@@ -4475,13 +5030,13 @@ typedef struct Curl {
     PhTicket who; const char *what; i64 at, most; int flags; // of a transfer without a handle: see url_get()
     char error[CURL_ERROR_SIZE];
 } Curl;
-typedef struct { uv_poll_t h; Th *th; curl_socket_t s; } Watch;
+typedef struct Watch { uv_poll_t h; void *of; curl_socket_t s; struct Watch *next; } Watch; // of: a Curls, or the Th for DNS
 
 static Value *curl_opt(Curl *c, i64 id) { Value *x = arr_at(c->opt.a, id, NULL); return x && x->t != T_NULL ? x : NULL; }
 static void curl_clean(Curl *c) { // what the options point to
-    for (u32 i = 0; i < c->nlists; i++) curl_slist_free_all(c->lists[i]);
+    for (u32 i = 0; i < c->nlists; i++) c->in->l->slist_free_all(c->lists[i]);
     unmem(c->th, c->lists); c->lists = NULL; c->nlists = 0;
-    curl_mime_free(c->form); c->form = NULL;
+    c->in->l->mime_free(c->form); c->form = NULL;
 }
 static bool curl_give(Curl *c, Value *r) { // the next thing for the program, or null at the end. False: there is nothing yet
     Th *th = c->th;
@@ -4555,23 +5110,24 @@ static Value url_over(Th *th, Curl *c);
 static void curl_stop(Curl *c, int code) {
     if (!c->on) return;
     c->on = false; c->code = code;
-    curl_multi_remove_handle(stdx_of(c->th)->curl, c->h);
+    c->in->l->multi_remove_handle(c->in->m, c->h);
 }
 static bool curl_died(Curl *c) { // the server had closed the connections that we kept: curl tries five of them and gives up. Once more, with a new one
     long fresh = 1, code = 1;
-    curl_easy_getinfo(c->h, CURLINFO_NUM_CONNECTS, &fresh); curl_easy_getinfo(c->h, CURLINFO_RESPONSE_CODE, &code);
+    c->in->l->easy_getinfo(c->h, CURLINFO_NUM_CONNECTS, &fresh); c->in->l->easy_getinfo(c->h, CURLINFO_RESPONSE_CODE, &code);
     return !c->again && !fresh && !code && !c->heads.a->n && (c->code == CURLE_SEND_ERROR || c->code == CURLE_RECV_ERROR || c->code == CURLE_GOT_NOTHING);
 }
-static void curl_look(Th *th) { // who has ended
+static void curl_look(Curls *g) { // who has ended
+    Th *th = g->th;
     CURLMsg *m;
-    while ((m = curl_multi_info_read(stdx_of(th)->curl, &(int){0}))) {
+    while ((m = g->l->multi_info_read(g->m, &(int){0}))) {
         if (m->msg != CURLMSG_DONE) continue;
         Curl *c;
         int code = m->data.result;
-        curl_easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &c);
+        g->l->easy_getinfo(m->easy_handle, CURLINFO_PRIVATE, &c);
         curl_stop(c, code);
         if (!c->what) { curl_wake(c); continue; }
-        if (curl_died(c)) { curl_easy_setopt(c->h, CURLOPT_FRESH_CONNECT, 1L); c->again = c->on = true; curl_multi_add_handle(stdx_of(th)->curl, c->h); continue; }
+        if (curl_died(c)) { c->in->l->easy_setopt(c->h, CURLOPT_FRESH_CONNECT, 1L); c->again = c->on = true; g->l->multi_add_handle(g->m, c->h); continue; }
         PhTicket who = c->who;
         Value self = c->self, r = url_over(th, c);
         c->self = NIL;
@@ -4581,94 +5137,97 @@ static void curl_look(Th *th) { // who has ended
 }
 static void curl_ready(uv_poll_t *h, int e, int events) {
     Watch *w = (Watch *)h;
-    curl_multi_socket_action(stdx_of(w->th)->curl, w->s, e < 0 ? CURL_CSELECT_ERR : (events & UV_READABLE ? CURL_CSELECT_IN : 0) | (events & UV_WRITABLE ? CURL_CSELECT_OUT : 0), &(int){0});
-    curl_look(w->th);
+    Curls *g = w->of;
+    g->l->multi_socket_action(g->m, w->s, e < 0 ? CURL_CSELECT_ERR : (events & UV_READABLE ? CURL_CSELECT_IN : 0) | (events & UV_WRITABLE ? CURL_CSELECT_OUT : 0), &(int){0});
+    curl_look(g);
 }
-static void curl_late(uv_timer_t *t) { curl_multi_socket_action(stdx_of(t->data)->curl, CURL_SOCKET_TIMEOUT, 0, &(int){0}); curl_look(t->data); }
+static void curl_late(uv_timer_t *t) { Curls *g = t->data; g->l->multi_socket_action(g->m, CURL_SOCKET_TIMEOUT, 0, &(int){0}); curl_look(g); }
 static void curl_gone(uv_handle_t *h) { free(h); }
-static int curl_watch(CURL *h, curl_socket_t s, int what, void *th, void *x) {
+static int curl_watch(CURL *h, curl_socket_t s, int what, void *of, void *x) {
     Watch *w = x;
+    Curls *g = of;
     if (what == CURL_POLL_REMOVE) { if (w) uv_close((uv_handle_t *)&w->h, curl_gone); return 0; }
     if (!w) {
         w = malloc(sizeof *w);
-        w->th = th; w->s = s;
-        if (uv_poll_init_socket(uv(th), &w->h, s)) { free(w); return -1; }
-        curl_multi_assign(stdx_of(th)->curl, s, w);
+        w->of = g; w->s = s;
+        if (uv_poll_init_socket(uv(g->th), &w->h, s)) { free(w); return -1; }
+        g->l->multi_assign(g->m, s, w);
     }
     return uv_poll_start(&w->h, (what & CURL_POLL_IN ? UV_READABLE : 0) | (what & CURL_POLL_OUT ? UV_WRITABLE : 0), curl_ready) ? -1 : 0;
 }
-static int curl_timer(CURLM *m, long ms, void *th) {
-    uv_timer_t *t = &stdx_of(th)->tick;
-    if (ms < 0) return uv_timer_stop(t);
-    uv_update_time(uv(th));
-    return uv_timer_start(t, curl_late, (u64)ms, 0);
+static int curl_timer(CURLM *m, long ms, void *of) {
+    Curls *g = of;
+    if (ms < 0) return uv_timer_stop(&g->tick);
+    uv_update_time(uv(g->th));
+    return uv_timer_start(&g->tick, curl_late, (u64)ms, 0);
 }
 static void curl_leave(Th *th) { // the VM ends: also what file_get_contents was still taking
-    CURLM *m = stdx_of(th)->curl;
-    if (!m) return;
-    CURL **all = curl_multi_get_handles(m);
-    for (CURL **h = all; h && *h; h++) { Curl *c; curl_easy_getinfo(*h, CURLINFO_PRIVATE, &c); drop(th, c->self); }
-    curl_free(all);
-    curl_multi_cleanup(m);
+    for (Curls *g = stdx_of(th)->curls; g < stdx_of(th)->curls + 2; g++) {
+        if (!g->m) continue;
+        CURL **all = g->l->multi_get_handles(g->m);
+        for (CURL **h = all; h && *h; h++) { Curl *c; g->l->easy_getinfo(*h, CURLINFO_PRIVATE, &c); drop(th, c->self); }
+        g->l->free(all);
+        g->l->multi_cleanup(g->m);
+    }
 }
-static CURLM *curl_all(Th *th) {
-    struct Stdx *x = stdx_of(th);
-    if (x->curl) return x->curl;
-    uv_timer_init(uv(th), &x->tick);
-    x->tick.data = th;
-    x->curl = curl_multi_init();
-    curl_multi_setopt(x->curl, CURLMOPT_SOCKETFUNCTION, curl_watch); curl_multi_setopt(x->curl, CURLMOPT_SOCKETDATA, th);
-    curl_multi_setopt(x->curl, CURLMOPT_TIMERFUNCTION, curl_timer); curl_multi_setopt(x->curl, CURLMOPT_TIMERDATA, th);
-    return x->curl;
+static Curls *curl_all(Th *th, int which) { // which: 0 curl, 1 the one that passes for a browser
+    Curls *g = stdx_of(th)->curls + which;
+    if (g->m) return g;
+    uv_timer_init(uv(th), &g->tick);
+    *g = (Curls){.th = th, .l = curl_libs + which, .m = curl_libs[which].multi_init(), .tick = g->tick};
+    g->tick.data = g;
+    g->l->multi_setopt(g->m, CURLMOPT_SOCKETFUNCTION, curl_watch); g->l->multi_setopt(g->m, CURLMOPT_SOCKETDATA, g);
+    g->l->multi_setopt(g->m, CURLMOPT_TIMERFUNCTION, curl_timer); g->l->multi_setopt(g->m, CURLMOPT_TIMERDATA, g);
+    return g;
 }
 
 static bool curl_field(Th *th, Curl *c, Value name, Value *x) { // of a form. False: an error
     if (x->t == T_ARR && !arr_get(x->a, "type")) { EACH(x->a, i, y) if (!curl_field(th, c, name, y)) return false; return true; }
-    curl_mimepart *p = curl_mime_addpart(c->form);
+    curl_mimepart *p = c->in->l->mime_addpart(c->form);
     Str *s = to_str(th, &name);
-    curl_mime_name(p, s->s);
+    c->in->l->mime_name(p, s->s);
     drop(th, STR(s));
     if (error_is(x, "CURLFile") || error_is(x, "CURLStringFile")) {
         Value *file = arr_get(x->a, "name"), *data = arr_get(x->a, "data"), *mime = arr_get(x->a, "mime"), *post = arr_get(x->a, "postname");
-        if (data && data->t == T_STR) curl_mime_data(p, data->s->s, data->s->len); else if (!file || file->t != T_STR || curl_mime_filedata(p, file->s->s)) return false;
-        curl_mime_type(p, mime && mime->t == T_STR ? mime->s->s : "application/octet-stream");
-        if (post && post->t == T_STR) curl_mime_filename(p, post->s->s);
+        if (data && data->t == T_STR) c->in->l->mime_data(p, data->s->s, data->s->len); else if (!file || file->t != T_STR || c->in->l->mime_filedata(p, file->s->s)) return false;
+        c->in->l->mime_type(p, mime && mime->t == T_STR ? mime->s->s : "application/octet-stream");
+        if (post && post->t == T_STR) c->in->l->mime_filename(p, post->s->s);
         return true;
     }
     s = to_str(th, x);
-    curl_mime_data(p, s->s, s->len);
+    c->in->l->mime_data(p, s->s, s->len);
     drop(th, STR(s));
     return true;
 }
 static Value curl_put(Th *th, Curl *c, i64 id, Value *x) { // hands an option to curl
     CURLoption o = (CURLoption)id;
     if (id == CURLINFO_HEADER_OUT || id == CURLOPT_PRIVATE) return YES; // they are ours
-    const struct curl_easyoption *e = curl_easy_option_by_id(o);
+    const struct curl_easyoption *e = c->in->l->easy_option_by_id(o);
     if (!e) RAISE("ValueError", "(): Argument #2 ($option) is not a valid cURL option");
     CURLcode r = CURLE_OK;
     i64 i = 0;
     if (e->type == CURLOT_LONG || e->type == CURLOT_VALUES || e->type == CURLOT_OFF_T) {
         if (x->t == T_BOOL || x->t == T_NULL) i = truth(x); else if (!to_int(*x, &i)) RAISE("TypeError", "(): The CURLOPT_%s option must have an int value", e->name);
-        r = e->type == CURLOT_OFF_T ? curl_easy_setopt(c->h, o, (curl_off_t)i) : curl_easy_setopt(c->h, o, (long)i);
+        r = e->type == CURLOT_OFF_T ? c->in->l->easy_setopt(c->h, o, (curl_off_t)i) : c->in->l->easy_setopt(c->h, o, (long)i);
     } else if (e->type == CURLOT_SLIST) {
         if (x->t != T_ARR) RAISE("TypeError", "(): The CURLOPT_%s option must have an array value", e->name);
         struct curl_slist *l = NULL;
-        EACH(x->a, k, y) { Str *s = to_str(th, y); l = curl_slist_append(l, s->s); drop(th, STR(s)); }
+        EACH(x->a, k, y) { Str *s = to_str(th, y); l = c->in->l->slist_append(l, s->s); drop(th, STR(s)); }
         GROW(th, c->lists, c->nlists);
         c->lists[c->nlists++] = l;
-        r = curl_easy_setopt(c->h, o, l);
+        r = c->in->l->easy_setopt(c->h, o, l);
     } else if (o == CURLOPT_POSTFIELDS && x->t == T_ARR) {
-        curl_mime_free(c->form);
-        c->form = curl_mime_init(c->h);
+        c->in->l->mime_free(c->form);
+        c->form = c->in->l->mime_init(c->h);
         EACH(x->a, k, y) if (!curl_field(th, c, key_at(x->a, k), y)) return NO;
-        r = curl_easy_setopt(c->h, CURLOPT_MIMEPOST, c->form);
+        r = c->in->l->easy_setopt(c->h, CURLOPT_MIMEPOST, c->form);
     } else if (e->type == CURLOT_STRING || e->type == CURLOT_BLOB || o == CURLOPT_POSTFIELDS) {
-        if (x->t == T_NULL) return BOOL(!curl_easy_setopt(c->h, o, NULL));
+        if (x->t == T_NULL) return BOOL(!c->in->l->easy_setopt(c->h, o, NULL));
         Str *s = to_str(th, x);
-        if (e->type == CURLOT_BLOB) r = curl_easy_setopt(c->h, o, (&(struct curl_blob){s->s, s->len, CURL_BLOB_COPY}));
-        else if (o == CURLOPT_POSTFIELDS) { curl_easy_setopt(c->h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)s->len); r = curl_easy_setopt(c->h, CURLOPT_COPYPOSTFIELDS, s->s); }
+        if (e->type == CURLOT_BLOB) r = c->in->l->easy_setopt(c->h, o, (&(struct curl_blob){s->s, s->len, CURL_BLOB_COPY}));
+        else if (o == CURLOPT_POSTFIELDS) { c->in->l->easy_setopt(c->h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)s->len); r = c->in->l->easy_setopt(c->h, CURLOPT_COPYPOSTFIELDS, s->s); }
         else if (memchr(s->s, 0, s->len)) { drop(th, STR(s)); RAISE("ValueError", "(): cURL option CURLOPT_%s must not contain any null bytes", e->name); }
-        else r = curl_easy_setopt(c->h, o, s->s);
+        else r = c->in->l->easy_setopt(c->h, o, s->s);
         drop(th, STR(s));
     } else if (e->type == CURLOT_FUNCTION) {
         if (x->t != T_FN && x->t != T_NULL) RAISE("TypeError", "(): Argument #3 ($value) must be a valid callback for option CURLOPT_%s", e->name);
@@ -4690,7 +5249,9 @@ static Value curl_set(Th *th, Curl *c, i64 id, Value *x) {
     return YES;
 }
 static void curl_ways(Curl *c) { // what is not up to the program
-    #define SET(name, x) curl_easy_setopt(c->h, CURLOPT_##name, x)
+    if (*c->as && ci_curl_easy_impersonate(c->h, c->as, !c->plain)) c->code = CURLE_BAD_FUNCTION_ARGUMENT;
+    if (*c->as && !c->plain) c->in->l->easy_setopt(c->h, CURLOPT_ACCEPT_ENCODING, ""); // it asks for them, so it must read them
+    #define SET(name, x) c->in->l->easy_setopt(c->h, CURLOPT_##name, x)
     SET(NOSIGNAL, 1L); SET(PRIVATE, c); SET(ERRORBUFFER, c->error); SET(MAXREDIRS, 20L); SET(NOPROGRESS, 1L);
     SET(WRITEFUNCTION, curl_body); SET(WRITEDATA, c); SET(HEADERFUNCTION, curl_head); SET(HEADERDATA, c); SET(READFUNCTION, curl_up); SET(READDATA, c);
     SET(XFERINFOFUNCTION, curl_progress); SET(XFERINFODATA, c);
@@ -4702,8 +5263,7 @@ static void curl_ways(Curl *c) { // what is not up to the program
 #endif
 }
 static Value curl_begin(Th *th, Curl *c) {
-    CURLM *all = curl_all(th);
-    curl_easy_reset(c->h);
+    c->in->l->easy_reset(c->h);
     curl_clean(c);
     curl_ways(c);
     EACH(c->opt.a, i, x) { i64 id = key_at(c->opt.a, i).i; if (id < 0) continue; Value r = curl_put(th, c, id, x); if (th->failed) return r; }
@@ -4716,25 +5276,27 @@ static Value curl_begin(Th *th, Curl *c) {
     c->body = c->to == TO_TEXT ? str_new(th, "", 0) : NULL; c->up = NULL;
     c->held = c->sent = 0; c->pause = 0; *c->error = 0;
     c->sent_all = !curl_opt(c, CURLOPT_READFUNCTION) && !curl_opt(c, CURLOPT_READDATA);
-    c->code = curl_multi_add_handle(all, c->h) ? CURLE_FAILED_INIT : CURLE_OK;
+    c->code = c->in->l->multi_add_handle(c->in->m, c->h) ? CURLE_FAILED_INIT : CURLE_OK;
     c->on = !c->code;
     return BOOL(c->on);
 }
 static void curl_end(Th *th, void *p) {
     Curl *c = p;
     curl_stop(c, 0);
-    curl_easy_cleanup(c->h);
+    c->in->l->easy_cleanup(c->h);
     curl_clean(c);
     drop(th, c->opt); drop(th, c->list); drop(th, c->heads); drop(th, c->asked);
     if (c->body) drop(th, STR(c->body));
     if (c->up) drop(th, STR(c->up));
     give(th, c, sizeof *c);
 }
-static Value curl_new(Th *th) {
+static Value curl_new(Th *th, const char *as, bool plain) { // as: empty for curl itself
     struct Stdx *x = stdx_of(th);
     if (!x->handle) x->handle = thing_type(th, "CurlHandle", curl_end, NULL, NULL);
     Curl *c = take(th, sizeof *c);
-    *c = (Curl){.h = curl_easy_init(), .th = th, .opt = ARR(arr_new(th))};
+    *c = (Curl){.th = th, .in = curl_all(th, *as != 0), .plain = plain, .opt = ARR(arr_new(th))};
+    snprintf(c->as, sizeof c->as, "%s", as);
+    c->h = c->in->l->easy_init();
     curl_ways(c);
     return thing(th, x->handle, c);
 }
@@ -4746,12 +5308,20 @@ static Curl *curl_of(Th *th, Value *v, Value *err, const char *name) { // name: 
 }
 #define HANDLE_OF(c, name) Value no; Curl *c = curl_of(th, v, &no, name); if (!c) return no
 #define HANDLE(c) HANDLE_OF(c, "")
-STD(curl_init) {
-    Value h = curl_new(th);
+static Value curl_start(Th *th, Value *v, const char *as, bool plain) {
+    Value h = curl_new(th, as, plain);
+    if (((Curl *)THING(h))->code) { drop(th, h); RAISE("ValueError", "(): Argument #2 ($browser) is not known: %.40s", as); }
     if (v->t != T_STR) return h;
     Value r = curl_set(th, THING(h), CURLOPT_URL, v);
     if (th->failed) { drop(th, h); return r; }
     return h;
+}
+STD(curl_init) { return curl_start(th, v, "", false); }
+STD(curl_impersonate_init) { // the last ones that the library knows, for who gives no version
+    static const char *last[][2] = {{"chrome", "chrome154"}, {"firefox", "firefox160"}, {"safari", "safari270"}, {"safari_ios", "safari270_ios"}, {"tor", "tor145"}};
+    const char *as = v[1].s->s;
+    for (int i = 0; i < 5; i++) if (!strcmp(as, last[i][0])) as = last[i][1];
+    return curl_start(th, v, *as ? as : "?", !truth(v + 2));
 }
 STD(curl_setopt) { HANDLE(c); return curl_set(th, c, v[1].i, v + 2); }
 STD(curl_setopt_array) {
@@ -4766,7 +5336,7 @@ STD(curl_setopt_array) {
 }
 STD(curl_copy_handle) {
     HANDLE(c);
-    Value h = curl_new(th);
+    Value h = curl_new(th, c->as, c->plain);
     Curl *d = THING(h);
     d->to = c->to;
     set(th, &d->opt, copy(c->opt));
@@ -4778,7 +5348,7 @@ STD(_curl_next) {
     HANDLE(c);
     Value r;
     if (curl_give(c, &r)) return r;
-    if (c->pause & CURLPAUSE_RECV && (curl_easy_pause(c->h, c->pause &= ~CURLPAUSE_RECV), curl_give(c, &r))) return r; // there is room again
+    if (c->pause & CURLPAUSE_RECV && (c->in->l->easy_pause(c->h, c->pause &= ~CURLPAUSE_RECV), curl_give(c, &r))) return r; // there is room again
     c->who = ph_waits(th, -1);
     c->wait = true;
     return NIL;
@@ -4791,7 +5361,7 @@ STD(_curl_said) { // what the program answered to the last thing. False: it is e
         if (c->up) drop(th, STR(c->up));
         c->up = v[1].t == T_STR ? copy(v[1]).s : NULL; c->sent = 0;
         c->sent_all = !c->up || !c->up->len;
-        if (c->on) curl_easy_pause(c->h, c->pause &= ~CURLPAUSE_SEND);
+        if (c->on) c->in->l->easy_pause(c->h, c->pause &= ~CURLPAUSE_SEND);
         return YES;
     }
     if (v[1].t != T_NULL && !to_int(v[1], &i)) i = -1;
@@ -4814,10 +5384,10 @@ STD(_curl_end) { // also when a function of the program has thrown
 STD(curl_errno) { HANDLE(c); return INT(c->code); }
 STD(curl_error) { HANDLE(c); return str_lit(th, !c->code ? "" : *c->error ? c->error : curl_easy_strerror(c->code)); }
 STD(curl_strerror) { return str_lit(th, curl_easy_strerror((CURLcode)v->i)); }
-STD(curl_pause) { HANDLE(c); return INT(curl_easy_pause(c->h, c->pause = (int)v[1].i)); }
+STD(curl_pause) { HANDLE(c); return INT(c->in->l->easy_pause(c->h, c->pause = (int)v[1].i)); }
 static Value curl_code(Th *th, Curl *c, Value *s, bool out) {
     int len = 0;
-    char *p = out ? curl_easy_escape(c->h, s->s->s, (int)s->s->len) : curl_easy_unescape(c->h, s->s->s, (int)s->s->len, &len);
+    char *p = out ? curl_easy_escape(NULL, s->s->s, (int)s->s->len) : curl_easy_unescape(NULL, s->s->s, (int)s->s->len, &len);
     if (!p) return NO;
     Value r = STR(str_new(th, p, out ? strlen(p) : (size_t)len));
     curl_free(p);
@@ -4829,14 +5399,14 @@ static Value curl_list(Th *th, struct curl_slist *l) { Arr *a = arr_new(th); for
 static Value curl_info(Th *th, Curl *c, i64 id) {
     union { char *s; long l; double d; curl_off_t o; struct curl_slist *p; struct curl_certinfo *c; } x = {0};
     if (id == CURLINFO_PRIVATE || id == CURLINFO_HEADER_OUT) { Value *y = curl_opt(c, id == CURLINFO_PRIVATE ? CURLOPT_PRIVATE : -id); return y ? copy(*y) : NO; }
-    if (curl_easy_getinfo(c->h, (CURLINFO)id, &x)) return NO;
+    if (c->in->l->easy_getinfo(c->h, (CURLINFO)id, &x)) return NO;
     switch (id & CURLINFO_TYPEMASK) {
     case CURLINFO_STRING: return x.s ? str_lit(th, x.s) : id == CURLINFO_CONTENT_TYPE ? NIL : str_lit(th, "");
     case CURLINFO_LONG: return INT(x.l);
     case CURLINFO_DOUBLE: return FLT(x.d);
     case CURLINFO_OFF_T: return INT(x.o);
     case CURLINFO_SLIST:
-        if (id != CURLINFO_CERTINFO) { Value r = curl_list(th, x.p); curl_slist_free_all(x.p); return r; }
+        if (id != CURLINFO_CERTINFO) { Value r = curl_list(th, x.p); c->in->l->slist_free_all(x.p); return r; }
         Arr *a = arr_new(th);
         for (int i = 0; i < x.c->num_of_certs; i++) arr_push(th, a, curl_list(th, x.c->certinfo[i]));
         return ARR(a);
@@ -4873,9 +5443,171 @@ STD(curl_version) {
     return ARR(a);
 }
 
+// ---- DNS: c-ares, for what the system does not give, which is only addresses. Its sockets are in the loop, as those of curl
+
+typedef struct { Th *th; PhTicket who; bool here, over; Value out; } Ask; // here: _dns has not returned yet, and this may be the answer already, if c-ares remembers it
+static void dns_late(uv_timer_t *t);
+static void dns_again(Th *th) { // when it wants to be called anyway
+    struct Stdx *x = stdx_of(th);
+    struct timeval b, *t = ares_timeout(x->dns, NULL, &b);
+    if (!t) { uv_timer_stop(&x->dns_tick); return; }
+    uv_update_time(uv(th));
+    uv_timer_start(&x->dns_tick, dns_late, (u64)t->tv_sec * 1000 + (u64)(t->tv_usec + 999) / 1000, 0);
+}
+static void dns_late(uv_timer_t *t) { ares_process_fds(stdx_of(t->data)->dns, NULL, 0, ARES_PROCESS_FLAG_NONE); dns_again(t->data); }
+static void dns_ready(uv_poll_t *h, int e, int events) {
+    Watch *w = (Watch *)h;
+    Th *th = w->of;
+    ares_process_fds(stdx_of(th)->dns, &(ares_fd_events_t){w->s, (e < 0 || events & UV_READABLE ? ARES_FD_EVENT_READ : 0) | (events & UV_WRITABLE ? ARES_FD_EVENT_WRITE : 0)}, 1, ARES_PROCESS_FLAG_NONE);
+    dns_again(th);
+}
+static void dns_watch(void *x, ares_socket_t s, int in, int out) {
+    Th *th = x;
+    Watch **at = &stdx_of(th)->dns_on, *w;
+    while (*at && (*at)->s != s) at = &(*at)->next;
+    w = *at;
+    if (!in && !out) { if (w) { *at = w->next; uv_close((uv_handle_t *)&w->h, curl_gone); } return; }
+    if (!w) {
+        w = malloc(sizeof *w);
+        w->of = th; w->s = s; w->next = NULL;
+        if (uv_poll_init_socket(uv(th), &w->h, s)) { free(w); return; } // then it is late, and says so
+        *at = w;
+    }
+    uv_poll_start(&w->h, (in ? UV_READABLE : 0) | (out ? UV_WRITABLE : 0), dns_ready);
+}
+static void dns_leave(Th *th) { // who waits is told, or the VM ends
+    struct Stdx *x = stdx_of(th);
+    if (x->dns) { ares_destroy(x->dns); uv_timer_stop(&x->dns_tick); }
+    x->dns = NULL;
+    drop(th, x->dns_how);
+    x->dns_how = NIL;
+}
+static double number_in(Arr *o, const char *k) { Value *v = o ? arr_get(o, k) : NULL; return v && (v->t == T_INT || v->t == T_FLT) ? dbl(*v) : 0; }
+static ares_channel_t *dns_all(Th *th) { // null: what dns_options() was given makes no sense
+    struct Stdx *x = stdx_of(th);
+    if (x->dns) return x->dns;
+    if (!x->dns_tick.data) { uv_timer_init(uv(th), &x->dns_tick); x->dns_tick.data = th; ares_library_init(ARES_LIB_INIT_ALL); }
+    Arr *o = x->dns_how.t == T_ARR ? x->dns_how.a : NULL;
+    Value *tcp = o ? arr_get(o, "tcp") : NULL, *servers = o ? arr_get(o, "servers") : NULL;
+    struct ares_options a = {.flags = ARES_FLAG_EDNS | (tcp && truth(tcp) ? ARES_FLAG_USEVC : 0), .timeout = (int)(number_in(o, "timeout") * 1000), .tries = (int)number_in(o, "tries"), .sock_state_cb = dns_watch, .sock_state_cb_data = th};
+    if (ares_init_options(&x->dns, &a, ARES_OPT_FLAGS | ARES_OPT_SOCK_STATE_CB | (a.timeout > 0 ? ARES_OPT_TIMEOUTMS : 0) | (a.tries > 0 ? ARES_OPT_TRIES : 0))) return x->dns = NULL;
+    if (servers && servers->t == T_ARR) {
+        Str *s = str_new(th, "", 0);
+        EACH(servers->a, i, v) { if (s->len) s = str_add(th, s, ",", 1); if (v->t == T_STR) s = str_add(th, s, v->s->s, v->s->len); }
+        bool ok = !ares_set_servers_ports_csv(x->dns, s->s);
+        drop(th, STR(s));
+        if (!ok) { ares_destroy(x->dns); return x->dns = NULL; }
+    }
+    return x->dns;
+}
+static Value dns_rows(Th *th, const ares_dns_record_t *r, ares_dns_section_t part) { // the records of a part, with the names of PHP
+    static const struct { int k; const char *name; } names[] = {{ARES_RR_A_ADDR, "ip"}, {ARES_RR_AAAA_ADDR, "ipv6"}, {ARES_RR_NS_NSDNAME, "target"}, {ARES_RR_CNAME_CNAME, "target"}, {ARES_RR_PTR_DNAME, "target"}, {ARES_RR_MX_PREFERENCE, "pri"},
+        {ARES_RR_MX_EXCHANGE, "target"}, {ARES_RR_TXT_DATA, "entries"}, {ARES_RR_SOA_MINIMUM, "minimum-ttl"}, {ARES_RR_SRV_PRIORITY, "pri"}, {ARES_RR_NAPTR_PREFERENCE, "pref"}, {ARES_RR_NAPTR_REGEXP, "regex"}, {ARES_RR_CAA_CRITICAL, "flags"}};
+    Arr *all = arr_new(th);
+    for (size_t i = 0; r && i < ares_dns_record_rr_cnt(r, part); i++) {
+        const ares_dns_rr_t *rr = ares_dns_record_rr_get_const(r, part, i);
+        ares_dns_rec_type_t type = ares_dns_rr_get_type(rr);
+        if (type == ARES_REC_TYPE_OPT) continue; // it is about the message
+        Arr *a = arr_new(th);
+        arr_put(th, a, "host", str_lit(th, ares_dns_rr_get_name(rr))); arr_put(th, a, "class", str_lit(th, "IN")); arr_put(th, a, "ttl", INT(ares_dns_rr_get_ttl(rr))); arr_put(th, a, "type", str_lit(th, ares_dns_rec_type_tostr(type)));
+        size_t nk, len;
+        const ares_dns_rr_key_t *k = ares_dns_rr_get_keys(type, &nk);
+        for (size_t j = 0; j < nk; j++) {
+            char b[64];
+            const char *name = strrchr(ares_dns_rr_key_tostr(k[j]), '_');
+            name = name ? name + 1 : ares_dns_rr_key_tostr(k[j]);
+            for (len = 0; name[len] && len < sizeof b - 1; len++) b[len] = (char)tolower((u8)name[len]);
+            b[len] = 0;
+            for (u32 m = 0; m < sizeof names / sizeof *names; m++) if (names[m].k == (int)k[j]) strcpy(b, names[m].name);
+            Value v = NIL;
+            char ip[64];
+            switch (ares_dns_rr_key_datatype(k[j])) {
+            case ARES_DATATYPE_INADDR: v = str_lit(th, ares_inet_ntop(AF_INET, ares_dns_rr_get_addr(rr, k[j]), ip, sizeof ip)); break;
+            case ARES_DATATYPE_INADDR6: v = str_lit(th, ares_inet_ntop(AF_INET6, ares_dns_rr_get_addr6(rr, k[j]), ip, sizeof ip)); break;
+            case ARES_DATATYPE_U8: v = INT(ares_dns_rr_get_u8(rr, k[j])); break;
+            case ARES_DATATYPE_U16: v = INT(ares_dns_rr_get_u16(rr, k[j])); break;
+            case ARES_DATATYPE_U32: v = INT(ares_dns_rr_get_u32(rr, k[j])); break;
+            case ARES_DATATYPE_NAME: case ARES_DATATYPE_STR: v = str_lit(th, ares_dns_rr_get_str(rr, k[j])); break;
+            case ARES_DATATYPE_BIN: case ARES_DATATYPE_BINP: { const u8 *s = ares_dns_rr_get_bin(rr, k[j], &len); v = STR(str_new(th, (const char *)s, len)); break; }
+            case ARES_DATATYPE_ABINP: {
+                Str *whole = str_new(th, "", 0);
+                Arr *l = arr_new(th);
+                for (size_t m = 0; m < ares_dns_rr_get_abin_cnt(rr, k[j]); m++) { const char *s = (const char *)ares_dns_rr_get_abin(rr, k[j], m, &len); whole = str_add(th, whole, s, len); arr_push(th, l, STR(str_new(th, s, len))); }
+                arr_put(th, a, "txt", STR(whole));
+                v = ARR(l);
+                break;
+            }
+            case ARES_DATATYPE_OPT: {
+                Arr *l = arr_new(th);
+                for (size_t m = 0; m < ares_dns_rr_get_opt_cnt(rr, k[j]); m++) {
+                    const u8 *s;
+                    u16 key = ares_dns_rr_get_opt(rr, k[j], m, &s, &len);
+                    const char *what = ares_dns_opt_get_name(k[j], key);
+                    ares_dns_opt_datatype_t kind = ares_dns_opt_get_datatype(k[j], key);
+                    Value it;
+                    if (kind == ARES_OPT_DATATYPE_U16 && len == 2) it = INT(s[0] << 8 | s[1]);
+                    else if (kind == ARES_OPT_DATATYPE_STR_LIST || kind == ARES_OPT_DATATYPE_INADDR4_LIST || kind == ARES_OPT_DATATYPE_INADDR6_LIST) {
+                        it = ARR(arr_new(th));
+                        for (size_t o = 0, one; o < len; o += one) {
+                            one = kind == ARES_OPT_DATATYPE_STR_LIST ? s[o] + 1u : kind == ARES_OPT_DATATYPE_INADDR4_LIST ? 4 : 16;
+                            if (o + one > len) break;
+                            arr_push(th, it.a, one == s[o] + 1u && kind == ARES_OPT_DATATYPE_STR_LIST ? STR(str_new(th, (const char *)s + o + 1, one - 1)) : str_lit(th, ares_inet_ntop(one == 4 ? AF_INET : AF_INET6, s + o, ip, sizeof ip)));
+                        }
+                    } else it = STR(str_new(th, (const char *)s, len));
+                    if (what) arr_put(th, l, what, it); else set(th, arr_slot(th, l, key, NULL), it);
+                }
+                v = ARR(l);
+                break;
+            }
+            default: break;
+            }
+            arr_put(th, a, b, v);
+        }
+        arr_push(th, all, ARR(a));
+    }
+    return ARR(all);
+}
+static void dns_end(Ask *a, Value v) {
+    if (a->here) { a->out = v; a->over = true; return; }
+    PhTicket who = a->who;
+    Th *th = a->th;
+    give(th, a, sizeof *a);
+    ends(th, who, v);
+}
+static void dns_said(void *x, ares_status_t e, size_t late, const ares_dns_record_t *r) {
+    Ask *a = x;
+    Th *th = a->th;
+    if (e && e != ARES_ENOTFOUND && e != ARES_ENODATA) { dns_end(a, str_lit(th, ares_strerror(e))); return; }
+    Arr *l = arr_new(th);
+    for (int i = ARES_SECTION_ANSWER; i <= ARES_SECTION_ADDITIONAL; i++) arr_push(th, l, dns_rows(th, r, i));
+    dns_end(a, ARR(l));
+}
+static void dns_named(void *x, int e, int late, char *name, char *service) { Ask *a = x; dns_end(a, e || !name ? NIL : str_lit(a->th, name)); }
+STD(_dns) { // the answer, who said so and what goes with it: three lists. Or a text, that says what is wrong. With no type: the name of an address
+    ares_channel_t *c = dns_all(th);
+    ares_dns_rec_type_t type;
+    if (!c) return str_lit(th, "the options of dns_options() are wrong");
+    struct sockaddr_storage to;
+    int len = v[1].s->len ? 0 : address(v[0].s->s, 0, &to);
+    if (v[1].s->len ? !ares_dns_rec_type_fromstr(&type, v[1].s->s) : !len) return NO;
+    Ask *a = take(th, sizeof *a);
+    *a = (Ask){.th = th, .here = true};
+    if (len) ares_getnameinfo(c, (struct sockaddr *)&to, len, ARES_NI_NAMEREQD | ARES_NI_LOOKUPHOST, dns_named, a);
+    else { int e = ares_query_dnsrec(c, v[0].s->s, ARES_CLASS_IN, type, dns_said, a, NULL); (void)e; } // whatever it is, dns_said is told
+    dns_again(th);
+    if (a->over) { Value r = a->out; give(th, a, sizeof *a); return r; }
+    a->here = false; a->who = ph_waits(th, -1);
+    return NIL;
+}
+STD(dns_options) { // for this thread
+    dns_leave(th);
+    stdx_of(th)->dns_how = copy(v[0]);
+    return BOOL(dns_all(th) != NULL);
+}
+
 // ---- file_get_contents and file, of an address
 static Value url_get(Th *th, const char *what, Value *url, Value *context, i64 at, i64 most, int flags) { // flags: of file(), or -1 for the whole text. The context of PHP: [http: [method:, header:, content:, ...], ssl: [...]]
-    Value self = curl_new(th), line = NIL, x = NIL;
+    Value self = curl_new(th, "", false), line = NIL, x = NIL;
     Curl *c = THING(self);
     c->what = what; c->self = self; c->at = at; c->most = most; c->to = TO_TEXT; c->flags = flags;
     c->heads = ARR(arr_new(th));
@@ -4984,11 +5716,18 @@ static const StdConst *curl_const(const char *name, size_t n) { // CURLOPT_...: 
     memcpy(b, name + 8, n - 8);
     b[n - 8] = 0;
     const struct curl_easyoption *o = curl_easy_option_by_name(b);
+    if (!o) o = ci_curl_easy_option_by_name(b);
     if (!o || strcmp(o->name, b)) return NULL;
     c = (StdConst){o->name, INT(o->id), NULL};
     return &c;
 }
 static const StdConst stdx_consts[] = {
+    #define ZIP(name, n) {"ZipArchive." #name, {.i = n, .t = T_INT}, NULL}
+    ZIP(CREATE, 1), ZIP(EXCL, 2), ZIP(CHECKCONS, 4), ZIP(OVERWRITE, 8), ZIP(RDONLY, 16), ZIP(FL_NOCASE, 1), ZIP(FL_NODIR, 2), ZIP(CM_DEFAULT, -1), ZIP(CM_STORE, 0), ZIP(CM_DEFLATE, 8), ZIP(CM_BZIP2, 12), ZIP(CM_LZMA, 14), ZIP(CM_ZSTD, 93), ZIP(CM_XZ, 95),
+    ZIP(ER_OK, 0), ZIP(ER_READ, 5), ZIP(ER_WRITE, 6), ZIP(ER_NOENT, 9), ZIP(ER_EXISTS, 10), ZIP(ER_NOZIP, 19),
+    {"DNS_A", {.i = 1, .t = T_INT}, NULL}, {"DNS_NS", {.i = 2, .t = T_INT}, NULL}, {"DNS_CNAME", {.i = 16, .t = T_INT}, NULL}, {"DNS_SOA", {.i = 32, .t = T_INT}, NULL}, {"DNS_PTR", {.i = 2048, .t = T_INT}, NULL}, {"DNS_HINFO", {.i = 4096, .t = T_INT}, NULL},
+    {"DNS_CAA", {.i = 8192, .t = T_INT}, NULL}, {"DNS_MX", {.i = 16384, .t = T_INT}, NULL}, {"DNS_TXT", {.i = 32768, .t = T_INT}, NULL}, {"DNS_SRV", {.i = 33554432, .t = T_INT}, NULL}, {"DNS_NAPTR", {.i = 67108864, .t = T_INT}, NULL},
+    {"DNS_AAAA", {.i = 134217728, .t = T_INT}, NULL}, {"DNS_HTTPS", {.i = 1 << 29, .t = T_INT}, NULL}, {"DNS_TLSA", {.i = 1 << 30, .t = T_INT}, NULL}, {"DNS_ANY", {.i = 268435456, .t = T_INT}, NULL}, {"DNS_ALL", {.i = 251721779, .t = T_INT}, NULL},
     {"PDO.PARAM_NULL", {.i = 0, .t = T_INT}, NULL}, {"PDO.PARAM_INT", {.i = 1, .t = T_INT}, NULL}, {"PDO.PARAM_STR", {.i = 2, .t = T_INT}, NULL}, {"PDO.PARAM_LOB", {.i = 3, .t = T_INT}, NULL}, {"PDO.PARAM_BOOL", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_DEFAULT", {.i = 0, .t = T_INT}, NULL}, {"PDO.FETCH_ASSOC", {.i = 2, .t = T_INT}, NULL}, {"PDO.FETCH_NUM", {.i = 3, .t = T_INT}, NULL}, {"PDO.FETCH_BOTH", {.i = 4, .t = T_INT}, NULL}, {"PDO.FETCH_OBJ", {.i = 5, .t = T_INT}, NULL}, {"PDO.FETCH_COLUMN", {.i = 7, .t = T_INT}, NULL}, {"PDO.FETCH_KEY_PAIR", {.i = 12, .t = T_INT}, NULL}, {"PDO.FETCH_GROUP", {.i = 65536, .t = T_INT}, NULL}, {"PDO.FETCH_UNIQUE", {.i = 196608, .t = T_INT}, NULL}, {"PDO.ATTR_TIMEOUT", {.i = 2, .t = T_INT}, NULL}, {"PDO.ATTR_ERRMODE", {.i = 3, .t = T_INT}, NULL}, {"PDO.ATTR_SERVER_VERSION", {.i = 4, .t = T_INT}, NULL}, {"PDO.ATTR_CLIENT_VERSION", {.i = 5, .t = T_INT}, NULL}, {"PDO.ATTR_DRIVER_NAME", {.i = 16, .t = T_INT}, NULL}, {"PDO.ATTR_DEFAULT_FETCH_MODE", {.i = 19, .t = T_INT}, NULL}, {"PDO.ERRMODE_EXCEPTION", {.i = 2, .t = T_INT}, NULL},
 #define K(name, n) {#name, INT(n), NULL}
     K(YAML_ANY_ENCODING, 0), K(YAML_UTF8_ENCODING, 1), K(YAML_UTF16LE_ENCODING, 2), K(YAML_UTF16BE_ENCODING, 3), K(YAML_ANY_BREAK, 0), K(YAML_CR_BREAK, 1), K(YAML_LN_BREAK, 2), K(YAML_CRLN_BREAK, 3),
@@ -5045,7 +5784,7 @@ static const StdConst stdx_consts[] = {
 #define PH(...) {#__VA_ARGS__, NULL}
 static const Std stdx_fns[] = {
     // the network
-    {"!curl_init(?string $url = null): object", f_curl_init}, {"!curl_setopt(mixed $handle, int $option, mixed $value): bool", f_curl_setopt}, {"!curl_setopt_array(mixed $handle, array $options): bool", f_curl_setopt_array},
+    {"!curl_init(?string $url = null): object", f_curl_init}, {"!curl_impersonate_init(?string $url = null, string $browser = \"chrome\", bool $headers = true): object", f_curl_impersonate_init}, {"!curl_setopt(mixed $handle, int $option, mixed $value): bool", f_curl_setopt}, {"!curl_setopt_array(mixed $handle, array $options): bool", f_curl_setopt_array},
     {"!curl_copy_handle(mixed $handle): object", f_curl_copy_handle}, {"!curl_reset(mixed $handle): void", f_curl_reset}, {"!curl_errno(mixed $handle): int", f_curl_errno}, {"!curl_error(mixed $handle): string", f_curl_error},
     {"curl_strerror(int $error_code): string", f_curl_strerror}, {"!curl_pause(mixed $handle, int $flags): int", f_curl_pause}, {"!curl_escape(mixed $handle, string $string): string|false", f_curl_escape},
     {"!curl_unescape(mixed $handle, string $string): string|false", f_curl_unescape}, {"!curl_getinfo(mixed $handle, ?int $option = null): mixed", f_curl_getinfo}, {"!curl_version(): array", f_curl_version},
@@ -5204,6 +5943,25 @@ static const Std stdx_fns[] = {
     }),
     PH(fn gethostbynamel($hostname) { $r = _resolve($hostname, 4); return $r ? array_values(array_unique($r)) : false }),
     PH(fn gethostbyname($hostname) => _resolve($hostname, 4)[0] ?? $hostname),
+    {"!_dns(string $name, string $type): mixed", f__dns}, {"!dns_options(array $options): bool", f_dns_options}, // servers, tcp, timeout, tries
+    PH(fn dns_get_record($hostname, $type = 268435456, ref $authoritative_name_servers = null, ref $additional_records = null, $raw = false) { // each type is a question, all at the same time: nobody answers to ANY any more
+        $all = $two = $three = $wait = [];
+        $names = ["A": 1, "NS": 2, "CNAME": 16, "SOA": 32, "PTR": 2048, "HINFO": 4096, "CAA": 8192, "MX": 16384, "TXT": 32768, "SRV": 33554432, "NAPTR": 67108864, "AAAA": 134217728, "HTTPS": 536870912, "TLSA": 1073741824];
+        if ($raw) $wait[] = runco _dns($hostname, "TYPE$type"); else foreach ($names as $n: $bit) if (($type === 268435456 ? 251721779 : $type) & $bit) $wait[] = runco _dns($hostname, $n);
+        foreach ($wait as $w) {
+            $r = $w.wait();
+            if (!is_array($r)) { $wrong = $r; continue; }
+            $all = [...$all, ...$r[0]]; $two = [...$two, ...$r[1]]; $three = [...$three, ...$r[2]];
+        }
+        $once = fn($l) { $r = $seen = []; foreach ($l as $x) { $k = $x; unset($k.ttl); $k = serialize($k); if (!isset($seen[$k])) { $seen[$k] = true; $r[] = $x } } return $r }; // the same one may come with each answer, a second older
+        $all = $once($all); $authoritative_name_servers = $once($two); $additional_records = $once($three);
+        return $all || !isset($wrong) ? $all : _wrong("dns_get_record(): " ~ ($wrong ?: "a type that nobody knows"));
+    }),
+    PH(fn checkdnsrr($hostname, $type = "MX") { $r = _dns($hostname, strtoupper($type)); return is_array($r) && count($r[0]) > 0; }),
+    PH(fn dns_check_record($hostname, $type = "MX") => checkdnsrr($hostname, $type)),
+    PH(fn getmxrr($hostname, ref $hosts, ref $weights = null) { $r = _dns($hostname, "MX"); $l = is_array($r) ? array_filter($r[0], fn($x) => $x.type === "MX") : []; $hosts = array_column($l, "target"); $weights = array_column($l, "pri"); return count($l) > 0; }),
+    PH(fn dns_get_mx($hostname, ref $hosts, ref $weights = null) => getmxrr($hostname, ref $hosts, ref $weights)),
+    PH(fn gethostbyaddr($ip) { $r = _dns($ip, ""); return $r === false ? _wrong("gethostbyaddr(): Address is not a valid IPv4 or IPv6 address") : ($r ?? $ip); }),
     // HTTP server and WebSocket
     {"!_http_serve(resource $socket, mixed $function, array $options, bool $helps = false): mixed", f__http_serve}, {"!_http_load(resource $socket): array", f__http_load}, {"!_quic(resource $socket, array $options): mixed", f__quic},
     {"!header(string $header, bool $replace = true, int $response_code = 0): void", f_header}, {"!header_remove(?string $name = null): void", f_header_remove}, {"!headers_list(): array", f_headers_list},
@@ -5322,6 +6080,133 @@ static const Std stdx_fns[] = {
     {"!XPath.quote(string $str): string", f_xpath_quote},
     {"!XPath.query(object $this, string $expression, ?object $contextNode = null, bool $registerNodeNS = true): array", f_xpath_query},
     {"!XPath.evaluate(object $this, string $expression, ?object $contextNode = null, bool $registerNodeNS = true): mixed", f_xpath_evaluate},
+    // files that change
+    {"!_watch(array $paths, array $ignore, bool $recursive, float $delay, float $poll): object", f__watch},
+    {"!Watcher.next(object $this, ?float $timeout = null): ?array", f_watch_next}, {"!Watcher.close(object $this): void", f_watch_close},
+    PH(fn watch($paths, $fn = null, $options = []) {
+        $w = _watch((array)$paths, (array)($options.ignore ?? []), $options.recursive ?? true, $options.delay ?? 0.1, $options.poll ?? 0.0);
+        if ($fn) runco fn() { while (($l = $w.next()) !== null) foreach ($l as $e) $fn($e) }();
+        return $w;
+    }),
+    // images, with the names of sharp
+    {"image(string|array|object $input, array $options = []): object", f_image},
+    #define IMAGE(name, sig) {"!Image." #name "(object $this" sig "): object", f_image_##name}
+    IMAGE(resize, ", int|array|null $width = null, ?int $height = null, array $options = []"), IMAGE(extract, ", array $area"), IMAGE(extend, ", int|array $by"), IMAGE(trim, ", array $options = []"), IMAGE(rotate, ", int $angle"), IMAGE(flip, ""), IMAGE(flop, ""),
+    IMAGE(blur, ", float $sigma = 1.0"), IMAGE(sharpen, ", float $sigma = 1.0"), IMAGE(greyscale, ""), {"!Image.grayscale(object $this): object", f_image_greyscale}, IMAGE(negate, ""), IMAGE(gamma, ", float $gamma = 2.2"), IMAGE(linear, ", float $a = 1.0, float $b = 0.0"),
+    IMAGE(modulate, ", array $options"), IMAGE(composite, ", array $images"), IMAGE(flatten, ", array $options = []"), IMAGE(removeAlpha, ""), IMAGE(ensureAlpha, ""), IMAGE(clone, ""),
+    IMAGE(jpeg, ", array $options = []"), IMAGE(png, ", array $options = []"), IMAGE(webp, ", array $options = []"), IMAGE(avif, ", array $options = []"), IMAGE(gif, ", array $options = []"), IMAGE(tiff, ", array $options = []"), IMAGE(raw, ""), IMAGE(toFormat, ", string $format, array $options = []"),
+    #undef IMAGE
+    {"!Image.toBuffer(object $this): string", f_image_toBuffer}, {"!Image.toFile(object $this, path $path): array", f_image_toFile}, {"!Image.metadata(object $this): array", f_image_metadata},
+    {"!cc(mixed $source): array", f_cc},
+    // archives: the methods of PHP, for all the formats. Names and where they are, what is new, and close() writes
+    {"!_pack_read(path $path, ?string $password = null, ?array $want = null, ?string $to = null): array|string|bool", f__pack_read},
+    {"!_pack_write(path $path, ?string $password, array $list, ?string $from, ?string $old, int $format, int $filter): string|bool", f__pack_write},
+    PH(fn ZipArchive(): _ZipArchive => ["filename": "", "numFiles": 0, "lastId": -1, "status": 0, "why": "", "list": [], "names": [], "next": 0, "changed": false, "from": null, "format": 0, "filter": 0, "password": null, "key": null]
+        fn _ZipArchive.count() => $this.numFiles), // a type is there with its first method
+    PH(fn _zip_wrong(ref $z, $status, $why) { $z.status = $status; $z.why = $why; return false; }),
+    PH(fn _zip_put(ref $z, $name, $e) {
+        $i = $z.names[$name] ?? $z.next++;
+        $e.name = $name;
+        $z.list[$i] = $e; $z.names[$name] = $i; $z.lastId = $i; $z.numFiles = $z.next; $z.changed = true;
+        return true;
+    }),
+    PH(fn _zip_set(ref $z, $i, $key, $x) { if (!isset($z.list[$i])) return false; $z.list[$i][$key] = $x; return $z.changed = true; }),
+    PH(fn _ZipArchive.open($filename, $flags = 0) {
+        $there = file_exists($filename);
+        if (!$there && !($flags & 9)) { _zip_wrong(ref $this, 9, "No such file"); return 9; }
+        if ($there && $flags & 2) { _zip_wrong(ref $this, 10, "File already exists"); return 10; }
+        $there = $there && !($flags & 8) && filesize($filename) > 0;
+        $r = $there ? _pack_read($filename, $this.password) : ["list": [], "format": 0, "filter": 0];
+        if (is_string($r)) { _zip_wrong(ref $this, 19, $r); return 19; }
+        $this.filename = $filename; $this.from = $there ? $filename : null; $this.changed = false; $this.status = 0; $this.why = ""; $this.key = null; $this.lastId = -1;
+        $this.list = $r.list; $this.format = $r.format; $this.filter = $r.filter; $this.names = array_flip(array_column($r.list, "name")); $this.next = $this.numFiles = count($r.list);
+        return true;
+    }),
+    PH(fn _ZipArchive.close() {
+        if ($this.changed) {
+            $r = !$this.list ? $this.from === null || unlink($this.from) : _pack_write($this.filename, $this.key, $this.list, $this.from, $this.password, $this.format, $this.filter);
+            if ($r !== true) return _zip_wrong(ref $this, 6, $r ?: "Cannot remove the file");
+        }
+        $this.list = $this.names = []; $this.next = $this.numFiles = 0; $this.changed = false; $this.from = null; $this.filename = "";
+        return true;
+    }),
+    PH(fn _ZipArchive.addFromString($name, $content, $flags = 0) => _zip_put(ref $this, $name, ["data": (string)$content])),
+    PH(fn _ZipArchive.addEmptyDir($dirname, $flags = 0) { $n = rtrim($dirname, "/") ~ "/"; return isset($this.names[$n]) ? false : _zip_put(ref $this, $n, []); }),
+    PH(fn _ZipArchive.addFile($filepath, $entryname = "") {
+        $n = $entryname === "" ? $filepath : $entryname;
+        if (is_file($filepath)) return _zip_put(ref $this, $n, ["file": $filepath]);
+        if (!is_dir($filepath)) return _zip_wrong(ref $this, 9, "No such file: $filepath");
+        $n = trim($n, "/"); $in = $n === "" || $n === "." ? "" : $n ~ "/";
+        if ($in !== "" && !isset($this.names[$in])) _zip_put(ref $this, $in, []);
+        foreach (scandir($filepath) as $f) if ($f !== "." && $f !== ".." && !$this.addFile("$filepath/$f", "$in$f")) return false;
+        return true;
+    }),
+    PH(fn _ZipArchive.addGlob($pattern, $flags = 0, $options = []) {
+        $all = [];
+        foreach (glob($pattern, $flags) as $f) {
+            $n = $f; $cut = $options.remove_path ?? "";
+            if ($options.remove_all_path ?? false) $n = basename($f); else if ($cut !== "" && str_starts_with($f, $cut)) $n = ltrim(substr($f, strlen($cut)), "/\\");
+            if (is_file($f) && $this.addFile($f, ($options.add_path ?? "") ~ $n)) $all[] = $f;
+        }
+        return $all;
+    }),
+    PH(fn _ZipArchive.getNameIndex($index, $flags = 0) => $this.list[$index].name ?? false),
+    PH(fn _ZipArchive.locateName($name, $flags = 0) {
+        if (!($flags & 3)) return $this.names[$name] ?? false;
+        foreach ($this.list as $i: $e) { $n = $flags & 2 ? basename($e.name) : $e.name; if ($flags & 1 ? !strcasecmp($n, $name) : $n === $name) return $i; }
+        return false;
+    }),
+    PH(fn _ZipArchive.statIndex($index, $flags = 0) {
+        $e = $this.list[$index] ?? null;
+        if (!$e) return false;
+        return ["name": $e.name, "index": $index, "size": $e.size ?? (isset($e.file) ? filesize($e.file) : strlen($e.data ?? "")), "mtime": $e.mtime ?? time(), "mode": $e.mode ?? 0, "link": $e.link ?? null, "encrypted": $e.encrypted ?? false];
+    }),
+    PH(fn _ZipArchive.statName($name, $flags = 0) => $this.statIndex($this.locateName($name, $flags) ?: ($this.names[$name] ?? -1))),
+    PH(fn _ZipArchive.getFromIndex($index, $len = 0, $flags = 0) {
+        $e = $this.list[$index] ?? null;
+        if (!$e) return false;
+        $r = isset($e.at) ? _pack_read($this.from, $this.password, [$e.at: true]) : (isset($e.file) ? file_get_contents($e.file) : [$e.data ?? ""]);
+        if (is_array($r)) $r = reset($r); else if (isset($e.at)) return _zip_wrong(ref $this, 5, $r);
+        return $len > 0 ? substr($r, 0, $len) : $r;
+    }),
+    PH(fn _ZipArchive.getFromName($name, $len = 0, $flags = 0) { $i = $this.locateName($name, $flags); return $i === false ? false : $this.getFromIndex($i, $len); }),
+    PH(fn _ZipArchive.deleteIndex($index) { if (!isset($this.list[$index])) return false; $n = $this.list[$index].name; unset($this.names[$n]); unset($this.list[$index]); return $this.changed = true; }),
+    PH(fn _ZipArchive.deleteName($name) => $this.deleteIndex($this.names[$name] ?? -1)),
+    PH(fn _ZipArchive.renameIndex($index, $new_name) {
+        if (!isset($this.list[$index]) || isset($this.names[$new_name])) return false;
+        $n = $this.list[$index].name; unset($this.names[$n]); $this.names[$new_name] = $index;
+        return _zip_set(ref $this, $index, "name", $new_name);
+    }),
+    PH(fn _ZipArchive.renameName($name, $new_name) => $this.renameIndex($this.names[$name] ?? -1, $new_name)),
+    PH(fn _ZipArchive.setMtimeIndex($index, $timestamp, $flags = 0) => _zip_set(ref $this, $index, "mtime", $timestamp)),
+    PH(fn _ZipArchive.setMtimeName($name, $timestamp, $flags = 0) => _zip_set(ref $this, $this.names[$name] ?? -1, "mtime", $timestamp)),
+    PH(fn _ZipArchive.setCompressionIndex($index, $method, $compflags = 0) => _zip_set(ref $this, $index, "method", $method)),
+    PH(fn _ZipArchive.setCompressionName($name, $method, $compflags = 0) => _zip_set(ref $this, $this.names[$name] ?? -1, "method", $method)),
+    PH(fn _ZipArchive.setPassword($password) { $this.password = $password; return true; }),
+    PH(fn _ZipArchive.encrypt($password) { $this.key = $password; return $this.changed = true; }),
+    PH(fn _ZipArchive.getStatusString() => $this.why),
+    PH(fn _ZipArchive.extractTo($pathto, $files = null) {
+        if ($this.changed) return _zip_wrong(ref $this, 5, "It has changes: close it first");
+        $want = [];
+        foreach ($files === null ? array_keys($this.names) : (array)$files as $n) { if (!isset($this.names[$n])) return _zip_wrong(ref $this, 9, "No such file: $n"); $e = $this.list[$this.names[$n]]; $want[$e.at] = true; }
+        if (!is_dir($pathto) && !mkdir($pathto, 0o777, true)) return _zip_wrong(ref $this, 6, "Cannot make $pathto");
+        $r = $want ? _pack_read($this.from, $this.password, $want, realpath($pathto)) : true;
+        return $r === true ? true : _zip_wrong(ref $this, 5, $r);
+    }),
+    {"!bzcompress(string $data, int $block_size = 4, int $work_factor = 0): string|int", f_bzcompress}, {"!bzdecompress(string $data, bool $use_less_memory = false): string|int|false", f_bzdecompress},
+    {"!zstd_compress(string $data, int $level = 3): string|false", f_zstd_compress}, {"!zstd_uncompress(string $data): string|false", f_zstd_uncompress}, {"!xzencode(string $data, int $level = 6): string|false", f_xzencode}, {"!xzdecode(string $data): string|false", f_xzdecode},
+    {"!brotli_compress(string $data, int $level = 11, int $mode = 0): string|false", f_brotli_compress}, {"!brotli_uncompress(string $data): string|false", f_brotli_uncompress},
+    // mail
+    {"!mail_parse(string $message): array|false", f_mail_parse}, {"!_mail_build(array $mail, array $data): string|false", f__mail_build},
+    {"!mb_decode_mimeheader(string $string): string", f_mb_decode_mimeheader}, {"!mb_encode_mimeheader(string $string): string", f_mb_encode_mimeheader},
+    PH(fn mail_build($mail) { // as mail_parse gives it, or simpler
+        $data = [];
+        foreach ($mail.attachments ?? [] as $i: $a) {
+            $data[] = (string)($a.data ?? file_get_contents($a.path));
+            $mail.attachments[$i] = ["name": $a.name ?? (isset($a.path) ? basename($a.path) : null), "type": $a.type ?? null, "cid": $a.cid ?? null, "inline": $a.inline ?? false];
+        }
+        return _mail_build($mail, $data);
+    }),
     // PDO
     {"!PDO(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null): mixed", f_PDO}, {"!PDO.exec(object $this, string $statement): int", f_pdo_exec},
     {"!PDO.query(object $this, string $query, ?int $fetchMode = null, mixed $arg = null): mixed", f_pdo_query}, {"!PDO.prepare(object $this, string $query, array $options = []): mixed", f_pdo_prepare},

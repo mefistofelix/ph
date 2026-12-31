@@ -1,0 +1,14 @@
+Watcher
+new, and written twice: add a.txt
+written twenty times: change a.txt
+below: add sub/b.txt
+moved: move a.txt > sub/c.txt
+another name: move sub/c.txt > sub/d.txt
+some do not matter: add z
+gone: unlink z
+in a new directory: add new, add new/e
+Watcher.next(): somebody else is waiting already
+closed: [null,null]
+a function: add f
+not there
+looking by itself: add g

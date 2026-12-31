@@ -1,0 +1,20 @@
+true
+[{"type":"A","ip":"1.2.3.4"},{"type":"A","ip":"5.6.7.8"}]
+[{"type":"AAAA","ipv6":"::1"}]
+[{"type":"NS","target":"ns.test"}]
+[{"type":"MX","pri":10,"target":"mail.test"},{"type":"MX","pri":20,"target":"other.test"}]
+[{"type":"SOA","mname":"ns.test","rname":"root.test","serial":2026,"refresh":2,"retry":3,"expire":4,"minimum-ttl":5}]
+[{"type":"CAA","flags":128,"tag":"issue","value":"ca.test"}]
+[{"type":"NAPTR","order":1,"pref":2,"flags":"u","services":"E2U+sip","regex":"!^.*$!sip:x!","replacement":""}]
+[{"type":"HTTPS","priority":1,"target":"","params":{"alpn":["h2"],"port":443,"ipv4hint":["1.2.3.4","5.6.7.8"]}}]
+[{"host":"a.test","class":"IN","ttl":300,"type":"TXT","txt":"one two","entries":["one ","two"]},"ff00"]
+{"host":"_x._tcp.a.test","class":"IN","ttl":300,"type":"SRV","pri":1,"weight":2,"port":8080,"target":"srv.test"}
+[{"host":"www.test","class":"IN","ttl":300,"type":"CNAME","target":"a.test"}]
+[4,[{"host":"test","class":"IN","ttl":60,"type":"NS","target":"ns.test"}],[]]
+11 11
+[[],[],false,"dns_get_record(): DNS server returned general failure"]
+[true,true,false,false]
+[true,["mail.test","other.test"],[10,20],false,[]]
+["a.test","1.2.3.5",false]
+[false,false]
+1 2 41

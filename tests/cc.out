@@ -1,0 +1,12 @@
+1 abc 42 {"a":7,"b":1} C abc 2.305843009213694E+18 hidden
+[0,0.5,1] 285
+5 2 ["add","low"]
+Error: cc(): <string>:1: error: identifier expected
+Error: cc(): <string>:1: warning: implicit declaration of function 'g'
+<string>:1: error: expression expected before ';'
+Error: cc(): <string>:1: error: include file 'nothing.h' not found
+Error: cc(): <string>:1: warning: implicit declaration of function 'missing_function'
+tcc: error: unresolved reference to 'missing_function'
+TypeError: cc(): expected C, or the name of a file of C taken with require
+fine
+100000 10 1

@@ -83,7 +83,7 @@ Calls to C are an example: the simple ones are a few lines of the operation (`c_
 - **Executables** have no values to look at. `ph build --run` runs the program first and takes what it saw. Without it, a **dry run** takes its place.
   Every instruction is executed, by the same C, in the order they are written and not in that in which they would run, on whatever values come by; a loop goes
   round as long as it shows something new. What is seen there (types, shape of records, which function a name is) is noted as if it had run. Nothing gets
-  out: a builtin that would touch the world gives an example of what it returns (the table of builtins says which), C libraries are not opened, output is
+  out: a builtin that would touch the world gives an example of what it returns (it is the `!` in the tables of the library, and who forgets it has it run while a program is compiled), C libraries are not opened, output is
   thrown away, and what nobody can know stays unknown. It takes about 0.1 seconds. A wrong guess costs speed, never the result: the same tests are
   there, and the plain code runs.
 - What is an address in this process is written as how to find it, and is found at startup.
@@ -545,6 +545,7 @@ To go there and back takes about 15 µs, a value through a channel between two t
 
 A socket that listens belongs to the program, not to a thread: any number of threads, and of processes, can wait on it. **Everybody looks, and who is free takes.** There is no thread that accepts for the others.
 
+- On Linux and macOS "never wait" belongs to the socket and not to who has it, and libuv takes it away from what it gives to a child: for a moment `accept` in the other processes would wait. ph puts it back at once, and the socket has a limit of a millisecond, for who was inside just then.
 - `proc_open` gives it to a child, as any number; the child opens `php://fd/3`, or `php://handle/N` with the native number (that is how ooth gives it, in `OOTH_LISTEN_HANDLE`). A connection does not go to another process.
 - `stream_select` says that somebody is waiting, without accepting: so a parent can start its first worker only when it is needed.
 - **`fclose` on it, from any thread, is the soft stop**: all of them stop to accept, pages in progress end, connections that rest are closed. WebSockets are not: the program knows when.
@@ -680,6 +681,69 @@ The best of several runs, in ms, Windows x86-64, against PHP 8.6 (lexbor and lib
 
 XPath costs 1 to 2 ms for a thousand nodes each time it goes down with `//`, and 6 ms more the first time in a program. A selector is much faster where it is enough. Parentheses and calls inside each other cost double at each level in its parser: 12 levels are 27 ms, 16 are half a second,
 once for each expression, since those already compiled are kept, 256 for each thread. An expression cannot read files, the environment or the network. Even so it must not come from outside: a text from outside goes in it through `XPath.quote`.
+
+### Images [done]
+
+    $r = image("photo.jpg").resize(720).webp(["quality": 80]).toFile("small.webp");   // ["format": "webp", "width": 720, ...]
+    $b = image(["bytes": $upload]).resize(200, 200, ["fit": "cover"]).composite([["input": "logo.svg", "gravity": "southeast"]]).avif().toBuffer();
+
+The names are those of [sharp](https://sharp.pixelplumbing.com), the library that everybody uses in JavaScript: GD has an interface that nobody likes. `image()` only takes note of what to do, and `toBuffer`, `toFile` and `metadata` do it all on another thread,
+so the others go on. It reads JPEG, PNG, WebP, AVIF, GIF, TIFF, BMP, ICO and SVG, and writes them all but SVG. A picture is turned as its EXIF data say, its colours become sRGB if it has a profile, and one with more than 268 million points is refused, as in sharp.
+
+- An SVG is drawn at 72 points to the inch, or at `density`. Its text uses the fonts of the system. It can bring pictures inside itself, but it cannot open files or addresses: it may come from anybody.
+- Of an animation only the first picture is taken. No HEIC, because of its patents. The profile of colours is not kept in what is written.
+- AVIF is slow to write for everybody: `effort`, from 0 to 9, says how much; 4 if nothing is said.
+
+### Files that change [done]
+
+    $w = watch("src", fn($e) { echo $e.type, " ", $e.path, "\n"; }, ["ignore": ["*.tmp", "node_modules"]]);   // until $w.close()
+    $w = watch(["src", "conf.yaml"]); while ($events = $w.next()) { ... }                                      // or a list at a time
+
+`type` is `add`, `change`, `unlink`, `move` (with `from`), `lost` when the system could not keep up, or `error`. Folders are followed all the way down, unless `recursive` is false. What happens to one path within `delay` seconds, 0.1 if nothing is said, comes once; a file that is moved is one event, not
+one that goes and one that comes. A path that does not exist yet can be watched if its folder does. `poll` looks every so many seconds, for the disks of a network, that do not tell.
+
+### Archives [done]
+
+`ZipArchive()` has the methods of PHP, and opens and writes more than zip: tar, alone or in gzip, bzip2, xz and zstd, 7z and cpio, by the name of the file when it makes one and by what is inside when it reads. It also reads RAR, CAB, ISO and the others that libarchive knows.
+`bzcompress`, `zstd_compress`, `brotli_compress`, `xzencode` and their opposites are for a text.
+
+- A change writes the whole archive again when it is closed, next to the old one and then in its place: libarchive goes only forward. `close()` must be called: who forgets it changes nothing.
+- A name such as `../../etc/passwd` or `C:\x` is made harmless when it is taken out, and a link never leads outside.
+- `encrypt($password)` is for a whole zip, with AES-256: the other formats cannot be written with a password. No comments, no `getStream`. In a solid archive (7z, `tar.gz`) to take one thing at a time starts from the beginning each time: `extractTo` takes all of them at once.
+
+### Mail [done]
+
+`mail_parse($text)` gives an array: `from`, `to`, `subject`, `date`, `text`, `html`, `attachments`, `headers`; `mail_build($mail)` makes a text from the same array. What one gives the other takes. `mb_decode_mimeheader` and `mb_encode_mimeheader` are for a header alone.
+Everything that is not the text is an attachment, also a picture inside the page, that has its `cid`. A new line in a subject, in an address or in a header becomes a space, so nobody adds headers of their own. Without `message_id` one is made with the domain of who writes.
+
+### DNS [done]
+
+`dns_get_record`, `checkdnsrr`, `getmxrr`, `gethostbyaddr`, with the arrays of PHP, on all systems, without stopping the other coroutines. Also `DNS_HTTPS`, `DNS_SVCB` and `DNS_TLSA`, that PHP does not have. `dns_options(["servers": ["1.1.1.1"], "tcp": true, "timeout": 2, "tries": 1])` is for this thread.
+Addresses are still asked to the system (`gethostbyname`, and who connects), because only the system knows its own file of names, its VPN and so on.
+
+### A curl that passes for a browser [done]
+
+    $c = curl_impersonate_init("https://example.com", "chrome");    // firefox, safari, safari_ios, tor, or one version: "chrome146"
+    curl_setopt($c, CURLOPT_RETURNTRANSFER, true); $page = curl_exec($c);
+
+Many sites look at how a connection begins, the order of what it offers in TLS and HTTP/2, and turn away who is not a browser. [curl-impersonate](https://github.com/lexiforest/curl-impersonate) begins as browsers do. It is a second set of curl inside ph with its own TLS, and only `curl_impersonate_init` is new: all the other `curl_*`
+functions take both kinds of handle. The third argument is false for who wants to give all the headers. Its own options (`CURLOPT_HTTP2_SETTINGS`, `CURLOPT_TLS_EXTENSION_ORDER`...) work on it alone. The names without a version are the last ones that the library knows.
+
+### C compiled while the program runs [done]
+
+    require "fast.c" as C;                 // the constants and the types, as from a header
+    $c = cc(C);                            // and the functions, compiled now
+    echo $c.sum([1, 2, 3], 3);
+    $d = cc("int twice(int x) { return 2 * x; }");
+
+Like `cc` of Bun, with [TinyCC](https://repo.or.cz/tinycc.git): 5 ms for a small file, 20 with `windows.h`, and no compiler on the computer. The header is the source itself, so there is no list of functions to write twice; a `static` function stays inside. After that it is the same as any library: section 10.
+A mistake is an `Error` with the text of the compiler. In a native executable the source is inside, and is compiled when it runs.
+
+- TinyCC does not optimize: its code is some times slower than that of clang. It is for joining things, not for speed.
+- On Linux and macOS with x86-64 a struct of 9 to 16 bytes that has both integers and floats cannot be given or returned by value: TinyCC puts it in other registers than all the others. ph says so when the file is compiled; a pointer to it works, and so does everything inside a `static` function.
+- What is compiled stays in memory until the end. Not on iOS, where a program cannot make code.
+- Its own headers and, on Windows, those of the system are inside ph. On Linux and macOS `stdio.h` and the like are those of the computer, if it has them; without them a function can be declared by hand. In a ph linked with musl, functions of the C library cannot be found.
+- Its licence is LGPL 2.1: who gives away a ph with it inside must let others change that part. Without `tcc.a` and that section of `stdlibx.c` there is nothing of it.
 
 **Certificates** are the ones of the system: on Windows its store, elsewhere the file where each distribution keeps them, or `SSL_CERT_FILE`.
 
@@ -831,9 +895,13 @@ A library is taken only if it is well maintained, well known and used by importa
 |---|---|---|
 | Dates | timelib, the one of PHP | done |
 | Regular expressions, `mb_strtoupper` and the like | PCRE2, the one of PHP | done |
-| Processes, sockets, files, DNS | libuv | done |
+| Processes, sockets, files, addresses | libuv | done |
+| DNS | c-ares | done |
+| Files that change | notify | done |
+| C compiled while the program runs | TinyCC | done |
 | HTTP client | libcurl + nghttp2; ngtcp2 + nghttp3 for HTTP/3 | done |
 | HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done |
+| HTTP client that passes for a browser | curl-impersonate | done |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
 | TLS | AWS-LC | done; `openssl_*` not yet |
 | SQL | SQLite, turso | done |
@@ -842,7 +910,9 @@ A library is taken only if it is well maintained, well known and used by importa
 | YAML | libyaml | done |
 | JSONata | jsonata-rs | done |
 | Passwords, encryption | libsodium | |
-| Compression | zlib, zstd, brotli | zlib done |
+| Compression, archives | zlib, zstd, brotli, bzip2, liblzma; libarchive | done |
+| Images | image, fast_image_resize, jpeg-encoder, libwebp, dav1d + libavif, ravif, resvg | done |
+| Mail | mail-parser, mail-builder | done |
 
 **Why PCRE2.** `preg_*` must give what PHP gives, and this is its engine; it is only C, it has its own JIT, and its tables of Unicode are also what
 `mb_strtoupper`, `mb_strtolower` and `mb_convert_case` need. RE2 is C++ and has neither backreferences nor lookaround. The one of QuickJS has the rules of JavaScript
@@ -858,6 +928,20 @@ a server too. ngtcp2 and nghttp3 are by the same author, only C, without depende
 Left out: Lexbor, the one of PHP, faster but without XPath; libxml2 and pugixml, with XPath 1.0 only; Blitz, Ladybird and the XPath of Servo, that bring a browser along; two trees, one for HTML and one for XPath, because of the copy. ph is 6 MB larger.
 150,000 random expressions gave a value or an error, and never stopped the program. Even so a library in Rust has hundreds of places where it may give up (`panic`): for JSONata and the documents that is an error of ph like the others, not the end of a server. This is 2.8 MB more in the executable, for all the libraries in Rust.
 
+**Why these for images.** libvips, that sharp uses, brings GLib and is LGPL; ImageMagick has a long list of holes; stb reads few formats and is not made for files from outside. The crates of [image-rs](https://github.com/image-rs) are in most programs in Rust and read files without touching memory that is not theirs.
+Around them: libwebp of Google, since the one in Rust writes only without loss; dav1d and libavif for AVIF, as in Chrome and Firefox, since the reader in Rust is 6 MB and has not changed for a year and a half; ravif, on rav1e, writes it; resvg for SVG. All the rest is resizing, and fast_image_resize is the fastest there is.
+
+**Why notify.** libuv sees changes too, but not in the folders below on Linux, does not join what belongs together and does not see that a file was moved. [notify](https://github.com/notify-rs/notify) is what rust-analyzer, Deno and cargo-watch use.
+
+**Why libarchive.** It is the `tar` of Windows, macOS and FreeBSD, and has one interface for all formats. libzip, the one of PHP, has only zip. minizip and miniz the same.
+
+**Why mail-parser and mail-builder.** They are of [Stalwart](https://stalw.art), a mail server: they are tried on mail that breaks every rule.
+
+**Why c-ares.** Node and curl use it, and so does Bun; it asks for any kind of record and works with sockets that the loop looks at. libuv only has the two calls of the system for addresses, on a thread each.
+
+**Why curl-impersonate as it is given.** Its authors make a static archive for each of our systems, and what makes it work is a set of changes to curl and BoringSSL that they keep up to date: here it is only taken. Its curl, nghttp2 and the others have the same names as ours, so in each archive every name that is defined there
+gets `ci_` in front: a few lines of C read the names in the index of the archive, and `rust-objcopy`, that comes with Rust, changes them. The archive for Windows comes from the compiler of Microsoft and wants ten small things from its library: they are in `stdlibx.c`.
+
 **Why AWS-LC.** The same interface as OpenSSL, that curl and the others know, and what QUIC asks for. OpenSSL makes a part of its sources with Perl, here it is made already. It is the one that [HAProxy](https://www.haproxy.com/blog/state-of-ssl-stacks)
 recommends for speed. Each new connection of a server is one signature. LibreSSL, that was here before, and AWS-LC on the same computer, in a second, on Windows and on Linux:
 
@@ -870,8 +954,10 @@ recommends for speed. Each new connection of a server is one signature. LibreSSL
 ph is 0.8 MB larger. Its TLS half is C++ without exceptions, and needs nothing of the C++ library at run time. The sources come from [the package for Rust](https://crates.io/crates/aws-lc-sys), that has no tests and has the list of the files
 for each system: `Taskfile.yml` reads those lists. The entropy that it can take from the timing of the processor is left out: the one of the system is used.
 
-Optional modules, linked only if used: libpq, libzip, libxml2, image codecs, libssh2, a webview. MySQL and Redis protocols can be written in ph.
+Optional modules, linked only if used: libpq, libssh2, a webview. MySQL and Redis protocols can be written in ph.
 Left out: oniguruma, libffi, libiconv, openldap, mpir. Licenses and sizes are checked before anything goes in.
+
+The executable is 59 MB on Windows, 64 on Linux, 61 on macOS and 53 on Linux with ARM64. Turso, JSONata and the documents are 25 of them; images without AVIF, archives, mail, DNS and files that change 11; AVIF, SVG and TinyCC another 11; the curl that passes for a browser 4.
 
 ### Building
 
@@ -881,9 +967,9 @@ The only thing to install is Task. In an empty folder, `task -t https://raw.gith
 1. `curl` or `wget` of the system take `hx`, one program that takes and unpacks anything. From here on it is always `hx`. It is ready for Windows and Linux on x86-64 only: elsewhere the variable `HX` must say where one is.
 2. The sources of ph, if that file came alone.
 3. zig, ready made: the compiler and the linker of everything, from any system to any other, `task TARGET=aarch64-macos`.
-4. NASM, only to build *for* Windows on x86-64, from any system: AWS-LC gives its assembler for the others in the language that the compiler reads by itself, and for that one only in the language of NASM. It is compiled by zig from its sources: ready there is not one for each system.
-5. The sources of the libraries. A library that gives official static archives for all our systems would be taken as it is; today none does.
-6. Rust, by rustup, for Turso, JSONata and the documents: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
+4. NASM, only to build for x86-64: dav1d has its assembler for it in that language, and so has AWS-LC for Windows. The compiler reads all the others by itself. It is compiled by zig from its sources: ready there is not one for each system.
+5. The sources of the libraries. A library that gives official static archives for all our systems is taken as it is: today only curl-impersonate does.
+6. Rust, by rustup, for Turso, JSONata, the documents, images, mail and files that change: all in `tools/rust` (0.9 GB), without touching the Rust of the computer, if there is one.
 
 **A library in Rust** is the only one built with its own build system, cargo: nothing else resolves its crates. It gives one static archive, its C is compiled by zig, and zig links it with the rest, so neither
 Visual Studio nor gcc are needed. For Windows the archive is made for the target `gnullvm`, the ABI of zig, by a compiler for `gnu`, the only one that has a linker of its own for the programs that cargo runs on the way; on Linux that linker is zig.
@@ -891,6 +977,8 @@ Turso is taken from its official C interface (`sdk-kit`), with a `Cargo.toml` of
 Whole-program optimization takes 3 minutes more and gives 5% less; the profile for size gives 3 MB less, and inserts take 30% more: neither is used. All the libraries in Rust are in one archive, or the library of Rust would be there many times: `src/stdlibx.rs` is its only file, a few lines for each library, and `Taskfile.yml` says which ones and at which version.
 
 What is on the computer already is used if the variables `ZIG`, `HX` and `NASM` say where it is.
+
+For macOS the names of what is in its frameworks are written in `Taskfile.yml` (`apple`): the linker needs nothing else, and Apple's SDK cannot be given away.
 
 Compiled this way from Windows, with all the libraries: Linux x86-64 (all the tests pass there too), Linux ARM64 with musl and macOS ARM64 (never run yet). Android and iOS need the headers of
 their system, that zig does not have.
