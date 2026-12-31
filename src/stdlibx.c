@@ -3840,6 +3840,30 @@ STD(headers_list) { PAGE(ARR(arr_new(th))); return copy(p->list); }
 STD(headers_sent) { PAGE(NO); return BOOL(p->sent); }
 STD(http_response_code) { PAGE(NO); i64 was = p->status; if (v->i >= 100 && v->i < 1000) p->status = v->i; return INT(was); }
 
+// ---- hashes: AWS-LC has them in assembly, and zlib has the one that is only a checksum
+static Value hashed(Th *th, const char *name, Str *s, bool raw) { // undefined: there is none with this name
+    u8 out[EVP_MAX_MD_SIZE];
+    unsigned n = 4;
+    if (!strcmp(name, "crc32b")) { u32 c = (u32)crc32_z(0, (const u8 *)s->s, s->len); for (int i = 0; i < 4; i++) out[i] = (u8)(c >> (24 - 8 * i)); }
+    else {
+        char as[16];
+        snprintf(as, sizeof as, "%s", name);
+        for (char *p = as; *p; p++) if (*p == '/') *p = '-'; // sha512/256
+        const EVP_MD *md = strncmp(as, "md", 2) && strncmp(as, "sha", 3) && strcmp(as, "ripemd160") ? NULL : EVP_get_digestbyname(as);
+        if (!md || strlen(name) >= sizeof as || !strcmp(as, "md5-sha1") || !strncmp(as, "shake", 5) || !EVP_Digest(s->s, s->len, out, &n, md, NULL)) return (Value){.t = T_UNDEF};
+    }
+    return raw ? TXT((char *)out, n) : hex(th, out, n);
+}
+STD(md5) { return hashed(th, "md5", v->s, v[1].i); }
+STD(sha1) { return hashed(th, "sha1", v->s, v[1].i); }
+STD(crc32) { return INT((u32)crc32_z(0, (const u8 *)v->s->s, v->s->len)); }
+STD(hash) {
+    Str *a = str_lower(th, v->s);
+    Value r = hashed(th, a->s, v[1].s, v[2].i);
+    drop(th, STR(a));
+    if (r.t == T_UNDEF) RAISE("ValueError", "(): Argument #1 ($algo) must be a valid hashing algorithm");
+    return r;
+}
 // ---- WebSocket, of a server and of a client: websocket(), in the table
 
 typedef struct Ws { Value of; Stream *s; Str *part; int op, code; Value reason; bool client, done, said, over, binary; } Ws; // part: the message that is coming. said: we have closed. over: the other one has
@@ -5783,6 +5807,8 @@ static const StdConst stdx_consts[] = {
 };
 #define PH(...) {#__VA_ARGS__, NULL}
 static const Std stdx_fns[] = {
+    // hashes
+    {"md5(string $string, bool $binary = false): string", f_md5}, {"sha1(string $string, bool $binary = false): string", f_sha1}, {"crc32(string $string): int", f_crc32}, {"hash(string $algo, string $data, bool $binary = false): string", f_hash},
     // the network
     {"!curl_init(?string $url = null): object", f_curl_init}, {"!curl_impersonate_init(?string $url = null, string $browser = \"chrome\", bool $headers = true): object", f_curl_impersonate_init}, {"!curl_setopt(mixed $handle, int $option, mixed $value): bool", f_curl_setopt}, {"!curl_setopt_array(mixed $handle, array $options): bool", f_curl_setopt_array},
     {"!curl_copy_handle(mixed $handle): object", f_curl_copy_handle}, {"!curl_reset(mixed $handle): void", f_curl_reset}, {"!curl_errno(mixed $handle): int", f_curl_errno}, {"!curl_error(mixed $handle): string", f_curl_error},

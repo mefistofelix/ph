@@ -977,78 +977,6 @@ STD(htmlspecialchars_decode) {
     return STR(s);
 }
 
-// ---- hashes
-typedef struct { u32 h[8]; u32 k; void (*step)(u32 *h, const u8 *p); } Digest;
-#define ROL(x, n) ((x) << (n) | (x) >> (32 - (n)))
-static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
-static void md5_step(u32 *h, const u8 *p) {
-    static const u8 r[] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
-    static _Thread_local u32 k[64];
-    if (!k[63]) for (int i = 0; i < 64; i++) k[i] = (u32)(i64)(fabs(sin(i + 1)) * 4294967296.0);
-    u32 w[16], a = h[0], b = h[1], c = h[2], d = h[3];
-    memcpy(w, p, 64);
-    for (u32 i = 0; i < 64; i++) {
-        u32 f = i < 16 ? (b & c) | (~b & d) : i < 32 ? (d & b) | (~d & c) : i < 48 ? b ^ c ^ d : c ^ (b | ~d), g = i < 16 ? i : i < 32 ? (5 * i + 1) & 15 : i < 48 ? (3 * i + 5) & 15 : 7 * i & 15;
-        f += a + k[i] + w[g];
-        a = d; d = c; c = b; b += ROL(f, r[i / 16 * 4 + i % 4]);
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-}
-static void sha1_step(u32 *h, const u8 *p) {
-    u32 w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-    for (int i = 0; i < 80; i++) w[i] = i < 16 ? be32(p + i * 4) : ROL(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    for (int i = 0; i < 80; i++) {
-        u32 f = i < 20 ? ((b & c) | (~b & d)) + 0x5A827999 : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1 : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8F1BBCDC : (b ^ c ^ d) + 0xCA62C1D6;
-        f += ROL(a, 5) + e + w[i];
-        e = d; d = c; c = ROL(b, 30); b = a; a = f;
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
-}
-static void sha256_step(u32 *h, const u8 *p) {
-    static _Thread_local u32 k[64];
-    if (!k[63]) for (u32 i = 2, j = 0; j < 64; i++) { bool prime = true; for (u32 q = 2; q * q <= i; q++) prime &= i % q != 0; if (prime) { double c = cbrt(i); k[j++] = (u32)((c - floor(c)) * 4294967296.0); } }
-    u32 w[64], s[8];
-    memcpy(s, h, 32);
-    #define ROR(x, n) ROL(x, 32 - (n))
-    for (int i = 0; i < 64; i++) w[i] = i < 16 ? be32(p + i * 4) : (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ w[i - 2] >> 10) + w[i - 7] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 16];
-    for (int i = 0; i < 64; i++) {
-        u32 t = s[7] + (ROR(s[4], 6) ^ ROR(s[4], 11) ^ ROR(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i], u = (ROR(s[0], 2) ^ ROR(s[0], 13) ^ ROR(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
-        memmove(s + 1, s, 28); s[4] += t; s[0] = t + u;
-    }
-    for (int i = 0; i < 8; i++) h[i] += s[i];
-}
-static void digest(Digest *d, const u8 *p, size_t len, bool big, u8 *out) { // k words, in the order of its bytes
-    u8 last[128] = {0};
-    size_t i = 0, left;
-    for (; len - i >= 64; i += 64) d->step(d->h, p + i);
-    left = len - i;
-    memcpy(last, p + i, left);
-    last[left] = 0x80;
-    size_t end = left < 56 ? 64 : 128;
-    for (int k = 0; k < 8; k++) last[big ? end - 1 - (size_t)k : end - 8 + (size_t)k] = (u8)((u64)len * 8 >> (8 * k));
-    for (size_t k = 0; k < end; k += 64) d->step(d->h, last + k);
-    for (u32 k = 0; k < d->k * 4; k++) out[k] = (u8)(d->h[k / 4] >> (big ? 24 - k % 4 * 8 : k % 4 * 8));
-}
-static u32 crc(Str *s) { u32 c = ~0u; for (u32 i = 0; i < s->len; i++) { c ^= (u8)s->s[i]; for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0); } return ~c; }
-static Value hashed(Th *th, const char *name, Str *s, bool raw) {
-    Digest d = !strcmp(name, "md5") ? (Digest){{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476}, 4, md5_step} : !strcmp(name, "sha1") ? (Digest){{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}, 5, sha1_step}
-        : (Digest){{0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19}, 8, sha256_step};
-    u8 out[32];
-    if (!strcmp(name, "crc32b")) { u32 c = crc(s); for (int i = 0; i < 4; i++) out[i] = (u8)(c >> (24 - 8 * i)); d.k = 1; }
-    else digest(&d, (const u8 *)s->s, s->len, d.step != md5_step, out);
-    return raw ? TXT((char *)out, d.k * 4) : hex(th, out, d.k * 4);
-}
-STD(md5) { return hashed(th, "md5", v->s, v[1].i); }
-STD(sha1) { return hashed(th, "sha1", v->s, v[1].i); }
-STD(crc32) { return INT(crc(v->s)); }
-STD(hash) {
-    Str *a = str_lower(th, v->s);
-    bool ok = !strcmp(a->s, "md5") || !strcmp(a->s, "sha1") || !strcmp(a->s, "sha256") || !strcmp(a->s, "crc32b");
-    Value r = ok ? hashed(th, a->s, v[1].s, v[2].i) : NIL;
-    drop(th, STR(a));
-    if (!ok) RAISE("ValueError", "(): Argument #1 ($algo) must be a valid hashing algorithm");
-    return r;
-}
 STD(uniqid) {
     struct timespec t; timespec_get(&t, TIME_UTC);
     char b[60];
@@ -1993,7 +1921,6 @@ static const Std std_fns[] = {
     {"chr(int $codepoint): string", f_chr}, {"ord(string $character): int", f_ord}, {"bin2hex(string $string): string", f_bin2hex}, {"hex2bin(string $string): string|false", f_hex2bin}, {"base64_encode(string $string): string", f_base64_encode}, {"base64_decode(string $string, bool $strict = false): string|false", f_base64_decode},
     {"urlencode(string $string): string", f_urlencode}, {"rawurlencode(string $string): string", f_rawurlencode}, {"urldecode(string $string): string", f_urldecode}, {"rawurldecode(string $string): string", f_rawurldecode},
     {"http_build_query(array $data, string $numeric_prefix = \"\", ?string $arg_separator = null, int $encoding_type = PHP_QUERY_RFC1738): string", f_http_build_query}, {"parse_str(string $string, mixed &$result): void", f_parse_str}, {"parse_url(string $url, int $component = -1): array|string|int|false|null", f_parse_url},
-    {"md5(string $string, bool $binary = false): string", f_md5}, {"sha1(string $string, bool $binary = false): string", f_sha1}, {"crc32(string $string): int", f_crc32}, {"hash(string $algo, string $data, bool $binary = false): string", f_hash},
     {"!uniqid(string $prefix = \"\", bool $more_entropy = false): string", f_uniqid}, {"!str_shuffle(string $string): string", f_str_shuffle},
     {"ctype_digit(mixed $text): bool", f_ctype_digit}, {"ctype_alpha(mixed $text): bool", f_ctype_alpha}, {"ctype_alnum(mixed $text): bool", f_ctype_alnum}, {"ctype_upper(mixed $text): bool", f_ctype_upper}, {"ctype_lower(mixed $text): bool", f_ctype_lower}, {"ctype_space(mixed $text): bool", f_ctype_space},
     {"ctype_xdigit(mixed $text): bool", f_ctype_xdigit}, {"ctype_punct(mixed $text): bool", f_ctype_punct}, {"ctype_print(mixed $text): bool", f_ctype_print}, {"ctype_graph(mixed $text): bool", f_ctype_graph}, {"ctype_cntrl(mixed $text): bool", f_ctype_cntrl},

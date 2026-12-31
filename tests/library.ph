@@ -373,3 +373,4 @@ t(369, fn() { $r = "lo"; $x = natcasesort(ref $r); return [$x, $r] });
 t(370, fn() { $r = ["10", 9, "1e1", 2.5]; $x = natcasesort(ref $r); return [$x, $r] });
 t(371, fn() { mt_srand(1); return [mt_rand(), mt_rand(1, 6), rand(1, 100), mt_rand(0, PHP_INT_MAX), array_rand([1,2,3,4,5,6], 3), array_rand(["a": 1, "b": 2]), str_shuffle("abcdefgh"), mt_rand(5, 5), rand(10, 1)] });
 t(372, fn() { mt_srand(2); return [mt_rand(), mt_rand(1, 6), rand(1, 100), mt_rand(0, PHP_INT_MAX), array_rand([1,2,3,4,5,6], 3), array_rand(["a": 1, "b": 2]), str_shuffle("abcdefgh"), mt_rand(5, 5), rand(10, 1)] });
+t(373, fn() { $r = []; foreach (["md4", "md5", "ripemd160", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512/224", "sha512/256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "crc32b"] as $a) $r[] = hash($a, "abc") ~ md5(hash($a, str_repeat("0123456789", 1000), true)); return $r });
