@@ -98,6 +98,7 @@ API void on_event(const Handlers *h); // keeps them
 API int emit(int kind);              // calls them
 API void any_way(void (*f)(Unknown *x, int n)); // we cannot tell how it is called
 API void later(int ms, int value, void (*done)(int value));                // from a thread of its own
+API const char *mine(int n);                                             // text in the memory of the thread, that the next call there writes again
 API void say_later(int ms, const char *text, void (*done)(const char *text)); // the same, and waits: the text is gone when it returns
 API void survey(int n, int (*ask)(int i), void (*done)(long long total));
 API int slow(int ms, int x);

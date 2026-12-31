@@ -1546,6 +1546,7 @@ typedef struct { // a call, while it lasts
     u64 refs, out[2]; u32 n, done; int kind; bool away; // done: how many arguments are ready
     Mem *back; PhTicket who, by; // of what it waits for, and its own
     Regs q; Loan loan[32];
+    char *text; // what C gave on another thread, where it may be gone as soon as that one does something else
 } Ccall;
 static int c_away(Th *th, Ccall *k);
 static bool co_late(Th *th);
@@ -1571,6 +1572,7 @@ static int c_over(Th *th, Ccall *k, bool ok) { // the second half: C has returne
     else if (k->back) { if (c_whole(c->ret)) memcpy(k->back->data, k->out, c->ret->size); r = MEM(k->back); }
     else r = c_result(th, c, (u8 *)k->out);
     for (u32 i = 0; i < k->n; i++) if (!(k->refs >> i & 1)) ph_clear(th, v + i, 1);
+    free(k->text);
     if (k->away) unmem(th, k);
     if (ok && co_late(th)) { drop(th, r); ok = false; } // a function of ph that C called failed, or somebody cancelled us meanwhile
     if (ok) return set(th, a, r);
@@ -1584,7 +1586,7 @@ static int c_call(Th *th, Ins *pc, Fn *f, Value *a, u64 refs, u32 n) {
     if (n && v->t == T_UNDEF) { v++; n--; refs >>= 1; a->t = T_NULL; } // called as a field: see METHOD
     bool ok = true, away = f->c->apart && !dry.on;
     Ccall now, *k = away ? mem(th, NULL, sizeof *k) : &now; // the registers that no argument uses may hold anything
-    k->th = th; k->f = f; k->pc = pc; k->a = a; k->v = v; k->refs = refs; k->n = n; k->done = 0; k->away = away; k->back = NULL;
+    k->th = th; k->f = f; k->pc = pc; k->a = a; k->v = v; k->refs = refs; k->n = n; k->done = 0; k->away = away; k->back = NULL; k->text = NULL;
     memset(k->q.n, 0, sizeof k->q.n);
     memset(k->out, 0, sizeof k->out);
     #define FAILS(...) (set(th, &th->err, error_new(th, __VA_ARGS__)), ok = false)
@@ -2265,7 +2267,14 @@ static void ends(Th *th, PhTicket who, Value v) { // it has this value, or, if t
     if (t) task_end(th, t, v, failed); else drop(th, v);
 }
 static _Thread_local Ccall *away; // the call of C that this thread is doing for a coroutine
-static void c_work(void *x) { Ccall *k = away = x; c_jump(k->f->c->at, &k->q, k->kind, (u8 *)k->out); away = NULL; ph_done(k->th, k->who, (PhValue){PH_NULL}); }
+static void c_work(void *x) {
+    Ccall *k = away = x;
+    Csig *c = k->f->c->sig;
+    c_jump(k->f->c->at, &k->q, k->kind, (u8 *)k->out);
+    if (c->text && !k->back && k->out[0]) k->out[0] = (u64)(uintptr_t)(k->text = strdup((char *)(uintptr_t)k->out[0]));
+    away = NULL;
+    ph_done(k->th, k->who, (PhValue){PH_NULL});
+}
 static int c_away(Th *th, Ccall *k) { // C is called on another thread, and this coroutine waits: see co_next
     k->who = ph_ticket(th); k->by = ticket(th, th->now);
     th->failed = 0;

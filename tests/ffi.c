@@ -61,6 +61,7 @@ static void *job(void *x) {
 }
 static void start(Job j) { Job *x = malloc(sizeof j); *x = j; pthread_t t; pthread_create(&t, NULL, job, x); pthread_detach(t); }
 void later(int ms, int value, void (*done)(int)) { start((Job){.ms = ms, .n = value, .done = done}); }
+const char *mine(int n) { static _Thread_local char b[32]; snprintf(b, sizeof b, "text %d", n); return b; }
 void say_later(int ms, const char *text, void (*done)(const char *)) { Job j = {.ms = ms, .say = done}; snprintf(j.text, sizeof j.text, "%s", text); start(j); }
 void survey(int n, int (*ask)(int), void (*done)(long long)) { start((Job){.n = n, .ask = ask, .total = done}); }
 int slow(int ms, int x) { usleep((useconds_t)ms * 1000); return x * 2; }

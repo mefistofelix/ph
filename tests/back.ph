@@ -29,6 +29,8 @@ echo runth $c.slow(60, 21), " ", $globals.ticks > 0, " ", runth $c.slow_out(1, r
 $t0 = clock(); $all = [runco runth $c.slow(200, 1), runco runth $c.slow(200, 2), runco runth $c.slow(200, 3)]
 echo json_encode([$all[0].wait(), $all[1].wait(), $all[2].wait()]), " ", clock() - $t0 < 0.55, "\n"
 echo runth $c.slow_ask(fn($x) => $x + $globals.ticks * 0, 5), "\n"
+$texts = []; for ($i = 0; $i < 500; $i++) $texts[] = runco runth $c.mine($i)
+$right = 0; foreach ($texts as $i: $x) $right += $x.wait() == "text $i"; echo $right, " texts\n"
 foreach ([fn() => runth $c.slow("x", 1), fn() => runth $c.slow_ask(fn($x) { throw error("Bad", "from a thread " ~ $x) }, 1), fn() { $f = fn() => 1; return runth $f() }] as $f)
     try { echo $f(), "\n" } catch (Error $e) { echo $e.type, ": ", $e.message, "\n" }
 $slow = runco runth $c.slow(30, 1); sleep(0.005); $slow.cancel()

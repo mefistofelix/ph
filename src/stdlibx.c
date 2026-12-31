@@ -1152,8 +1152,14 @@ STD(error_clear_last) { set(th, &stdx_of(th)->io_error, NIL); return NIL; }
 
 #ifdef _WIN32
 #define SLASH "\\"
+#define FAMILY "Windows"
 #else
 #define SLASH "/"
+#ifdef __APPLE__
+#define FAMILY "Darwin"
+#else
+#define FAMILY "Linux"
+#endif
 #endif
 static bool is_slash(char c) { return c == '/' || c == *SLASH; }
 static int by_name(const void *a, const void *b) { return cmp_str(((Value *)a)->s, ((Value *)b)->s); }
@@ -1367,6 +1373,14 @@ STD(putenv) {
     pthread_mutex_unlock(&env_lock);
     free(name);
     return BOOL(!e);
+}
+STD(php_uname) { // as libuv says it: x86_64 everywhere, also where PHP says AMD64
+    uv_utsname_t u;
+    char host[UV_MAXHOSTNAMESIZE] = "", c = *v->s->s; size_t k = sizeof host;
+    if (uv_os_uname(&u)) return NO;
+    uv_os_gethostname(host, &k);
+    if (!c || c == 'a') { char b[1200]; return TXT(b, snprintf(b, sizeof b, "%s %s %s %s %s", u.sysname, host, u.release, u.version, u.machine)); }
+    return str_lit(th, c == 's' ? u.sysname : c == 'n' ? host : c == 'r' ? u.release : c == 'v' ? u.version : u.machine);
 }
 STD(gethostname) { char b[UV_MAXHOSTNAMESIZE]; size_t k = sizeof b; return uv_os_gethostname(b, &k) ? NO : TXT(b, k); }
 STD(_binary) { char b[4096]; size_t k = sizeof b; return uv_exepath(b, &k) ? TXT("", 0) : TXT(b, k); }
@@ -5760,7 +5774,7 @@ static const StdConst stdx_consts[] = {
     K(GLOB_MARK, 8), K(GLOB_NOCHECK, 16), K(GLOB_NOSORT, 32), K(GLOB_BRACE, 128), K(GLOB_ONLYDIR, 1073741824), K(STREAM_CLIENT_CONNECT, 4), K(STREAM_SERVER_BIND, 4), K(STREAM_SERVER_LISTEN, 8), K(STREAM_SHUT_RD, 0), K(STREAM_SHUT_WR, 1), K(STREAM_SHUT_RDWR, 2),
     K(STREAM_CRYPTO_METHOD_ANY_CLIENT, 127), K(STREAM_CRYPTO_METHOD_TLS_CLIENT, 121), K(STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT, 33), K(STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT, 65),
     K(STREAM_CRYPTO_METHOD_ANY_SERVER, 126), K(STREAM_CRYPTO_METHOD_TLS_SERVER, 120), K(STREAM_CRYPTO_METHOD_TLSv1_2_SERVER, 32), K(STREAM_CRYPTO_METHOD_TLSv1_3_SERVER, 64),
-    {"PHP_BINARY", {.t = T_FN}, "_binary"}, {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
+    {"PHP_BINARY", {.t = T_FN}, "_binary"}, {"DIRECTORY_SEPARATOR", {.t = T_STR}, SLASH}, {"PHP_OS_FAMILY", {.t = T_STR}, FAMILY}, {"PATH_SEPARATOR", {.t = T_STR}, *SLASH == '/' ? ":" : ";"},
     K(PREG_PATTERN_ORDER, 1), K(PREG_SET_ORDER, 2), K(PREG_OFFSET_CAPTURE, 256), K(PREG_UNMATCHED_AS_NULL, 512), K(PREG_SPLIT_NO_EMPTY, 1), K(PREG_SPLIT_DELIM_CAPTURE, 2), K(PREG_SPLIT_OFFSET_CAPTURE, 4), K(PREG_GREP_INVERT, 1), K(PREG_NO_ERROR, 0),
     K(PREG_INTERNAL_ERROR, 1), K(PREG_BACKTRACK_LIMIT_ERROR, 2), K(PREG_RECURSION_LIMIT_ERROR, 3), K(PREG_BAD_UTF8_ERROR, 4), K(PREG_BAD_UTF8_OFFSET_ERROR, 5), K(PREG_JIT_STACKLIMIT_ERROR, 6), K(MB_CASE_UPPER, 0), K(MB_CASE_LOWER, 1), K(MB_CASE_TITLE, 2),
     K(CURLOPT_RETURNTRANSFER, 19913), K(CURLOPT_BINARYTRANSFER, 19914), K(CURLOPT_SAFE_UPLOAD, -1), K(ZLIB_ENCODING_RAW, -15), K(ZLIB_ENCODING_GZIP, 31), K(ZLIB_ENCODING_DEFLATE, 15), K(FORCE_GZIP, 31), K(FORCE_DEFLATE, 15), // the other CURLOPT_: see std_const()
@@ -5855,7 +5869,7 @@ static const Std stdx_fns[] = {
     {"!disk_free_space(path $directory): float|false", f_disk_free_space}, {"!disk_total_space(path $directory): float|false", f_disk_total_space},
     {"basename(string $path, string $suffix = \"\"): string", f_basename}, {"dirname(string $path, int $levels = 1): string", f_dirname}, {"pathinfo(string $path, int $flags = 15): array|string", f_pathinfo},
     {"fnmatch(path $pattern, path $filename, int $flags = 0): bool", f_fnmatch}, {"!getenv(?string $name = null, bool $local_only = false): array|string|false", f_getenv}, {"!putenv(path $assignment): bool", f_putenv},
-    {"!gethostname(): string|false", f_gethostname}, {"!getmypid(): int|false", f_getmypid}, {"!getrusage(int $mode = 0): array|false", f_getrusage},
+    {"!gethostname(): string|false", f_gethostname}, {"php_uname(string $mode = \"a\"): string", f_php_uname}, {"!getmypid(): int|false", f_getmypid}, {"!getrusage(int $mode = 0): array|false", f_getrusage},
     {"!file_get_contents(path $filename, bool $use_include_path = false, mixed $context = null, int $offset = 0, ?int $length = null): string|false", f_file_get_contents},
     {"!file(path $filename, int $flags = 0, mixed $context = null): array|false", f_file}, {"!file_put_contents(path $filename, mixed $data, int $flags = 0, mixed $context = null): int|false", f_file_put_contents},
     {"!copy(path $from, path $to, mixed $context = null): bool", f_copy},
