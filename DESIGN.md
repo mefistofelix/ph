@@ -932,13 +932,13 @@ Left out: Lexbor, the one of PHP, faster but without XPath; libxml2 and pugixml,
 Around them: libwebp of Google, since the one in Rust writes only without loss; dav1d and libavif for AVIF, as in Chrome and Firefox, since the reader in Rust is 6 MB and has not changed for a year and a half; ravif, on rav1e, writes it; resvg for SVG. All the rest is resizing, and fast_image_resize is the fastest there is.
 A JPEG of 2725x2225 brought to a width of 720 and written, in milliseconds, one picture at a time, best of some runs:
 
-| | ph | sharp 0.35.6, one thread | Bun 1.5 |
+| | ph | sharp 0.35.6 | Bun 1.5 |
 |---|---|---|---|
-| JPEG | 25 | 18 | 8 |
-| PNG | 105 (634 KB) | 30 (975 KB) | 13 (705 KB) |
-| WebP | 53 | 50 | 16 |
-| AVIF | 262 (19 KB) | 1022 (25 KB) | not tried |
-| JPEG at full size | 75 | 42 | 14 |
+| JPEG | 25 | 20 | 8 |
+| PNG | 101 (634 KB) | 34 (975 KB) | 13 (705 KB) |
+| WebP | 53 | 51 | 16 |
+| AVIF, on all processors | 199 (19 KB) | 211 (26 KB) | not tried |
+| JPEG at full size | 75 | 43 | 14 |
 
 
 **Why notify.** libuv sees changes too, but not in the folders below on Linux, does not join what belongs together and does not see that a file was moved. [notify](https://github.com/notify-rs/notify) is what rust-analyzer, Deno and cargo-watch use.
