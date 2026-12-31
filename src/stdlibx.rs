@@ -1,5 +1,6 @@
 // The libraries in Rust that stdlibx.c uses, in one archive with one runtime. Turso has its own functions for C, the others have them here.
 extern crate turso_sdk_kit;
+pub use libz_rs_sys; // zlib, for everything that is in C
 use jsonata_rs::{Context, Error, Expression, FunctionContext, ValueRef};
 use serde_json::Value as Json;
 use std::{cell::RefCell, collections::HashMap, ffi::{c_char, c_void}, rc::Rc, slice, str};

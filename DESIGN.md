@@ -469,6 +469,7 @@ if ($s.sqlite3_step($q) == Sql.SQLITE_ROW) echo $s.sqlite3_column_text($q, 1)
   is only a matter of which registers. `C_CALL` in `ph.h` is that call, for the three forms: the interpreter fills the registers from memory;
   the optimizer has the arguments already, puts each where it goes and copies the same call in place, so a small function costs what it
   costs in C, plus the checks on what it is given.
+- **Text that C gives** is copied by the thread that called it: with `runth`, a library may keep it in the memory of that thread, and write there again at the next call.
 - **Headers**: our own preprocessor and declaration reader. No system headers: a missing `<file>` is ignored and the usual
   types are built in. A declaration it cannot read is skipped, and using what it defines is an error: never a wrong layout.
 - An executable contains the headers it read, and reads them again for the machine it runs on.
@@ -906,14 +907,14 @@ A library is taken only if it is well maintained, well known and used by importa
 | HTTP server | llhttp; nghttp2 for HTTP/2; ngtcp2 + nghttp3 for HTTP/3 | done |
 | HTTP client that passes for a browser | curl-impersonate | done |
 | WebSocket, server and client | our own, 100 lines on the streams | done |
-| TLS, `hash` | AWS-LC | done; `openssl_*` and `hash_hmac` not yet. `crc32` is of zlib |
+| TLS, `hash` | AWS-LC | done; `openssl_*` and `hash_hmac` not yet. `crc32` is of zlib-rs |
 | SQL | SQLite, turso | done |
 | HTML, XML and their DOM, CSS selectors | html5ever, selectors, xot | done |
 | XPath 3.1 | xee | done |
 | YAML | libyaml | done |
 | JSONata | jsonata-rs | done |
 | Passwords, encryption | libsodium | |
-| Compression, archives | zlib, zstd, brotli, bzip2, liblzma; libarchive | done |
+| Compression, archives | zlib-rs, zstd, brotli, bzip2, liblzma; libarchive | done |
 | Images | image, fast_image_resize, jpeg-encoder, libwebp, dav1d + libavif, ravif, resvg | done |
 | Mail | mail-parser, mail-builder | done |
 
@@ -945,6 +946,17 @@ A JPEG of 2725x2225 brought to a width of 720 and written, in milliseconds, one 
 
 
 **Why notify.** libuv sees changes too, but not in the folders below on Linux, does not join what belongs together and does not see that a file was moved. [notify](https://github.com/notify-rs/notify) is what rust-analyzer, Deno and cargo-watch use.
+
+**Why zlib-rs.** It has the interface of zlib, so curl, libarchive and `gzencode` use it without knowing, and it is in Firefox since version 151. Compared here on two texts of 1 MB and on a program of 8 MB, level 6, in milliseconds:
+
+| | zlib 1.4 | zlib-rs 0.6 | libdeflate 1.27 |
+|---|---|---|---|
+| text | 4.9 (10.6%) | 3.1 (10.6%) | 4.6 (8.9%) |
+| JSON | 6.8 (15.3%) | 3.6 (15.3%) | 6.0 (11.1%) |
+| program | 276 (45.2%) | 110 (46.3%) | 80 (44.9%) |
+| back, text | 0.66 | 0.57 | 0.21 |
+
+libdeflate makes smaller files and reads them 3 times faster, but only knows texts that are all in memory: it would be one more library beside zlib, not instead of it. zlib-ng makes its headers with its own build system. Bun has rewritten its own from those two.
 
 **Why libarchive.** It is the `tar` of Windows, macOS and FreeBSD, and has one interface for all formats. libzip, the one of PHP, has only zip. minizip and miniz the same.
 
@@ -1016,3 +1028,4 @@ A step is finished when its examples run in all three forms.
 3. Declared base types, `$x: Int`, convert as the fields of a layout do and fail on what does not fit: `"12"` and `2.9` become ints,
    `"abc"` is an error, `null` is 0. Or should they refuse any other type?
 4. Automatic HTML escaping in templates, for example `<?~ ?>`?
+5. An error that nobody catches in the main program, while a `detached` coroutine goes on: it is printed, and the process ends only when that one does. Good for a server; a program whose `detached` never ends stays there. Should it end at once?

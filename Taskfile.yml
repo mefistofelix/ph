@@ -44,7 +44,7 @@ vars:
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
   JIT: '{{if hasPrefix "x86_64" .TARGET}}-DPH_JIT --embed-dir={{.B}}{{end}}'
   C: -std=gnu23 -O2 -Isrc -fno-sanitize=all -fno-stack-protector -fomit-frame-pointer
-  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/rust.a {{.B}}/webp.a -isystem deps/avif/include {{.B}}/avif.a {{.B}}/dav1d.a -isystem deps/tcc --embed-dir={{.B}} {{.B}}/tcc.a -isystem deps/cares/include -DCARES_STATICLIB {{.B}}/cares.a {{.B}}/impersonate.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a -isystem deps/archive/libarchive -DLIBARCHIVE_STATIC {{.B}}/archive.a -isystem deps/zstd/lib {{.B}}/zstd.a -isystem deps/brotli/c/include {{.B}}/brotli.a -isystem deps/bzip2 -isystem deps/xz/src/liblzma/api -DLZMA_API_STATIC {{.B}}/bzip2.a {{.B}}/xz.a {{.B}}/zlib.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} -lc++ {{range splitList " " "CoreFoundation CoreServices Security iconv icucore"}} {{$.B}}/{{.}}.tbd{{end}}{{end}} -lm -lpthread
+  LIBS: -DPH_X -isystem deps/timelib/ext/date/lib -isystem deps/pcre2/src -isystem deps/sqlite {{.B}}/timelib.a {{.B}}/pcre2.a {{.B}}/sqlite.a -isystem deps/turso/sdk-kit {{.B}}/rust.a {{.B}}/webp.a -isystem deps/avif/include {{.B}}/avif.a {{.B}}/dav1d.a -isystem deps/tcc --embed-dir={{.B}} {{.B}}/tcc.a -isystem deps/cares/include -DCARES_STATICLIB {{.B}}/cares.a {{.B}}/impersonate.a -lunwind -isystem deps/libuv/include {{.B}}/libuv.a -isystem deps/zlib-rs/include -isystem deps/aws-lc/aws-lc/include -isystem deps/curl/include -DCURL_STATICLIB -isystem deps/nghttp2/lib/includes -DNGHTTP2_STATICLIB -isystem deps/nghttp3/lib/includes -DNGHTTP3_STATICLIB -isystem deps/ngtcp2/lib/includes -isystem deps/ngtcp2/crypto/includes -DNGTCP2_STATICLIB -isystem deps/llhttp/include {{.B}}/llhttp.a -isystem deps/libyaml/include -DYAML_DECLARE_STATIC {{.B}}/libyaml.a {{.B}}/curl.a {{.B}}/nghttp2.a {{.B}}/ngtcp2.a {{.B}}/nghttp3.a {{.B}}/aws-lc.a -isystem deps/archive/libarchive -DLIBARCHIVE_STATIC {{.B}}/archive.a -isystem deps/zstd/lib {{.B}}/zstd.a -isystem deps/brotli/c/include {{.B}}/brotli.a -isystem deps/bzip2 -isystem deps/xz/src/liblzma/api -DLZMA_API_STATIC {{.B}}/bzip2.a {{.B}}/xz.a{{if .WIN}} -lws2_32 -lmswsock -lntdll -lbcrypt -lcrypt32 -lnormaliz -lntdll -liphlpapi -luserenv -ldbghelp -lole32 -lpsapi -ladvapi32 -lshell32 -luser32 -loleaut32 -lapi-ms-win-core-synch-l1-2-0{{else if contains "macos" .TARGET}} -lc++ {{range splitList " " "CoreFoundation CoreServices Security iconv icucore"}} {{$.B}}/{{.}}.tbd{{end}}{{end}} -lm -lpthread
 
 tasks:
   default:
@@ -347,7 +347,7 @@ tasks:
           FILES: deps/archive/libarchive/*.c
           URL: https://github.com/libarchive/libarchive/releases/download/v3.8.12/libarchive-3.8.12.tar.gz
           OPTIONS: >-
-            -DPLATFORM_CONFIG_H='<stddef.h>' -DLIBARCHIVE_STATIC -DLZMA_API_STATIC -DSTDC_HEADERS -Ideps/zstd/lib -Ideps/bzip2 -Ideps/xz/src/liblzma/api -Ideps/zlib -Ideps/aws-lc/aws-lc/include
+            -DPLATFORM_CONFIG_H='<stddef.h>' -DLIBARCHIVE_STATIC -DLZMA_API_STATIC -DSTDC_HEADERS -Ideps/zstd/lib -Ideps/bzip2 -Ideps/xz/src/liblzma/api -Ideps/zlib-rs/include -Ideps/aws-lc/aws-lc/include
             {{range splitList " " "MD5 SHA1 SHA256 SHA384 SHA512"}}-DARCHIVE_CRYPTO_{{.}}_OPENSSL {{end}}
             {{range splitList " " "ZLIB_H LIBZ BZLIB_H LIBBZ2 LZMA_H LIBLZMA ZSTD_H LIBZSTD ZSTD_compressStream LIBCRYPTO OPENSSL_EVP_H PKCS5_PBKDF2_HMAC_SHA1 CTYPE_H ERRNO_H FCNTL_H INTTYPES_H LIMITS_H LOCALE_H SIGNAL_H STDARG_H STDINT_H STDLIB_H
             STRING_H TIME_H WCHAR_H WCTYPE_H UNISTD_H DIRENT_H SYS_STAT_H SYS_TIME_H SYS_TYPES_H INTMAX_T UINTMAX_T WCHAR_T MBRTOWC WCRTOMB WCTOMB WCSCMP WCSCPY WCSLEN WMEMCMP WMEMCPY WMEMMOVE MEMMOVE MEMSET STRCHR STRDUP STRERROR STRRCHR VPRINTF
@@ -391,7 +391,7 @@ tasks:
       - >-
         mkdir -p build/rust && cp deps/turso/Cargo.lock build/rust/ && printf '%s\n' '[package]' 'name = "stdlibx"' 'version = "0.0.0"' 'edition = "2024"' '[lib]' 'path = "../../src/stdlibx.rs"' 'crate-type = ["staticlib"]' '[dependencies]'
         'turso_sdk_kit = { path = "turso" }' 'jsonata-rs = { path = "../../deps/jsonata" }' 'serde_json = { version = "1", features = ["preserve_order"] }' 'html5ever = "0.40.1"' 'selectors = "0.44.0"' 'cssparser = "0.38.0"' 'precomputed-hash = "0.1.1"' 'encoding_rs = "0.8.44"'
-        'xot = "0.31.2"' 'xee-xpath-compiler = "0.1.5"' 'notify-debouncer-full = "0.8.0"' 'glob = "0.3"'
+        'xot = "0.31.2"' 'xee-xpath-compiler = "0.1.5"' 'notify-debouncer-full = "0.8.0"' 'glob = "0.3"' 'libz-rs-sys = { version = "=0.6.10", default-features = false, features = ["c-allocator", "export-symbols"] }'
         'image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp", "ico"] }' 'fast_image_resize = { version = "6.2.0", features = ["image"] }' 'jpeg-encoder = { version = "0.7.1", features = ["simd"] }' 'ravif = { version = "0.13.0", default-features = false, features = ["threading"] }' 'resvg = "0.51.0"' 'moxcms = "0.8.2"' 'mail-parser = { version = "1.1.2", features = ["full_encoding"] }' 'mail-builder = { version = "2.1.0", default-features = false }' > build/rust/Cargo.toml
       - mkdir -p {{.B}} 2>/dev/null || test -d {{.B}}
       - >-
@@ -427,16 +427,13 @@ tasks:
             -Ideps/libuv/include -Ideps/libuv/src {{if .WIN}}-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_CRT_DECLARE_NONSTDC_NAMES=0{{else}}-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
             {{if contains "macos" .TARGET}}-D_DARWIN_UNLIMITED_SELECT=1 -D_DARWIN_USE_64_BIT_INODE=1{{else}}-D_GNU_SOURCE -D_POSIX_C_SOURCE=200112{{end}}{{end}}
 
-  zlib: # what is compressed
+  zlib: # what is compressed. The code is in Rust and is made with the others, see rustlibs: here only its headers, for the C that uses it
     internal: true
+    deps: [hx]
+    status: [test -s deps/zlib-rs/include/zlib.h]
     cmds:
-      - task: lib
-        vars:
-          NAME: zlib
-          FILES: deps/zlib/*.c
-          URL: github://madler/zlib?ref=v1.4
-          HOW: ' '
-          OPTIONS: '{{if not .WIN}}-DHAVE_UNISTD_H{{end}}'
+      - '"{{.HX}}" -do 1 https://static.crates.io/crates/libz-rs-sys/libz-rs-sys-0.6.10.crate deps/zlib-rs.tar.gz > /dev/null'
+      - '"{{.HX}}" -delpathseg 1 deps/zlib-rs.tar.gz deps/zlib-rs > /dev/null'
 
   aws-lc: # keys, certificates, TLS. The package for Rust, since it has the list of the files for each system, that here become one for zig, and not the tests
     internal: true
@@ -521,7 +518,7 @@ tasks:
             rm -f deps/curl/lib/dllmain.c && true > deps/curl/lib/curl_config.h && mkdir -p deps/curl/lib/SystemConfiguration && printf '%s\n' '#define CFDictionaryRef int'
             '#define SCDynamicStoreCopyProxies(x) 0' '#define CFRelease(x)' > deps/curl/lib/SystemConfiguration/SCDynamicStoreCopySpecific.h
           OPTIONS: >-
-            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib -Ideps/nghttp2/lib/includes -Ideps/aws-lc/aws-lc/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DUSE_NGTCP2 -DUSE_NGHTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB -Ideps/ngtcp2/lib/includes -Ideps/ngtcp2/crypto/includes -Ideps/nghttp3/lib/includes -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
+            -Ideps/curl/include -Ideps/curl/lib -Ideps/zlib-rs/include -Ideps/nghttp2/lib/includes -Ideps/aws-lc/aws-lc/include -DBUILDING_LIBCURL -DCURL_STATICLIB -DNGHTTP2_STATICLIB -DUSE_NGTCP2 -DUSE_NGHTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB -Ideps/ngtcp2/lib/includes -Ideps/ngtcp2/crypto/includes -Ideps/nghttp3/lib/includes -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG -DHAVE_CONFIG_H '-DCURL_OS="{{.TARGET}}"' -DUSE_OPENSSL -DUSE_NGHTTP2
             -DCURL_HAVE_ZLIB -DHAVE_BROTLI -DHAVE_ZSTD -Ideps/brotli/c/include -Ideps/zstd/lib -DUSE_IPV6 -DUSE_UNIX_SOCKETS -DUSE_RESOLV_THREADED {{range splitList " " "DICT GOPHER LDAP LDAPS MQTT RTSP SMB TELNET TFTP"}}-DCURL_DISABLE_{{.}} {{end}}{{range splitList " "
             "BASENAME BOOL_T CLOCK_GETTIME_MONOTONIC FCNTL_H FREEADDRINFO GETADDRINFO GETADDRINFO_THREADSAFE GETHOSTNAME GETPEERNAME GETSOCKNAME GETTIMEOFDAY LIBGEN_H LOCALE_H RECV SEND SETLOCALE SIGNAL SOCKADDR_IN6_SIN6_SCOPE_ID SOCKET STDATOMIC_H STDBOOL_H STDINT_H STRINGS_H STRUCT_SOCKADDR_STORAGE STRUCT_TIMEVAL SYS_PARAM_H SYS_TYPES_H UINTPTR_T UNISTD_H UTIME UTIME_H ATOMIC DIRENT_H OPENDIR"
             }}-DHAVE_{{.}}=1 {{end}}-DSIZEOF_CURL_OFF_T=8 -DSIZEOF_CURL_SOCKET_T={{if .WIN}}8{{else}}4{{end}} -DSIZEOF_INT=4 -DSIZEOF_LONG={{if .WIN}}4{{else}}8{{end}} -DSIZEOF_OFF_T=8 -DSIZEOF_SIZE_T=8 -DSIZEOF_TIME_T=8 {{if
