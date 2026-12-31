@@ -2,6 +2,7 @@
 # task TARGET=aarch64-linux-gnu.2.28 -> out/aarch64-linux-gnu.2.28/ph: any target of zig that has a libc there, from any system
 # task aot -- file.ph out/name       -> native executable of a program; with --run it is run once first, to see the types of its loops
 # task test, task test-aot           -> the tests; the second one makes them native executables too
+# task bench                         -> ph against LuaJIT, Bun and PHP with TrueAsync
 #
 # task -t https://raw.githubusercontent.com/mefistofelix/ph/main/Taskfile.yml -> all of it, in an empty folder
 #
@@ -18,6 +19,14 @@ vars:
   NASM_VERSION: '3.02' # or it would be a number
   RUST_VERSION: 1.101.0
   RUSTUP_VERSION: 1.29.4
+  BUN_VERSION: 1.5.0 # from here on, only for task bench
+  TRUEASYNC_VERSION: 1.2.6
+  OHA_VERSION: 1.17.0
+  LUAJIT_VERSION: '{{if eq OS "windows"}}2.1.1795877850{{else}}2.1.1763148144{{end}}'
+  BUN: 'tools/bun-{{.BUN_VERSION}}/bun{{exeExt}}'
+  TRUEASYNC: 'tools/trueasync-{{.TRUEASYNC_VERSION}}'
+  OHA: 'tools/oha-{{.OHA_VERSION}}{{exeExt}}'
+  LUAJIT: 'tools/luajit-{{.LUAJIT_VERSION}}/{{if eq OS "windows"}}ucrt64{{else}}usr{{end}}/bin/luajit{{exeExt}}'
   HX_SHA256: '{{if eq OS "windows"}}600ad92f63e5773f362acf17d8787c7102498ec1bb870d522f6a702a6ad1f291{{else}}95b9735de2e34fb8d8ab8ff526e44eec57964dc93fb52a00887fc8855d95be95{{end}}'
   CPU: '{{if eq ARCH "amd64"}}x86_64{{else}}aarch64{{end}}'
   SYSTEM: '{{if eq OS "darwin"}}macos{{else}}{{OS}}{{end}}'
@@ -29,6 +38,7 @@ vars:
   TARGET: '{{.TARGET | default .HOST}}'
   RUST: 'export RUSTUP_HOME="$PWD/tools/rust" CARGO_HOME="$PWD/tools/rust" RUSTUP_TOOLCHAIN={{.RUST_VERSION}}-{{.RUST_HOST}}'
   B: 'build/{{.TARGET}}' # what is made on the way, for each target
+  SO: '{{if eq OS "windows"}}dll{{else if eq OS "darwin"}}dylib{{else}}so{{end}}'
   O: 'out{{if ne .TARGET .HOST}}/{{.TARGET}}{{end}}'
   EXE: '{{if contains "windows" .TARGET}}.exe{{end}}'
   WIN: '{{if contains "windows" .TARGET}}-DPH_WIN{{end}}'
@@ -57,7 +67,7 @@ tasks:
     internal: true
     cmds:
       - out/ph{{exeExt}} build {{.RUN}} "{{.FILE}}" "{{.NAME}}.c"
-      - '"{{.ZIG}}" cc -target {{.TARGET}} {{.C}} -fno-vectorize -fno-slp-vectorize -DPH_AOT -ffp-contract=off -I. "{{.NAME}}.c" src/ph.c {{.LIBS}} -o "{{.NAME}}{{.EXE}}"'
+      - '"{{.ZIG}}" cc -target {{.TARGET}} {{.C}} -fno-vectorize -fno-slp-vectorize -DPH_AOT -ffp-contract=off -I. -s "{{.NAME}}.c" src/ph.c {{.LIBS}} -o "{{.NAME}}{{.EXE}}"'
 
   # ---- the stencils: the same ph.c compiled on its own, always as ELF. The JIT copies them
   stencils:
@@ -571,7 +581,6 @@ tasks:
 
   checks:
     vars:
-      SO: '{{if eq OS "windows"}}dll{{else if eq OS "darwin"}}dylib{{else}}so{{end}}'
       FILES:
         sh: for f in $(ls tests | grep '^{{.ONLY}}.*[.]out$'); do n=${f%.out}; for s in tests/$n.ph examples/$n.ph examples/$n.phtml; do if test -f $s; then echo $s; fi; done; done
     cmds:
@@ -612,6 +621,105 @@ tasks:
       - {task: native, vars: {FILE: '{{.FILE}}', NAME: '{{.NAME}}', RUN: '{{.RUN}}'}}
       - {task: same, vars: {RUN: '{{.NAME}}{{exeExt}}', OUT: '{{.OUT}}', GOT: '{{.NAME}}.aot'}}
       - rm -f "{{.NAME}}{{exeExt}}" "{{.NAME}}.pdb" # all together they are 8 GB
+
+  # ---- the measures: bench/bench.ph, and the same programs for LuaJIT, Bun and PHP with TrueAsync, that come ready
+  bench:
+    desc: 'ph against LuaJIT, Bun and PHP with TrueAsync. ONLY="mix lib web": some groups. TIMES=10'
+    deps: [default, bench-tools]
+    vars:
+      ONLY: '{{.ONLY | default "mix array branch strings arith fib types names layout ffi async lib web"}}'
+      TIMES: '{{.TIMES | default 10}}'
+      PHP: '{{.TRUEASYNC}}/php{{exeExt}} -n{{if eq OS "windows"}} -d extension_dir={{.TRUEASYNC}}/ext -d extension=ffi -d extension=pdo_sqlite -d extension=true_async_server{{end}} -d ffi.enable=1 -d opcache.enable_cli=1 -d opcache.jit_buffer_size=128M'
+    cmds:
+      - '"{{.ZIG}}" cc -shared -fPIC -O1 tests/ffi.c -o build/ffi.{{.SO}} -lpthread'
+      - task: bench-native
+      - cmd: |
+          x={{exeExt}} times={{.TIMES}} groups=" {{.ONLY}} " names="ph native luajit bun php ph- luajit- bun- php-"
+          declare -A run sum first count result log # by engine and program. With a - at the end: without its compiler
+          run["ph"]="out/ph$x bench/bench.ph"; run["ph-"]="out/ph$x --nojit bench/bench.ph"; run["native"]="build/bench$x"
+          run["luajit"]="{{.LUAJIT}} bench/bench.lua"; run["luajit-"]="{{.LUAJIT}} -joff bench/bench.lua"
+          run["bun"]="{{.BUN}} bench/bench.js"; run["bun-"]="BUN_JSC_useJIT=0 {{.BUN}} bench/bench.js"
+          run["php"]="{{.PHP}} -d opcache.jit=tracing bench/bench.php"; run["php-"]="{{.PHP}} -d opcache.jit=off bench/bench.php"
+          two() { printf '%d.%02d' $(($1 / 100)) $(($1 % 100)); } # hundredths
+          lg() { local v=$(($1 << 20)) b=2048; n=0; while ((v >= 2097152)); do v=$((v >> 1)) n=$((n + 4096)); done # n: log2, times 4096
+            while ((b)); do v=$((v * v >> 20)); if ((v >= 2097152)); then v=$((v >> 1)) n=$((n + b)); fi; b=$((b >> 1)); done; }
+          power() { local lo=1 hi=1000000 m want=$(($1 + 27213)); while ((lo < hi)); do m=$(((lo + hi + 1) / 2)); lg $m; if ((n <= want)); then lo=$m; else hi=$((m - 1)); fi; done; two $lo; } # 100 times 2 to the $1 / 4096
+          mean() { # over which list of programs, of whose times, against whom: how many times slower on average, as a geometric mean
+            local s=0 c=0 p; for p in $4; do if test -n "${log["$1$2 $p"]:-}" && test -n "${log["$1$3 $p"]:-}"; then s=$((s + ${log["$1$2 $p"]} - ${log["$1$3 $p"]})) c=$((c + 1)); fi; done; if ((c)); then power $((s / c)); else printf -- '-'; fi; }
+          printf '\nmilliseconds, mean of %d in one process, compilation included. With a - at the end: without the compiler\n\n%-22s' $times ''; printf '%9s' $names; echo
+          everything=
+          for g in $groups; do
+            if test $g = web; then continue; fi
+            list=
+            for e in $names; do
+              eval "${run["$e"]} $g $times" > build/bench.txt 2>&1 || true
+              while read -r p t r; do
+                r=${r%$'\r'}
+                case $p in $g.*) ;; *) if test $e != luajit && test $e != luajit-; then echo "$e: $p $t $r"; fi; continue;; esac
+                case " $list " in *" $p "*) ;; *) list="$list $p";; esac
+                k="$e $p"
+                if test -z "${sum["$k"]:-}"; then # some change what the next time finds: the first results are to be the same
+                  sum["$k"]=0 count["$k"]=0 first["$k"]=$t; if test "${result["$p"]:=$r}" != "$r"; then echo "$p: $e says $r, not ${result["$p"]}"; fi
+                fi
+                sum["$k"]=$((${sum["$k"]} + t)) count["$k"]=$((${count["$k"]} + 1))
+              done < build/bench.txt
+            done
+            for p in $list; do
+              printf '%-22s' $p
+              for e in $names; do k="$e $p"
+                if test -z "${sum["$k"]:-}"; then printf '%9s' -; continue; fi
+                printf '%9s' $(two $((${sum["$k"]} / ${count["$k"]} / 10)))
+                lg $((${sum["$k"]} / ${count["$k"]} + 1)); log["$k"]=$n; lg $((${first["$k"]} + 1)); log["1$k"]=$n
+              done; echo
+            done
+            everything="$everything $list"
+          done
+          if test -n "$everything"; then
+            printf '\nthe time of ph over that of the others, geometric mean: less than 1, ph is faster\n\n%-10s%36s%27s%27s%27s\n%-10s' '' 'ph' 'its first run' 'native, --run' 'without compilers' ''
+            printf '%9s' native luajit bun php luajit bun php luajit bun php luajit bun php; echo
+            line() { printf '%-10s' $1; for e in native luajit bun php; do printf '%9s' $(mean '' ph $e "$2"); done; for e in luajit bun php; do printf '%9s' $(mean 1 ph $e "$2"); done
+              for e in luajit bun php; do printf '%9s' $(mean '' native $e "$2"); done; for e in luajit- bun- php-; do printf '%9s' $(mean '' ph- $e "$2"); done; echo; }
+            language=
+            for g in $groups; do l=; for p in $everything; do case $p in $g.*) l="$l $p";; esac; done
+              if test -n "$l"; then line $g "$l"; case $g in ffi|async|lib) ;; *) language="$language $l";; esac; fi; done
+            if test -n "$language"; then line language "$language"; fi
+          fi
+          case $groups in *" web "*) ;; *) exit;; esac
+          s=$(cat tests/tls.ph); s=${s#*\"-----BEGIN}; printf '%b' "-----BEGIN${s%%\"*}" > build/bench.pem # the certificate of the tests
+          printf '\nthousands of requests in a second, client on the same computer\n\n%-12s%9s%9s%9s%9s%9s%9s%9s%12s\n' '' hello JSON '100 KB' 'TLS' '100 KB' HTTP/2 '8 x 32' WebSocket
+          port=21470
+          for w in 'ph 1' 'bun 1' 'php 1' 'ph 4' 'php 4'; do
+            port=$((port + 2)) o="--no-tui --insecure -z 2s --output-format json" a=http://127.0.0.1:$port b=https://127.0.0.1:$((port + 1)); set -- $w; e=$1
+            eval "${run["$e"]} web $port $2 18 build/bench.pem" > build/bench.txt 2>&1 &
+            out/ph$x bench/bench.ph ready $((port + 1)); printf '%-12s' "$e, $2"
+            for q in "-c 64 $a/" "-c 64 $a/json?name=one" "-c 16 $a/big" "-c 64 $b/" "-c 16 $b/big" "--http2 -c 64 -p 1 $b/" "--http2 -c 8 -p 32 $b/"; do
+              r=$({{.OHA}} $o $q | tr -d ' \r\n'); ok=${r#*\"successRate\":}; r=${r#*\"requestsPerSec\":}; r=${r%%.*}
+              case $ok in 1.0*) printf '%9s' $((r / 1000)).$((r / 100 % 10));; *) printf '%9s' wrong;; esac
+            done
+            r=$(out/ph$x bench/bench.ph ws $port 2 | tr -d '\r'); printf '%12s\n' $((r / 1000)).$((r / 100 % 10)); wait
+          done
+        silent: true
+
+  bench-native: # one run before, to see the types
+    internal: true
+    sources: [bench/bench.ph, src/*, 'out/ph{{exeExt}}']
+    generates: ['build/bench{{exeExt}}']
+    cmds:
+      - {task: native, vars: {FILE: bench/bench.ph, NAME: build/bench, RUN: --run}}
+
+  bench-tools:
+    internal: true
+    deps: [hx, zig]
+    vars:
+      BUN_OS: '{{OS}}-{{if eq ARCH "amd64"}}x64{{else}}aarch64{{end}}'
+      LUAJIT_URL: '{{if eq OS "windows"}}https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-luajit-{{.LUAJIT_VERSION}}-1-any{{else}}https://archive.archlinux.org/packages/l/luajit/luajit-{{.LUAJIT_VERSION}}-1-x86_64{{end}}.pkg.tar.zst'
+      TRUEASYNC_FILE: 'php-trueasync-{{.TRUEASYNC_VERSION}}-php8.6-{{if eq OS "windows"}}windows-x64.zip{{else}}{{.SYSTEM}}-{{.CPU}}.tar.gz{{end}}'
+    status: ['test -f {{.LUAJIT}}', 'test -f {{.BUN}}', 'test -d {{.TRUEASYNC}}', 'test -f {{.OHA}}']
+    cmds:
+      - '"{{.HX}}" {{.LUAJIT_URL}} {{.LUAJIT | dir | dir | dir}} > /dev/null'
+      - '"{{.HX}}" -delpathseg 1 https://github.com/oven-sh/bun/releases/download/bun-v{{.BUN_VERSION}}/bun-{{.BUN_OS}}.zip {{dir .BUN}} > /dev/null'
+      - '"{{.HX}}" https://github.com/true-async/releases/releases/download/v{{.TRUEASYNC_VERSION}}/{{.TRUEASYNC_FILE}} {{.TRUEASYNC}} > /dev/null'
+      - '"{{.HX}}" -download-only 1 https://github.com/hatoo/oha/releases/download/v{{.OHA_VERSION}}/oha-{{.SYSTEM}}-{{ARCH}}{{exeExt}} {{.OHA}} > /dev/null && chmod +x {{.OHA}}'
 
   same: # RUN writes what is in OUT, and ends well
     internal: true
