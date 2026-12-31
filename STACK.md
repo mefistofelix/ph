@@ -29,7 +29,7 @@ The time of ph over that of the others, geometric mean. **Less than 1, ph is fas
 | layout | 1.24 | 1.39 | 0.15 | 1.63 | 0.80 | 0.91 | 0.11 | 0.50 | 0.75 | 0.55 |
 | ffi | 1.28 | 0.72 | 0.11 | 1.43 | 1.25 | 0.70 | 0.11 | 0.62 |  | 0.45 |
 | async | 1.38 | 1.28 | 0.13 | 1.46 | 1.42 | 1.38 | 0.14 | 1.91 | 0.79 | 0.13 |
-| lib |  | 1.43 | 0.73 |  |  | 1.47 | 0.75 |  | 0.95 | 0.81 |
+| lib |  | 1.17 | 0.63 |  |  | 1.23 | 0.67 |  | 0.71 | 0.69 |
 | the language, 66 programs | 0.99 | 1.12 | 0.34 | 1.14 | 0.77 | 0.87 | 0.27 | 0.93 | 0.68 | 0.60 |
 
 *native* is `ph build --run`. *interpreters*: `--nojit`, `-joff`, `BUN_JSC_useJIT=0`, `opcache.jit=off`. Lua has no library to compare, and Bun no FFI
@@ -38,7 +38,7 @@ without its JIT.
 - **Where it is slower than LuaJIT**: `sieve`, `append`, `hash` move values of 16 bytes where LuaJIT moves 8. Values are counted, while LuaJIT has
   a collector and one thread: where a value is taken out of a list and used at once most counts cancel out, as in `names`, and one that stays costs 0.5 to 1 ns more since
   values may belong to more threads. `array.strings` is where it shows most.
-- **Where it is slower than Bun**: `json_encode`, `gzip` and `sort` of texts, 3 to 4 times; thousands of
+- **Where it is slower than Bun**: `json_encode` and `gzip`, a little over twice, and `sort` of texts, 1.5 times; thousands of
   coroutines created together, 2 to 3 times.
 - Temporary records (`layout.create_array`) had become 25 times slower on 29 December, and nobody had seen it: `task bench` exists for this.
 
@@ -126,20 +126,20 @@ in LuaJIT, typed arrays in Bun:
 | async.switch | 8.79 | 10.50 | 11.10 | 11.04 | 43.55 | 10.94 | 8.50 | 35.04 | 56.47 |
 | async.crowd | 9.67 | 11.86 | 11.11 | 12.15 | 73.77 | 12.26 | 8.10 | 27.69 | 95.34 |
 | async.sleep | 15.78 | 19.89 |  | 18.60 | 119.20 | 17.26 |  | 15.94 | 115.57 |
-| lib.json_encode | 1.54 | 1.58 |  | 0.39 | 3.37 | 1.56 |  | 0.69 | 2.64 |
-| lib.json_decode | 1.81 | 1.87 |  | 1.25 | 5.77 | 1.83 |  | 1.43 | 6.06 |
-| lib.sort | 22.85 | 22.64 |  | 33.07 | 39.49 | 21.19 |  | 65.47 | 39.90 |
-| lib.sort_text | 25.67 | 26.78 |  | 6.68 | 27.04 | 26.69 |  | 7.68 | 27.62 |
-| lib.match | 3.22 | 3.10 |  | 2.32 | 1.24 | 3.23 |  | 3.06 | 1.25 |
-| lib.match_replace | 2.98 | 2.99 |  | 2.21 | 1.98 | 3.24 |  | 8.10 | 2.09 |
-| lib.replace | 0.62 | 0.60 |  | 0.83 | 0.79 | 0.68 |  | 1.54 | 0.83 |
-| lib.split | 0.89 | 1.18 |  | 0.47 | 1.12 | 1.18 |  | 3.37 | 1.04 |
-| lib.sha256 | 4.21 | 4.13 |  | 4.45 | 4.25 | 4.29 |  | 5.37 | 4.40 |
-| lib.gzip | 5.19 | 5.02 |  | 1.59 | 6.32 | 6.47 |  | 1.59 | 6.59 |
-| lib.gunzip | 0.82 | 1.10 |  | 0.59 | 0.75 | 1.10 |  | 1.01 | 0.79 |
-| lib.sqlite_insert | 44.94 | 39.94 |  | 53.99 | 96.39 | 45.78 |  | 72.00 | 96.54 |
-| lib.sqlite_select | 27.23 | 27.65 |  | 22.50 | 56.56 | 30.71 |  | 33.76 | 47.92 |
-| lib.sqlite_scan | 16.72 | 15.60 |  | 17.85 | 47.88 | 18.69 |  | 16.71 | 45.54 |
+| lib.json_encode | 1.07 | 1.29 |  | 0.45 | 2.59 | 1.19 |  | 0.96 | 2.55 |
+| lib.json_decode | 1.84 | 1.78 |  | 1.51 | 5.80 | 1.76 |  | 1.73 | 5.79 |
+| lib.sort | 18.68 | 19.03 |  | 33.70 | 40.24 | 18.79 |  | 61.90 | 40.00 |
+| lib.sort_text | 10.16 | 11.97 |  | 6.59 | 28.17 | 10.03 |  | 9.17 | 29.63 |
+| lib.match | 3.44 | 3.24 |  | 3.59 | 1.20 | 4.43 |  | 5.77 | 1.24 |
+| lib.match_replace | 2.99 | 3.02 |  | 2.60 | 2.00 | 3.49 |  | 9.40 | 3.11 |
+| lib.replace | 0.60 | 0.59 |  | 0.82 | 0.93 | 0.62 |  | 1.95 | 0.76 |
+| lib.split | 0.94 | 1.26 |  | 0.51 | 1.10 | 1.18 |  | 1.66 | 0.99 |
+| lib.sha256 | 4.11 | 4.19 |  | 4.38 | 4.56 | 4.13 |  | 5.53 | 4.23 |
+| lib.gzip | 3.13 | 3.14 |  | 1.43 | 6.75 | 3.19 |  | 3.04 | 6.26 |
+| lib.gunzip | 1.06 | 1.05 |  | 0.65 | 0.74 | 1.12 |  | 1.40 | 0.74 |
+| lib.sqlite_insert | 42.23 | 38.71 |  | 56.07 | 101.52 | 42.77 |  | 87.92 | 95.67 |
+| lib.sqlite_select | 24.54 | 24.99 |  | 25.03 | 51.89 | 26.48 |  | 26.65 | 46.60 |
+| lib.sqlite_scan | 15.71 | 18.37 |  | 14.62 | 50.38 | 18.16 |  | 15.79 | 47.74 |
 
 **Servers**, thousands of requests in a second, by oha 1.17.0 on the same computer: 64 connections, 16 for the pages of 100 KB, 8 with 32 requests each
 for the last but one. WebSocket: messages that go and come back, 64 connections, one at a time on each. On Windows Bun cannot share a port among threads.

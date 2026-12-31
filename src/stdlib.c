@@ -1241,6 +1241,7 @@ static u32 json_odd(Str *t, u32 at, u8 also) { // the first byte from at that is
     return t->len;
 }
 static void json_puts(Json *j, const char *t) { j->s = str_puts(j->th, j->s, t); }
+static void json_char(Json *j, char c) { Str *s = j->s; if (s->len + 1 < s->cap) { s->s[s->len++] = c; s->s[s->len] = 0; } else j->s = str_add(j->th, s, &c, 1); }
 static void json_line(Json *j) { if (j->flags & J_PRETTY) { json_puts(j, "\n"); j->s = str_fill(j->th, j->s, ' ', j->in * 4); } }
 static void json_put(Json *j, Value *v);
 static void json_text(Json *j, Str *t, const char *bad) { // bad: what a wrong text becomes
@@ -1248,7 +1249,7 @@ static void json_text(Json *j, Str *t, const char *bad) { // bad: what a wrong t
     if (j->flags & J_NUMERIC && str_num(t, &x) == 2 && isfinite(dbl(x))) { json_put(j, &x); return; }
     u32 start = j->s->len;
     bool fast = !(j->flags & (J_TAG | J_AMP | J_APOS));
-    json_puts(j, "\"");
+    json_char(j, '"');
     for (const char *p = t->s, *end = p + t->len; p < end; ) {
         if (fast) {
             u32 at = (u32)(p - t->s), to = json_odd(t, at, j->flags & J_SLASHES ? '"' : '/');
@@ -1274,7 +1275,7 @@ static void json_text(Json *j, Str *t, const char *bad) { // bad: what a wrong t
         } else j->s = str_add(j->th, j->s, p, k);
         p += k;
     }
-    json_puts(j, "\"");
+    json_char(j, '"');
 }
 static void json_put(Json *j, Value *v) {
     if (v->t == T_NULL || v->t == T_BOOL) { json_puts(j, !v->t ? "null" : v->i ? "true" : "false"); return; }
@@ -1295,26 +1296,27 @@ static void json_put(Json *j, Value *v) {
     i64 at = 0;
     if (list && !arr_plain(v->a)) EACH(v->a, i, x) { Value k = key_at(v->a, i); list &= k.t == T_INT && k.i == at++; }
     if (++j->in > j->depth) j->error = J_DEPTH;
-    json_puts(j, list ? "[" : "{");
+    json_char(j, list ? '[' : '{');
     EACH(v->a, i, x) {
-        if (!first) json_puts(j, ",");
+        if (!first) json_char(j, ',');
         first = false;
         json_line(j);
         if (!list) {
-            Value k = key_at(v->a, i), t = STR(to_str(j->th, &k));
+            Value k = key_at(v->a, i), t = k.t == T_STR ? k : STR(to_str(j->th, &k));
             i64 flags = j->flags;
             j->flags &= ~(i64)J_NUMERIC;
             json_text(j, t.s, "\"\"");
             j->flags = flags;
-            json_puts(j, flags & J_PRETTY ? ": " : ":");
-            drop(j->th, t);
+            json_char(j, ':');
+            if (flags & J_PRETTY) json_char(j, ' ');
+            if (k.t != T_STR) drop(j->th, t);
         }
         json_put(j, x);
         if (j->error && !(j->flags & J_PARTIAL)) break;
     }
     j->in--;
     if (!first) json_line(j);
-    json_puts(j, list ? "]" : "}");
+    json_char(j, list ? ']' : '}');
 }
 static Value json_failed(Th *th, Json *j, Value otherwise) {
     if (j->flags & J_THROW) RAISE("JsonException", "%s", json_message(j->error));
@@ -1767,7 +1769,7 @@ STD(shuffle) {
 }
 
 // ---- sort: a merge sort, that leaves equals as they were
-typedef struct { Value v; Value key; } Item; // v: what is compared
+typedef struct { union { Value v; struct { Str *s; u64 head; }; }; Value key; } Item; // v: what is compared. head: where all have the same type, instead of it, 8 bytes in the same order as the whole
 typedef int (*Cmp)(Value *a, Value *b);
 static int by_text(Value *a, Value *b) { char x[40], y[40]; u32 n, m; const char *s = text(a, x, &n), *t = text(b, y, &m); return cmp_text(s, n, t, m, false); }
 static int by_text_fold(Value *a, Value *b) { char x[40], y[40]; u32 n, m; const char *s = text(a, x, &n), *t = text(b, y, &m); return cmp_text(s, n, t, m, true); }
@@ -1775,35 +1777,39 @@ static int by_number(Value *a, Value *b) { Value x, y; if (!to_num(a, &x)) x = I
 static int naturally(Value *a, Value *b, bool fold) { char s[40], t[40]; u32 n, m; const char *p = text(a, s, &n), *q = text(b, t, &m); return cmp_natural(p, n, q, m, fold); }
 static int by_nature(Value *a, Value *b) { return naturally(a, b, false); }
 static int by_nature_fold(Value *a, Value *b) { return naturally(a, b, true); }
-static int by_int(Value *a, Value *b) { return (a->i > b->i) - (a->i < b->i); }
 static int by_word(Value *a, Value *b) { return cmp_str(a->s, b->s); }
 #define MERGE(name, before) static void name(Item *a, Item *tmp, u32 n, Cmp cmp, bool down) { /* before(x, y): y, that comes later, has to go first */ \
-    for (u32 i = 0; i < n; i += 8) for (u32 j = i + 1; j < n && j < i + 8; j++) { Item x = a[j]; u32 k = j; for (; k > i && before(a[k - 1].v, x.v); k--) a[k] = a[k - 1]; a[k] = x; } \
+    for (u32 i = 0; i < n; i += 8) for (u32 j = i + 1; j < n && j < i + 8; j++) { Item x = a[j]; u32 k = j; for (; k > i && before(a[k - 1], x); k--) a[k] = a[k - 1]; a[k] = x; } \
     Item *from = a, *to = tmp; \
     for (u32 w = 8; w < n; w *= 2) { \
         for (u32 i = 0; i < n; i += 2 * w) { \
             u32 l = i, m = i + w < n ? i + w : n, r = m, e = i + 2 * w < n ? i + 2 * w : n, k = i; \
-            while (l < m && r < e) if (before(from[l].v, from[r].v)) to[k++] = from[r++]; else to[k++] = from[l++]; \
+            while (l < m && r < e) if (before(from[l], from[r])) to[k++] = from[r++]; else to[k++] = from[l++]; \
             while (l < m) to[k++] = from[l++]; \
             while (r < e) to[k++] = from[r++]; \
         } \
         Item *t = from; from = to; to = t; \
     } \
     if (from != a) memcpy(a, from, n * sizeof *a); }
-#define INT_UP(x, y) ((x).i > (y).i)
-#define INT_DOWN(x, y) ((x).i < (y).i)
-#define ANY_WAY(x, y) ((down ? cmp(&(y), &(x)) : cmp(&(x), &(y))) > 0)
-MERGE(merge_up, INT_UP) MERGE(merge_down, INT_DOWN) MERGE(merge_by, ANY_WAY)
+#define BY_HEAD(x, y) ((x).head > (y).head || ((x).head == (y).head && cmp && (down ? cmp_str((y).s, (x).s) : cmp_str((x).s, (y).s)) > 0))
+#define ANY_WAY(x, y) ((down ? cmp(&(y).v, &(x).v) : cmp(&(x).v, &(y).v)) > 0)
+MERGE(merge_head, BY_HEAD) MERGE(merge_by, ANY_WAY)
+static u64 text_head(Str *s) { u64 h = 0; memcpy(&h, s->s, s->len < 8 ? s->len : 8); return __builtin_bswap64(h); }
 static Value sorted(Th *th, Value *v, bool by_key, bool keeps, bool down, i64 flags) { // flags: SORT_*
     Arr *a = v->a;
     u32 k = 0, n = a->count;
     if (n < 2 && (keeps || arr_plain(a))) return YES;
     Item *all = mem(th, NULL, (n * 2 + 1) * sizeof *all);
-    bool ints = true, words = true;
-    EACH(a, i, x) { Value key = key_at(a, i); all[k++] = (Item){by_key ? key : *x, by_key ? *x : key}; ints &= all[k - 1].v.t == T_INT; words &= all[k - 1].v.t == T_STR; }
+    bool ints = true, words = true, plain = !(flags & ~8), numbers = plain; // plain: no text is a number. numbers: all are whole ones
+    EACH(a, i, x) { Value key = key_at(a, i); all[k++] = (Item){.v = by_key ? key : *x, .key = by_key ? *x : key}; ints &= all[k - 1].v.t == T_INT; words &= all[k - 1].v.t == T_STR; }
+    for (u32 i = 0; i < n && words && (plain || numbers); i++) { Value x; int what = (u8)all[i].s->s[0] > '9' ? 0 : str_num(all[i].s, &x); plain &= what != 2; numbers &= what == 2 && x.t == T_INT; }
     i64 how = flags & ~8;
-    Cmp cmp = how == 1 ? by_number : how == 2 || how == 5 ? (flags & 8 ? by_text_fold : words ? by_word : by_text) : how == 6 ? (flags & 8 ? by_nature_fold : by_nature) : ints ? by_int : order;
-    if (cmp == by_int) (down ? merge_down : merge_up)(all, all + n, n, cmp, down); else merge_by(all, all + n, n, cmp, down);
+    Cmp cmp = how == 1 ? by_number : how == 2 || how == 5 ? (flags & 8 ? by_text_fold : words ? by_word : by_text) : how == 6 ? (flags & 8 ? by_nature_fold : by_nature) : order;
+    if (cmp == by_word || (cmp == order && (ints || (words && (plain || numbers))))) {
+        for (u32 i = 0; i < n; i++) { Value x = all[i].v; if (words && numbers) str_num(all[i].s, &x); all[i].head = (words && !numbers ? text_head(all[i].s) : (u64)x.i ^ 1ull << 63) ^ (down ? ~0ull : 0); }
+        merge_head(all, all + n, n, words && !numbers ? cmp : NULL, down);
+        for (u32 i = 0; i < n; i++) { all[i].v.t = words ? T_STR : T_INT; all[i].v.x = 0; }
+    } else merge_by(all, all + n, n, cmp, down);
     Arr *r = arr_make(th, n);
     for (u32 i = 0; i < n; i++) {
         Value *key = by_key ? &all[i].v : &all[i].key, *x = by_key ? &all[i].key : &all[i].v;
